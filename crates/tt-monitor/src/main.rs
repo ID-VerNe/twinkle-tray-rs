@@ -61,6 +61,13 @@ fn write_response(out: &mut impl Write, resp: &Response) -> io::Result<()> {
     out.flush()
 }
 
+fn err_resp(err: backend::BackendError) -> Response {
+    Response::Error {
+        code: err.code.to_string(),
+        message: err.message,
+    }
+}
+
 fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, bool) {
     match req {
         Request::Ping => (Response::Pong, false),
@@ -77,31 +84,120 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                 },
                 false,
             ),
-            Err(err) => (
-                Response::Error {
-                    code: err.code.to_string(),
-                    message: err.message,
-                },
-                false,
-            ),
+            Err(err) => (err_resp(err), false),
         },
         Request::SetContrast { id, value } => match backend.set_contrast(&id, value) {
-            Ok((val, raw)) => (
-                Response::BrightnessUpdated {
+            Ok((_, raw)) => (
+                Response::FeatureUpdated {
                     id,
-                    value: val,
-                    raw,
+                    code: 0x12,
+                    value: raw,
+                    max: 100,
                 },
                 false,
             ),
-            Err(err) => (
-                Response::Error {
-                    code: err.code.to_string(),
-                    message: err.message,
-                },
-                false,
-            ),
+            Err(err) => (err_resp(err), false),
         },
+        Request::SetVolume { id, value } => match backend.set_volume(&id, value) {
+            Ok((_, raw, max)) => (
+                Response::FeatureUpdated {
+                    id,
+                    code: 0x62,
+                    value: raw,
+                    max,
+                },
+                false,
+            ),
+            Err(err) => (err_resp(err), false),
+        },
+        Request::SetMute { id, muted } => match backend.set_mute(&id, muted) {
+            Ok(raw) => (
+                Response::FeatureUpdated {
+                    id,
+                    code: 0x8D,
+                    value: raw,
+                    max: 2,
+                },
+                false,
+            ),
+            Err(err) => (err_resp(err), false),
+        },
+        Request::SetInput { id, code } => match backend.set_input(&id, code) {
+            Ok(raw) => (
+                Response::FeatureUpdated {
+                    id,
+                    code: 0x60,
+                    value: raw,
+                    max: 0xFF,
+                },
+                false,
+            ),
+            Err(err) => (err_resp(err), false),
+        },
+        Request::SetPower { id, on } => match backend.set_power(&id, on) {
+            Ok(raw) => (
+                Response::FeatureUpdated {
+                    id,
+                    code: 0xD6,
+                    value: raw,
+                    max: 5,
+                },
+                false,
+            ),
+            Err(err) => (err_resp(err), false),
+        },
+        Request::SetSdrWhiteLevel { id, percent } => {
+            match backend.set_sdr_white_level(&id, percent) {
+                Ok((val, nits)) => (
+                    Response::BrightnessUpdated {
+                        id,
+                        value: val,
+                        raw: nits,
+                    },
+                    false,
+                ),
+                Err(err) => (err_resp(err), false),
+            }
+        }
+        Request::SetGammaBrightness { id, percent } => {
+            match backend.set_gamma_brightness(&id, percent) {
+                Ok((val, raw)) => (
+                    Response::BrightnessUpdated {
+                        id,
+                        value: val,
+                        raw,
+                    },
+                    false,
+                ),
+                Err(err) => (err_resp(err), false),
+            }
+        }
+        Request::GetVcpFeature { id, code } => match backend.get_vcp_feature(&id, code) {
+            Ok((val, max)) => (
+                Response::FeatureUpdated {
+                    id,
+                    code,
+                    value: val,
+                    max,
+                },
+                false,
+            ),
+            Err(err) => (err_resp(err), false),
+        },
+        Request::SetVcpFeature { id, code, value } => {
+            match backend.set_vcp_feature(&id, code, value) {
+                Ok((val, max)) => (
+                    Response::FeatureUpdated {
+                        id,
+                        code,
+                        value: val,
+                        max,
+                    },
+                    false,
+                ),
+                Err(err) => (err_resp(err), false),
+            }
+        }
         Request::Shutdown => (Response::Pong, true),
     }
 }
@@ -114,11 +210,21 @@ fn run_probe(backend: &mut dyn MonitorBackend) -> io::Result<()> {
     writeln!(stdout, "{json}")?;
     writeln!(stdout, "--- Summary ({} monitor(s)) ---", monitors.len())?;
     for (idx, m) in monitors.iter().enumerate() {
+        let inputs_str = if m.inputs.is_empty() {
+            "none".to_string()
+        } else {
+            m.inputs
+                .iter()
+                .map(|inp| format!("{}(0x{:02X})", inp.label, inp.code))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         writeln!(
             stdout,
-            "[{}] {} | type={:?} | brightness={}% (raw {}/{}..={}) | contrast={}({}) | hdr={} | internal={} | disabled={}",
+            "[{}] {} [{}] | type={:?} | bright={}% ({}/{}..={}) | contrast={}({}) | vol={}({}) mute={}({}) | hdr={} | inputs=[{}] | power={}({})",
             idx + 1,
             m.name,
+            m.connector,
             m.monitor_type,
             m.brightness,
             m.brightness_raw,
@@ -126,9 +232,14 @@ fn run_probe(backend: &mut dyn MonitorBackend) -> io::Result<()> {
             m.brightness_max,
             m.contrast,
             if m.supports_contrast { "yes" } else { "no" },
+            m.volume,
+            if m.supports_volume { "yes" } else { "no" },
+            m.muted,
+            if m.supports_mute { "yes" } else { "no" },
             m.is_hdr,
-            m.is_internal,
-            m.disabled
+            inputs_str,
+            m.power_on,
+            if m.supports_power { "yes" } else { "no" },
         )?;
     }
     stdout.flush()
@@ -138,7 +249,6 @@ fn run_worker(backend: &mut dyn MonitorBackend) -> io::Result<()> {
     let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
 
-    // Signal readiness to parent process immediately.
     write_response(&mut stdout, &Response::Ready)?;
 
     for line_res in stdin.lines() {
@@ -180,23 +290,22 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use backend::parse_device_path;
+    use backend::{input_code_label, parse_device_path, parse_input_sources_from_capabilities};
 
     #[test]
-    fn mock_worker_roundtrip_ping_enumerate_set_shutdown() {
+    fn mock_worker_roundtrip_all_vcp_and_power_commands() {
         let mut backend = MockBackend::new();
 
         let (resp, exit) = handle_request(&mut backend, Request::Ping);
         assert!(!exit);
         assert_eq!(resp, Response::Pong);
 
-        let (resp, exit) = handle_request(
+        let (resp, _) = handle_request(
             &mut backend,
             Request::Enumerate {
                 include_capabilities: true,
             },
         );
-        assert!(!exit);
         let monitors = match resp {
             Response::Monitors(m) => m,
             other => panic!("expected Monitors, got {other:?}"),
@@ -204,14 +313,13 @@ mod tests {
         assert_eq!(monitors.len(), 2);
         let first_id = monitors[0].id.clone();
 
-        let (resp, exit) = handle_request(
+        let (resp, _) = handle_request(
             &mut backend,
             Request::SetBrightness {
                 id: first_id.clone(),
                 value: 150,
             },
         );
-        assert!(!exit);
         assert_eq!(
             resp,
             Response::BrightnessUpdated {
@@ -221,26 +329,114 @@ mod tests {
             }
         );
 
-        let (resp, exit) = handle_request(
+        let (resp, _) = handle_request(
             &mut backend,
             Request::SetContrast {
                 id: first_id.clone(),
                 value: 42,
             },
         );
-        assert!(!exit);
         assert_eq!(
             resp,
-            Response::BrightnessUpdated {
-                id: first_id,
+            Response::FeatureUpdated {
+                id: first_id.clone(),
+                code: 0x12,
                 value: 42,
-                raw: 42,
+                max: 100,
             }
         );
+
+        let (resp, _) = handle_request(
+            &mut backend,
+            Request::SetVolume {
+                id: first_id.clone(),
+                value: 65,
+            },
+        );
+        assert!(matches!(resp, Response::FeatureUpdated { code: 0x62, value: 65, .. }));
+
+        let (resp, _) = handle_request(
+            &mut backend,
+            Request::SetMute {
+                id: first_id.clone(),
+                muted: true,
+            },
+        );
+        assert!(matches!(resp, Response::FeatureUpdated { code: 0x8D, value: 1, .. }));
+
+        let (resp, _) = handle_request(
+            &mut backend,
+            Request::SetInput {
+                id: first_id.clone(),
+                code: 0x11,
+            },
+        );
+        assert!(matches!(resp, Response::FeatureUpdated { code: 0x60, value: 0x11, .. }));
+
+        let (resp, _) = handle_request(
+            &mut backend,
+            Request::SetPower {
+                id: first_id.clone(),
+                on: false,
+            },
+        );
+        assert!(matches!(resp, Response::FeatureUpdated { code: 0xD6, value: 5, .. }));
+
+        let (resp, _) = handle_request(
+            &mut backend,
+            Request::SetSdrWhiteLevel {
+                id: first_id.clone(),
+                percent: 50,
+            },
+        );
+        assert!(matches!(resp, Response::BrightnessUpdated { value: 50, raw: 280, .. }));
+
+        let (resp, _) = handle_request(
+            &mut backend,
+            Request::SetGammaBrightness {
+                id: first_id.clone(),
+                percent: 5,
+            },
+        );
+        assert!(matches!(resp, Response::BrightnessUpdated { value: 20, raw: 20, .. }));
+
+        let (resp, _) = handle_request(
+            &mut backend,
+            Request::GetVcpFeature {
+                id: first_id.clone(),
+                code: 0x12,
+            },
+        );
+        assert!(matches!(resp, Response::FeatureUpdated { code: 0x12, value: 42, .. }));
+
+        let (resp, _) = handle_request(
+            &mut backend,
+            Request::SetVcpFeature {
+                id: first_id,
+                code: 0x12,
+                value: 77,
+            },
+        );
+        assert!(matches!(resp, Response::FeatureUpdated { code: 0x12, value: 77, .. }));
 
         let (resp, exit) = handle_request(&mut backend, Request::Shutdown);
         assert!(exit);
         assert_eq!(resp, Response::Pong);
+    }
+
+    #[test]
+    fn capabilities_parser_extracts_unique_input_sources_and_labels() {
+        let caps = "(prot(monitor)type(lcd)vcp(02 04 10 12 60(0F 11 11 12 1B ZZ) 62 8D D6(01 04 05)))";
+        let inputs = parse_input_sources_from_capabilities(caps);
+        let codes: Vec<u16> = inputs.iter().map(|i| i.code).collect();
+        assert_eq!(codes, vec![0x0F, 0x11, 0x12, 0x1B]);
+        assert_eq!(inputs[0].label, "DisplayPort-1");
+        assert_eq!(inputs[1].label, "HDMI-1");
+        assert_eq!(inputs[2].label, "HDMI-2");
+        assert_eq!(inputs[3].label, "0x1B");
+        assert_eq!(input_code_label(0x01), "VGA-1");
+        assert_eq!(input_code_label(0x03), "DVI-1");
+        assert_eq!(input_code_label(0x10), "DisplayPort-2");
     }
 
     #[test]

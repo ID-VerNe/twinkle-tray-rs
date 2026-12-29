@@ -1,4 +1,4 @@
-use crate::monitor::MonitorInfo;
+use crate::monitor::{InputSource, MonitorInfo};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,14 @@ pub enum Request {
     Enumerate { include_capabilities: bool },
     SetBrightness { id: String, value: u8 },
     SetContrast { id: String, value: u8 },
+    SetVolume { id: String, value: u8 },
+    SetMute { id: String, muted: bool },
+    SetInput { id: String, code: u16 },
+    SetPower { id: String, on: bool },
+    SetSdrWhiteLevel { id: String, percent: u8 },
+    SetGammaBrightness { id: String, percent: u8 },
+    SetVcpFeature { id: String, code: u8, value: u16 },
+    GetVcpFeature { id: String, code: u8 },
     RefreshAll,
     Shutdown,
 }
@@ -22,6 +30,8 @@ pub enum Response {
     Pong,
     Monitors(Vec<MonitorInfo>),
     BrightnessUpdated { id: String, value: u8, raw: u32 },
+    FeatureUpdated { id: String, code: u8, value: u32, max: u32 },
+    InputsDiscovered { id: String, inputs: Vec<InputSource>, current: Option<u16> },
     Error { code: String, message: String },
 }
 

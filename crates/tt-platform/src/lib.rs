@@ -1,0 +1,29 @@
+pub mod autolaunch;
+pub mod cli;
+pub mod error;
+pub mod hotkey;
+pub mod single_instance;
+pub mod window;
+
+pub use autolaunch::{
+    build_launch_command, disable, enable_current_exe, is_autolaunch_enabled, is_enabled,
+    read_autolaunch_command, remove_autolaunch, set_autolaunch, APP_VALUE_NAME, RUN_KEY_PATH,
+};
+pub use cli::{
+    deserialize_command, parse_args, parse_vcp_arg, serialize_command, BrightnessOp, CliArgs,
+    VcpArg,
+};
+pub use error::PlatformError;
+pub use hotkey::{
+    apply_offset, parse_accelerator, parse_cycle_value, register_hotkey, unregister_hotkey,
+    HotkeyCombo, HotkeyCycleState, HotkeyParseError, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN,
+};
+pub use single_instance::{
+    decode_copydata, find_window_and_forward, send_copydata_command, SingleInstanceGuard,
+    COPYDATA_CLI_MAGIC, DEFAULT_MUTEX_NAME,
+};
+pub use window::{
+    get_foreground_window_info, is_tray_window_class, wheel_delta_to_brightness_step,
+    ActiveWindowInfo, ScrollDirection,
+};

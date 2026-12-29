@@ -1,4 +1,8 @@
 use crate::monitor::MonitorInfo;
+use crate::settings::AppSettings;
+
+/// Minimum software/gamma brightness percentage (`SOFTWARE_BRIGHTNESS_MIN`).
+pub const SOFTWARE_BRIGHTNESS_MIN: u8 = 20;
 
 /// Clamps a signed integer brightness value to `0..=100`.
 pub fn clamp_percent(value: i32) -> u8 {
@@ -38,6 +42,21 @@ pub fn percent_to_raw(percent: u8, min: u32, max: u32) -> u32 {
     raw.round().clamp(min as f64, effective_max as f64) as u32
 }
 
+/// Converts HDR SDR white level percentage (`0..=100`) to nits (`80.0..=480.0`).
+pub fn percent_to_sdr_nits(percent: u8) -> f32 {
+    (percent.min(100) as f32 * 0.01 * 400.0) + 80.0
+}
+
+/// Converts HDR SDR white level nits (`80.0..=480.0`) to percentage (`0..=100`).
+pub fn sdr_nits_to_percent(nits: f32) -> u8 {
+    (((nits - 80.0) / 400.0) * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// Clamps software/gamma brightness percentage to `[20, 100]`.
+pub fn clamp_software_brightness(percent: i32) -> u8 {
+    percent.clamp(SOFTWARE_BRIGHTNESS_MIN as i32, 100) as u8
+}
+
 /// Computes brightness updates for a delta step across monitors.
 ///
 /// Matches Twinkle Tray's linked-brightness rules:
@@ -66,6 +85,66 @@ pub fn apply_linked_delta(
         enabled
             .into_iter()
             .map(|m| (m.id.clone(), clamp_percent(m.brightness as i32 + delta)))
+            .collect()
+    }
+}
+
+fn is_hidden(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
+    settings
+        .hidden_displays
+        .iter()
+        .any(|h| h == &monitor.id || h == &monitor.key)
+}
+
+fn uses_sdr_slider(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
+    monitor.is_hdr
+        && settings
+            .sdr_as_main_slider
+            .iter()
+            .any(|k| k == &monitor.id || k == &monitor.key)
+}
+
+fn effective_level(monitor: &MonitorInfo, settings: &AppSettings) -> u8 {
+    if uses_sdr_slider(monitor, settings) {
+        monitor
+            .sdr_white_level_nits
+            .map(sdr_nits_to_percent)
+            .unwrap_or(monitor.brightness)
+    } else {
+        monitor.brightness
+    }
+}
+
+/// Computes brightness updates honoring hidden displays, HDR SDR-slider opt-ins,
+/// and linked-level invariants (including keeping all displays linked at `0%`).
+pub fn apply_linked_delta_with_settings(
+    monitors: &[MonitorInfo],
+    settings: &AppSettings,
+    delta: i32,
+    linked: bool,
+) -> Vec<(String, u8)> {
+    let visible: Vec<&MonitorInfo> = monitors
+        .iter()
+        .filter(|m| !m.disabled && !is_hidden(m, settings))
+        .collect();
+    if visible.is_empty() {
+        return Vec::new();
+    }
+
+    if linked {
+        let reference = effective_level(visible[0], settings) as i32;
+        let target = clamp_percent(reference + delta);
+        visible
+            .into_iter()
+            .map(|m| (m.id.clone(), target))
+            .collect()
+    } else {
+        visible
+            .into_iter()
+            .map(|m| {
+                let current = effective_level(m, settings) as i32;
+                (m.id.clone(), clamp_percent(current + delta))
+            })
             .collect()
     }
 }

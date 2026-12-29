@@ -1,0 +1,207 @@
+use std::path::Path;
+
+use serde_json::json;
+use tt_core::ThemeMode;
+use tt_platform::{
+    apply_offset, build_launch_command, deserialize_command, is_tray_window_class,
+    parse_accelerator, parse_args, parse_cycle_value, parse_vcp_arg, serialize_command,
+    wheel_delta_to_brightness_step, BrightnessOp, HotkeyCombo, HotkeyCycleState, HotkeyParseError,
+    VcpArg, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+};
+
+#[test]
+fn cli_parses_brightness_and_monitor_selectors() {
+    let args = parse_args(["--MonitorNum=2", "--Set=75", "--Overlay"]);
+    assert_eq!(args.monitor_num, Some(2));
+    assert_eq!(args.brightness, Some(BrightnessOp::Set(75)));
+    assert!(args.overlay);
+    assert!(args.is_action_command());
+    assert_eq!(args.validate_command(), Ok(()));
+
+    let args = parse_args(["--MonitorID=\"UID2353\"", "--Offset=-15"]);
+    assert_eq!(args.monitor_id.as_deref(), Some("UID2353"));
+    assert_eq!(args.brightness, Some(BrightnessOp::Offset(-15)));
+    assert_eq!(args.validate_command(), Ok(()));
+
+    let args = parse_args(["--All", "--Set=50"]);
+    assert!(args.all);
+    assert_eq!(args.brightness, Some(BrightnessOp::Set(50)));
+    assert_eq!(args.validate_command(), Ok(()));
+}
+
+#[test]
+fn cli_parses_list_vcp_and_launch_flags() {
+    let args = parse_args(["--List", "--UDP"]);
+    assert!(args.list);
+    assert!(args.use_udp);
+    assert_eq!(args.validate_command(), Ok(()));
+
+    let args = parse_args(["--All", "--VCP=0xD6:5"]);
+    assert_eq!(args.vcp, Some(VcpArg { code: 0xD6, value: 5 }));
+    assert_eq!(args.validate_command(), Ok(()));
+
+    assert_eq!(parse_vcp_arg("214:1"), Some(VcpArg { code: 214, value: 1 }));
+    assert_eq!(parse_vcp_arg("invalid"), None);
+
+    let args = parse_args([
+        "--show-on-start",
+        "--mock",
+        "--theme",
+        "dark",
+        "--expand-contrast",
+        "--render-preview",
+        "out.png",
+        "--preview-tab",
+        "Monitors",
+        "--settings",
+    ]);
+    assert!(args.show_on_start);
+    assert!(args.mock);
+    assert_eq!(args.theme, Some(ThemeMode::Dark));
+    assert!(args.expand_contrast);
+    assert_eq!(args.render_preview.as_deref(), Some(Path::new("out.png")));
+    assert_eq!(args.preview_tab.as_deref(), Some("monitors"));
+    assert!(args.settings);
+}
+
+#[test]
+fn cli_validates_missing_arguments() {
+    assert_eq!(
+        parse_args(["--Set=50"]).validate_command(),
+        Err("Missing monitor argument.")
+    );
+    assert_eq!(
+        parse_args(["--All"]).validate_command(),
+        Err("Missing brightness argument.")
+    );
+}
+
+#[test]
+fn cli_command_roundtrips_json() {
+    let cmd = parse_args(["--MonitorNum=1", "--Offset=10", "--Overlay", "--theme=light"]);
+    let json = serialize_command(&cmd).expect("serialize");
+    let decoded = deserialize_command(&json).expect("deserialize");
+    assert_eq!(decoded, cmd);
+}
+
+#[test]
+fn autolaunch_command_builder_quotes_paths() {
+    let cmd = build_launch_command(Path::new(r"C:\Program Files\Twinkle Tray\twinkle-tray-rs.exe"), &[]);
+    assert_eq!(cmd, r#""C:\Program Files\Twinkle Tray\twinkle-tray-rs.exe""#);
+
+    let cmd = build_launch_command(Path::new(r"C:\tt\app.exe"), &["--mock", "--some flag"]);
+    assert_eq!(cmd, r#""C:\tt\app.exe" --mock "--some flag""#);
+}
+
+#[test]
+fn accelerator_parser_handles_electron_strings() {
+    assert_eq!(
+        parse_accelerator("Ctrl+Alt+Up"),
+        Ok(HotkeyCombo {
+            modifiers: MOD_CONTROL | MOD_ALT,
+            vk: 0x26,
+        })
+    );
+    assert_eq!(
+        parse_accelerator("CommandOrControl+Shift+B"),
+        Ok(HotkeyCombo {
+            modifiers: MOD_CONTROL | MOD_SHIFT,
+            vk: b'B' as u32,
+        })
+    );
+    assert_eq!(
+        parse_accelerator("Super+F13"),
+        Ok(HotkeyCombo {
+            modifiers: MOD_WIN,
+            vk: 0x7C,
+        })
+    );
+    assert_eq!(
+        parse_accelerator("F13"),
+        Ok(HotkeyCombo {
+            modifiers: 0,
+            vk: 0x7C,
+        })
+    );
+    assert_eq!(parse_accelerator(""), Err(HotkeyParseError::Empty));
+    assert_eq!(parse_accelerator("Ctrl+Alt"), Err(HotkeyParseError::MissingKey));
+    assert_eq!(
+        parse_accelerator("Ctrl+UnknownKey"),
+        Err(HotkeyParseError::UnknownToken("UnknownKey".into()))
+    );
+}
+
+// Parity tests matching tests/hotkey-cycle.test.cjs
+#[test]
+fn hotkey_cycle_offsets_use_selected_level() {
+    let mut state = HotkeyCycleState::new();
+    let cycle = [json!("20"), json!("50")];
+    let mut brightness = 30u8;
+    let mut writes = Vec::new();
+
+    // press cycle -> 50
+    if let Some(v) = state.next_value("cycle", &cycle) {
+        brightness = apply_offset(v, 0.0);
+        writes.push(brightness);
+    }
+    // press offset +5 -> 55
+    brightness = apply_offset(brightness as f64, 5.0);
+    writes.push(brightness);
+
+    // press cycle -> 20
+    if let Some(v) = state.next_value("cycle", &cycle) {
+        brightness = apply_offset(v, 0.0);
+        writes.push(brightness);
+    }
+    // press offset -5 -> 15
+    brightness = apply_offset(brightness as f64, -5.0);
+    writes.push(brightness);
+
+    assert_eq!(writes, vec![50, 55, 20, 15]);
+    assert_eq!(brightness, 15);
+}
+
+#[test]
+fn hotkey_cycle_single_value_and_scroll_offset() {
+    let mut state = HotkeyCycleState::new();
+    let v = state.next_value("single", &[json!("40")]).unwrap();
+    let b1 = apply_offset(v, 0.0);
+    let b2 = apply_offset(b1 as f64, 2.0);
+    assert_eq!(vec![b1, b2], vec![40, 42]);
+}
+
+#[test]
+fn hotkey_cycle_invalid_values_and_legacy_zero_entry() {
+    let mut state = HotkeyCycleState::new();
+    for bad in [json!(""), json!(" "), json!(null), json!("invalid"), json!("Infinity")] {
+        assert_eq!(parse_cycle_value(&bad), None);
+        assert_eq!(state.next_value("bad", &[bad]), None);
+    }
+
+    let zero = state.next_value("zero", &[json!([0])]).unwrap();
+    assert_eq!(zero, 0.0);
+    assert_eq!(apply_offset(zero, 5.0), 5);
+}
+
+#[test]
+fn hotkey_cycle_with_tolerance_resets_when_far() {
+    let mut state = HotkeyCycleState::new();
+    let values = [10.0, 50.0, 90.0];
+    assert_eq!(state.next_brightness_with_tolerance("h", 10, &values, 2.0), Some(50));
+    assert_eq!(state.next_brightness_with_tolerance("h", 51, &values, 2.0), Some(90));
+    // Current brightness far from 90 -> reset to index 0 (10)
+    assert_eq!(state.next_brightness_with_tolerance("h", 25, &values, 2.0), Some(10));
+}
+
+#[test]
+fn window_helpers_map_wheel_and_tray_classes() {
+    assert_eq!(wheel_delta_to_brightness_step(120, 2), 2);
+    assert_eq!(wheel_delta_to_brightness_step(-240, 5), -10);
+    assert_eq!(wheel_delta_to_brightness_step(0, 2), 0);
+    assert_eq!(wheel_delta_to_brightness_step(60, 3), 3);
+    assert_eq!(wheel_delta_to_brightness_step(-60, 3), -3);
+
+    assert!(is_tray_window_class("Shell_TrayWnd"));
+    assert!(is_tray_window_class("NotifyIconOverflowWindow"));
+    assert!(!is_tray_window_class("Notepad"));
+}

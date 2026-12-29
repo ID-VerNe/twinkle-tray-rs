@@ -2,10 +2,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tt_core::{
-    apply_linked_delta, apply_set_all, clamp_percent, decode_json_line, encode_json_line,
-    lerp_step, load_settings, percent_to_raw, raw_to_percent, raw_to_percent_range, save_settings,
-    AppSettings, BackdropMode, DdcSentinel, Event, MonitorInfo, MonitorType, Request, Response,
-    ThemeMode,
+    apply_linked_delta, apply_linked_delta_with_settings, apply_set_all, average_tray_brightness,
+    clamp_percent, clamp_software_brightness, decode_json_line, encode_json_line,
+    format_tray_tooltip, get_feature_maximum, get_feature_raw_range, get_volume_maximum,
+    lerp_step, load_settings, percent_to_raw, percent_to_sdr_nits, raw_to_percent,
+    raw_to_percent_range, save_settings, scale_feature, scale_volume, sdr_nits_to_percent,
+    unscale_feature, unscale_volume, uses_gamma_slider, AdjustmentTimeRule, AppSettings,
+    BackdropMode, DdcSentinel, Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType,
+    OverlayStyle, Request, Response, ThemeMode,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -33,6 +37,39 @@ fn protocol_json_lines_roundtrip() {
             id: "DISPLAY\\TEST\\1".to_string(),
             value: 60,
         },
+        Request::SetVolume {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            value: 40,
+        },
+        Request::SetMute {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            muted: true,
+        },
+        Request::SetInput {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            code: 0x0F,
+        },
+        Request::SetPower {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            on: false,
+        },
+        Request::SetSdrWhiteLevel {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            percent: 50,
+        },
+        Request::SetGammaBrightness {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            percent: 65,
+        },
+        Request::SetVcpFeature {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            code: 0xD6,
+            value: 5,
+        },
+        Request::GetVcpFeature {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            code: 0x60,
+        },
         Request::RefreshAll,
         Request::Shutdown,
     ];
@@ -53,6 +90,17 @@ fn protocol_json_lines_roundtrip() {
             id: "DISPLAY\\TEST\\1".to_string(),
             value: 80,
             raw: 160,
+        },
+        Response::FeatureUpdated {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            code: 0x62,
+            value: 42,
+            max: 100,
+        },
+        Response::InputsDiscovered {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            inputs: vec![InputSource::new(0x11, "HDMI 1"), InputSource::new(0x0F, "DP")],
+            current: Some(0x0F),
         },
         Response::Error {
             code: "ddc_failed".to_string(),
@@ -81,21 +129,33 @@ fn protocol_json_lines_roundtrip() {
 }
 
 #[test]
-fn settings_defaults_and_roundtrip() {
+fn settings_defaults_roundtrip_and_compat() {
     let defaults = AppSettings::default();
     assert_eq!(defaults.theme, ThemeMode::System);
     assert_eq!(defaults.backdrop, BackdropMode::Mica);
+    assert_eq!(defaults.language, "system");
+    assert!(!defaults.auto_launch);
+    assert!(!defaults.compact_panel);
     assert!(!defaults.linked_levels);
     assert!(defaults.check_time_at_startup);
+    assert!(!defaults.check_time_at_startup_after_sleep);
+    assert!(defaults.hotkeys_break_linked_levels);
     assert_eq!(defaults.panel_width, 356);
     assert!(!defaults.use_acrylic);
     assert!(defaults.show_percentage);
     assert!(!defaults.hide_closed_lid);
     assert_eq!(defaults.poll_interval_ms, 500);
     assert_eq!(defaults.overlay_timeout_ms, 3000);
+    assert_eq!(defaults.overlay_style, OverlayStyle::Win11);
     assert_eq!(defaults.scroll_amount, 2);
     assert_eq!(defaults.hotkey_percent, 10);
     assert!(!defaults.use_mock_monitors);
+    assert_eq!(defaults.sleep_action, "ps");
+    assert_eq!(defaults.ddc_power_off_value, 5);
+    assert!(defaults.enable_contrast);
+    assert!(defaults.enable_volume);
+    assert!(defaults.enable_input_switch);
+    assert!(defaults.enable_power);
 
     let path = temp_file("settings.json");
     assert_eq!(load_settings(&path), defaults);
@@ -103,11 +163,28 @@ fn settings_defaults_and_roundtrip() {
     let custom = AppSettings {
         theme: ThemeMode::Dark,
         backdrop: BackdropMode::Acrylic,
+        overlay_style: OverlayStyle::Classic,
+        language: "zh_Hans".to_string(),
+        auto_launch: true,
+        compact_panel: true,
         linked_levels: true,
         use_acrylic: true,
         show_percentage: false,
         panel_width: 380,
         overlay_timeout_ms: 2500,
+        hidden_displays: vec!["laptop".to_string()],
+        hotkeys: vec![HotkeyBinding {
+            id: "up".to_string(),
+            name: "Increase".to_string(),
+            accelerator: "Ctrl+Alt+Up".to_string(),
+            action: "offset:+10".to_string(),
+            enabled: true,
+        }],
+        adjustment_times: vec![AdjustmentTimeRule {
+            time: "22:00".to_string(),
+            brightness: 25,
+            ..Default::default()
+        }],
         ..AppSettings::default()
     };
     save_settings(&path, &custom).unwrap();
@@ -116,11 +193,13 @@ fn settings_defaults_and_roundtrip() {
     fs::write(&path, "{not valid json").unwrap();
     assert_eq!(load_settings(&path), defaults);
 
-    fs::write(&path, r#"{"theme":"light"}"#).unwrap();
+    // Partial older config deserializes cleanly with new defaults.
+    fs::write(&path, r#"{"theme":"light","panel_width":356}"#).unwrap();
     let partial = load_settings(&path);
     assert_eq!(partial.theme, ThemeMode::Light);
-    assert_eq!(partial.panel_width, 356);
-    assert!(partial.show_percentage);
+    assert_eq!(partial.language, "system");
+    assert!(partial.enable_volume);
+    assert_eq!(partial.overlay_style, OverlayStyle::Win11);
 
     let _ = fs::remove_file(&path);
 }
@@ -148,9 +227,98 @@ fn brightness_scaling_matches_twinkle_tray_cases() {
     assert_eq!(percent_to_raw(50, 20, 80), 50);
     assert_eq!(percent_to_raw(150, 0, 100), 100);
 
+    assert_eq!(percent_to_sdr_nits(0), 80.0);
+    assert_eq!(percent_to_sdr_nits(100), 480.0);
+    assert_eq!(sdr_nits_to_percent(280.0), 50);
+
+    assert_eq!(clamp_software_brightness(5), 20);
+    assert_eq!(clamp_software_brightness(55), 55);
+    assert_eq!(clamp_software_brightness(120), 100);
+
     assert_eq!(clamp_percent(-10), 0);
     assert_eq!(clamp_percent(42), 42);
     assert_eq!(clamp_percent(140), 100);
+}
+
+#[test]
+fn feature_and_volume_scaling() {
+    assert_eq!(get_feature_maximum(0), 100);
+    assert_eq!(get_feature_maximum(50), 50);
+
+    // min rounds up, max rounds down
+    assert_eq!(get_feature_raw_range(50, 1.0, 99.0), (1, 49));
+    // invalid range falls back to [0, 100]
+    assert_eq!(get_feature_raw_range(50, 80.0, 20.0), (0, 50));
+
+    assert_eq!(scale_feature(0.0, 50, 10.0, 90.0), 5);
+    assert_eq!(scale_feature(50.0, 50, 10.0, 90.0), 25);
+    assert_eq!(scale_feature(100.0, 50, 10.0, 90.0), 45);
+    assert!((unscale_feature(25.0, 50, 10.0, 90.0) - 50.0).abs() < 1e-6);
+
+    // Volume 0xFFFF workaround when current reading <= 100
+    assert_eq!(get_volume_maximum(42, 0xFFFF, None), 100);
+    assert_eq!(get_volume_maximum(500, 0xFFFF, None), 0xFFFF);
+    assert_eq!(get_volume_maximum(42, 0xFFFF, Some(200)), 200);
+    assert_eq!(get_volume_maximum(0, 0, None), 100);
+
+    assert_eq!(scale_volume(50.0, 42, 0xFFFF, None, 0.0, 100.0), 50);
+    assert_eq!(scale_volume(50.0, 10, 200, None, 0.0, 100.0), 100);
+    assert!((unscale_volume(100.0, 200, None, 0.0, 100.0) - 50.0).abs() < 1e-6);
+}
+
+#[test]
+fn tray_percentage_and_tooltip() {
+    let monitors = vec![
+        MonitorInfo {
+            id: "left".to_string(),
+            key: "left".to_string(),
+            brightness: 54,
+            ..Default::default()
+        },
+        MonitorInfo {
+            id: "right".to_string(),
+            key: "right".to_string(),
+            brightness: 54,
+            ..Default::default()
+        },
+        MonitorInfo {
+            id: "laptop".to_string(),
+            key: "laptop".to_string(),
+            brightness: 0,
+            monitor_type: MonitorType::Wmi,
+            ..Default::default()
+        },
+    ];
+    let mut settings = AppSettings::default();
+    assert_eq!(average_tray_brightness(&monitors, &settings), Some(36));
+    assert_eq!(
+        format_tray_tooltip(&monitors, &settings, false),
+        "Twinkle Tray (36%)"
+    );
+
+    settings.hidden_displays.push("laptop".to_string());
+    assert_eq!(
+        format_tray_tooltip(&monitors, &settings, false),
+        "Twinkle Tray (54%)"
+    );
+
+    let gamma_mon = MonitorInfo {
+        id: "gamma".to_string(),
+        key: "gamma".to_string(),
+        brightness: 30,
+        gamma_brightness: Some(50),
+        is_hdr: false,
+        ..Default::default()
+    };
+    settings.gamma_as_main_slider.push("gamma".to_string());
+    assert!(uses_gamma_slider(&gamma_mon, &settings));
+    assert_eq!(average_tray_brightness(&[gamma_mon], &settings), Some(50));
+
+    assert_eq!(
+        format_tray_tooltip(&[], &settings, true),
+        "Twinkle Tray (Dev)"
+    );
+    assert_eq!(format_tray_tooltip(&[], &settings, false), "Twinkle Tray");
 }
 
 #[test]
@@ -158,6 +326,7 @@ fn linked_brightness_and_set_all() {
     let monitors = vec![
         MonitorInfo {
             id: "laptop".to_string(),
+            key: "laptop".to_string(),
             brightness: 0,
             disabled: true,
             monitor_type: MonitorType::Wmi,
@@ -165,33 +334,76 @@ fn linked_brightness_and_set_all() {
         },
         MonitorInfo {
             id: "left".to_string(),
+            key: "left".to_string(),
             brightness: 80,
             ..Default::default()
         },
         MonitorInfo {
             id: "right".to_string(),
+            key: "right".to_string(),
             brightness: 60,
             ..Default::default()
         },
     ];
 
-    // Disabled laptop never supplies reference level or receives writes.
     assert_eq!(
         apply_linked_delta(&monitors, 2, true),
         vec![("left".to_string(), 82), ("right".to_string(), 82)]
     );
-
-    // Unlinked shifts each enabled monitor independently.
     assert_eq!(
         apply_linked_delta(&monitors, 5, false),
         vec![("left".to_string(), 85), ("right".to_string(), 65)]
     );
-
-    // Set-all clamps and skips disabled displays.
     assert_eq!(
         apply_set_all(&monitors, 120),
         vec![("left".to_string(), 100), ("right".to_string(), 100)]
     );
+
+    // Settings-aware linked delta respects hidden displays and HDR SDR white level.
+    let hdr_monitors = vec![
+        MonitorInfo {
+            id: "hdr".to_string(),
+            key: "hdr".to_string(),
+            brightness: 90,
+            is_hdr: true,
+            sdr_white_level_nits: Some(percent_to_sdr_nits(30)),
+            ..Default::default()
+        },
+        MonitorInfo {
+            id: "hidden".to_string(),
+            key: "hidden".to_string(),
+            brightness: 10,
+            ..Default::default()
+        },
+        MonitorInfo {
+            id: "std".to_string(),
+            key: "std".to_string(),
+            brightness: 70,
+            ..Default::default()
+        },
+    ];
+    let settings = AppSettings {
+        hidden_displays: vec!["hidden".to_string()],
+        sdr_as_main_slider: vec!["hdr".to_string()],
+        ..Default::default()
+    };
+    assert_eq!(
+        apply_linked_delta_with_settings(&hdr_monitors, &settings, 2, true),
+        vec![("hdr".to_string(), 32), ("std".to_string(), 32)]
+    );
+}
+
+#[test]
+fn mock_monitors_contain_rich_features() {
+    let mocks = MonitorInfo::mock_monitors();
+    assert_eq!(mocks.len(), 2);
+    assert!(mocks[0].supports_contrast);
+    assert!(mocks[0].supports_volume);
+    assert!(mocks[0].supports_mute);
+    assert!(mocks[0].supports_power);
+    assert!(mocks[0].supports_input);
+    assert_eq!(mocks[0].inputs.len(), 4);
+    assert!(mocks[1].is_internal);
 }
 
 #[test]

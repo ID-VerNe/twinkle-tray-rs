@@ -1,4 +1,4 @@
-use windows::core::w;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::Shell::{
@@ -18,6 +18,29 @@ pub const MENU_TOGGLE_PANEL: usize = 1001;
 pub const MENU_REFRESH: usize = 1002;
 pub const MENU_SETTINGS: usize = 1003;
 pub const MENU_QUIT: usize = 1004;
+pub const MENU_SLEEP_MONITORS: usize = 1005;
+
+pub struct TrayMenuLabels {
+    pub show_panel: String,
+    pub hide_panel: String,
+    pub refresh: String,
+    pub sleep_monitors: String,
+    pub settings: String,
+    pub quit: String,
+}
+
+impl Default for TrayMenuLabels {
+    fn default() -> Self {
+        Self {
+            show_panel: "Show Brightness Panel".into(),
+            hide_panel: "Hide Brightness Panel".into(),
+            refresh: "Refresh Monitors".into(),
+            sleep_monitors: "Turn Off Displays".into(),
+            settings: "Settings...".into(),
+            quit: "Quit Twinkle Tray".into(),
+        }
+    }
+}
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -57,22 +80,47 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, panel_visible: bool) {
+    pub fn update_tooltip(&mut self, text: &str) {
+        if !self.added {
+            return;
+        }
+        let mut nid = self.base_data();
+        nid.uFlags = NIF_TIP;
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let copy_len = utf16.len().min(nid.szTip.len() - 1);
+        nid.szTip[..copy_len].copy_from_slice(&utf16[..copy_len]);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    pub fn show_context_menu(&self, panel_visible: bool, labels: &TrayMenuLabels) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let toggle_label = if panel_visible {
-                w!("Hide Brightness Panel")
-            } else {
-                w!("Show Brightness Panel")
+            let to_wide = |s: &str| -> Vec<u16> {
+                let mut v: Vec<u16> = s.encode_utf16().collect();
+                v.push(0);
+                v
             };
-            let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PANEL, toggle_label);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, w!("Refresh Monitors"));
+            let toggle_w = to_wide(if panel_visible {
+                &labels.hide_panel
+            } else {
+                &labels.show_panel
+            });
+            let refresh_w = to_wide(&labels.refresh);
+            let sleep_w = to_wide(&labels.sleep_monitors);
+            let settings_w = to_wide(&labels.settings);
+            let quit_w = to_wide(&labels.quit);
+
+            let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PANEL, PCWSTR(toggle_w.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, PCWSTR(refresh_w.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SLEEP_MONITORS, PCWSTR(sleep_w.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, PCWSTR(settings_w.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Twinkle Tray"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(quit_w.as_ptr()));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

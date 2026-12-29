@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "crates/tt-core",
+    "crates/tt-i18n",
+    "crates/tt-automation",
+    "crates/tt-platform",
     "crates/tt-monitor",
     "crates/tt-app",
 ]

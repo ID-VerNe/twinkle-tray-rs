@@ -1,17 +1,27 @@
 pub mod brightness;
+pub mod feature_values;
 pub mod monitor;
 pub mod protocol;
 pub mod sentinel;
 pub mod settings;
+pub mod tray_percentage;
+pub mod volume_values;
 
 pub use brightness::{
-    apply_linked_delta, apply_set_all, clamp_percent, lerp_step, percent_to_raw, raw_to_percent,
-    raw_to_percent_range,
+    apply_linked_delta, apply_linked_delta_with_settings, apply_set_all, clamp_percent,
+    clamp_software_brightness, lerp_step, percent_to_raw, percent_to_sdr_nits, raw_to_percent,
+    raw_to_percent_range, sdr_nits_to_percent, SOFTWARE_BRIGHTNESS_MIN,
 };
-pub use monitor::{MonitorInfo, MonitorType};
+pub use feature_values::{get_feature_maximum, get_feature_raw_range, scale_feature, unscale_feature};
+pub use monitor::{InputSource, MonitorInfo, MonitorType};
 pub use protocol::{decode_json_line, encode_json_line, Event, Request, Response};
 pub use sentinel::{default_sentinel_path, DdcSentinel, SentinelGuard, SentinelState};
 pub use settings::{
-    default_settings_path, load_settings, load_settings_or_default, save_settings, AppSettings,
-    BackdropMode, ThemeMode,
+    default_settings_path, load_settings, load_settings_or_default, save_settings,
+    AdjustmentTimeRule, AppSettings, BackdropMode, HotkeyBinding, LightSensorConfig, OverlayStyle,
+    ThemeMode,
 };
+pub use tray_percentage::{
+    average_tray_brightness, format_tray_tooltip, is_visible_brightness_monitor, uses_gamma_slider,
+};
+pub use volume_values::{get_volume_maximum, scale_volume, unscale_volume};

@@ -1,12 +1,23 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use tt_core::{
-    apply_linked_delta, default_settings_path, load_settings_or_default, save_settings,
-    AppSettings, BackdropMode, MonitorInfo, ThemeMode,
+use tt_automation::light_sensor::{
+    FakeLightSensor, LightSensorBackend, LuxCurvePoint, WindowsAmbientLightSensor,
 };
+use tt_automation::scheduler::{AdjustmentEvent, SchedulerConfig, TimeScheduler};
+use tt_core::{
+    apply_linked_delta_with_settings, default_settings_path, format_tray_tooltip,
+    load_settings_or_default, save_settings, AdjustmentTimeRule, AppSettings, BackdropMode,
+    HotkeyBinding, MonitorInfo, OverlayStyle, ThemeMode,
+};
+use tt_i18n::Catalog;
+use tt_platform::autolaunch;
+use tt_platform::cli::{BrightnessOp, CliArgs};
+use tt_platform::hotkey::{parse_accelerator, register_hotkey, unregister_hotkey};
+use tt_platform::single_instance::decode_copydata;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -18,14 +29,14 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_UP,
+    ReleaseCapture, SetCapture, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
@@ -34,25 +45,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::ipc::{IpcClient, IpcMessage, WorkerStatus, WM_APP_IPC};
 use crate::memory::{current_process_memory, process_memory_by_pid, MemoryStats};
 use crate::renderer::{
     draw_brightness_panel, draw_overlay, draw_settings_window, PanelHit, PanelLayout,
-    PanelRenderState, RenderResources, SettingsHit, SettingsLayout, SettingsRenderState,
-    OVERLAY_WIDTH_DIP, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsLayout,
+    SettingsRenderState, SettingsTab, SliderKind, OVERLAY_WIDTH_DIP, PANEL_WIDTH_DIP,
+    SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{
     apply_dwm_styling, build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark,
     taskbar_uses_dark_theme, Palette,
 };
 use crate::tray::{
-    TrayIcon, MENU_QUIT, MENU_REFRESH, MENU_SETTINGS, MENU_TOGGLE_PANEL, WM_APP_TRAY,
+    TrayIcon, TrayMenuLabels, MENU_QUIT, MENU_REFRESH, MENU_SETTINGS, MENU_SLEEP_MONITORS,
+    MENU_TOGGLE_PANEL, WM_APP_TRAY,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -61,9 +74,11 @@ const WM_RBUTTONUP_MSG: u32 = 0x0205;
 
 const TIMER_OVERLAY_HIDE: usize = 1;
 const TIMER_MEMORY_REFRESH: usize = 2;
+const TIMER_AUTOMATION: usize = 3;
 
 const HOTKEY_UP_ID: i32 = 1;
 const HOTKEY_DOWN_ID: i32 = 2;
+const HOTKEY_BASE_ID: i32 = 10;
 
 const PANEL_CLASS: PCWSTR = w!("TwinkleTrayRs.Panel");
 const OVERLAY_CLASS: PCWSTR = w!("TwinkleTrayRs.Overlay");
@@ -71,8 +86,10 @@ const SETTINGS_CLASS: PCWSTR = w!("TwinkleTrayRs.Settings");
 
 pub struct LaunchOptions {
     pub show_on_start: bool,
+    pub open_settings: bool,
     pub mock_mode: bool,
     pub theme_override: Option<ThemeMode>,
+    pub initial_cli: Option<CliArgs>,
 }
 
 /// Deferred Win32 window operations executed **after** dropping any `RefMut<AppState>` borrow,
@@ -90,11 +107,20 @@ enum DeferredAction {
     RenderPanel,
     RenderSettings,
     ShowTrayMenu { panel_visible: bool },
+    SyncAutomationTimer,
+    ReregisterHotkeys,
+}
+
+struct RegisteredHotkey {
+    id: i32,
+    action: String,
 }
 
 struct AppState {
     res: Option<RenderResources>,
     settings: AppSettings,
+    panel_strings: PanelStrings,
+    tray_labels: TrayMenuLabels,
     is_win11: bool,
     accent_rgb: (u8, u8, u8),
     palette: Palette,
@@ -111,18 +137,25 @@ struct AppState {
     ipc: Option<IpcClient>,
     worker_status: WorkerStatus,
     monitors: Vec<MonitorInfo>,
-    expanded_contrast: HashSet<String>,
+    expanded_features: HashSet<String>,
 
     panel_hover: PanelHit,
-    panel_active_slider: Option<(usize, bool)>,
+    panel_active_slider: Option<(usize, SliderKind)>,
     panel_tracking_mouse: bool,
     last_ipc_send: Instant,
+    last_brightness_target: HashMap<String, (Instant, u8)>,
+    last_feature_target: HashMap<(String, u8), (Instant, u8)>,
 
+    settings_tab: SettingsTab,
     settings_hover: SettingsHit,
     settings_tracking_mouse: bool,
     self_mem: MemoryStats,
     worker_mem: Option<MemoryStats>,
+    current_lux: Option<f64>,
     last_toggle_time: Instant,
+
+    registered_hotkeys: Vec<RegisteredHotkey>,
+    pending_cli: Option<CliArgs>,
 }
 
 impl AppState {
@@ -136,6 +169,11 @@ impl AppState {
         } else {
             BackdropMode::Solid
         }
+    }
+
+    fn has_active_automation(&self) -> bool {
+        self.settings.light_sensor.enabled
+            || self.settings.adjustment_times.iter().any(|r| r.enabled)
     }
 
     fn ensure_res(&mut self) -> Option<&RenderResources> {
@@ -168,12 +206,19 @@ impl AppState {
         vec![DeferredAction::RefreshDwmOnVisible]
     }
 
+    fn update_tray_tooltip(&mut self) {
+        if let Some(tray) = self.tray.as_mut() {
+            let tip = format_tray_tooltip(&self.monitors, &self.settings, false);
+            tray.update_tooltip(&tip);
+        }
+    }
+
     fn panel_layout(&self) -> PanelLayout {
-        PanelLayout::compute(
+        PanelLayout::compute_with_settings(
             PANEL_WIDTH_DIP,
             &self.monitors,
-            &self.expanded_contrast,
-            self.settings.show_percentage,
+            &self.expanded_features,
+            &self.settings,
         )
     }
 
@@ -205,11 +250,12 @@ impl AppState {
                 monitors: &self.monitors,
                 settings: &self.settings,
                 worker_status: self.worker_status,
-                expanded_contrast: &self.expanded_contrast,
+                expanded_features: &self.expanded_features,
                 hovered: self.panel_hover,
                 active_slider: self.panel_active_slider,
                 backdrop_transparent,
                 rounded_clip: self.is_win11 && !backdrop_transparent,
+                strings: &self.panel_strings,
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
                 draw_brightness_panel(&base, res, &self.palette, &state, &layout);
@@ -231,8 +277,17 @@ impl AppState {
             return;
         };
         let dpi = window_dpi(self.overlay_hwnd);
-        let width = OVERLAY_WIDTH_DIP;
-        let height = 24.0 + (self.monitors.len() as f32 * 28.0);
+        let classic = self.settings.overlay_style == OverlayStyle::Classic;
+        let width = if classic {
+            (26.0 + 40.0 * self.monitors.len() as f32).max(110.0)
+        } else {
+            OVERLAY_WIDTH_DIP
+        };
+        let height = if classic {
+            138.0
+        } else {
+            24.0 + (self.monitors.len() as f32 * 28.0)
+        };
         let rt = match ensure_rt(&mut self.overlay_rt, res, self.overlay_hwnd, dpi) {
             Some(r) => r,
             None => return,
@@ -240,7 +295,15 @@ impl AppState {
         unsafe {
             rt.BeginDraw();
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
-                draw_overlay(&base, res, &self.palette, &self.monitors, width, height);
+                draw_overlay(
+                    &base,
+                    res,
+                    &self.palette,
+                    &self.monitors,
+                    width,
+                    height,
+                    classic,
+                );
             }
             if rt.EndDraw(None, None).is_err() {
                 self.overlay_rt = None;
@@ -268,11 +331,15 @@ impl AppState {
             rt.BeginDraw();
             let state = SettingsRenderState {
                 settings: &self.settings,
+                monitors: &self.monitors,
+                active_tab: self.settings_tab,
                 self_mem: self.self_mem,
                 worker_mem: self.worker_mem,
                 worker_status: self.worker_status,
+                current_lux: self.current_lux,
                 hovered: self.settings_hover,
                 backdrop_transparent,
+                strings: &self.panel_strings,
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
                 draw_settings_window(
@@ -330,8 +397,19 @@ impl AppState {
         }
         let dpi = window_dpi(self.overlay_hwnd);
         let scale = dpi / 96.0;
-        let w = (OVERLAY_WIDTH_DIP * scale).round() as i32;
-        let h = ((24.0 + self.monitors.len() as f32 * 28.0) * scale).round() as i32;
+        let classic = self.settings.overlay_style == OverlayStyle::Classic;
+        let width_dip = if classic {
+            (26.0 + 40.0 * self.monitors.len() as f32).max(110.0)
+        } else {
+            OVERLAY_WIDTH_DIP
+        };
+        let height_dip = if classic {
+            138.0
+        } else {
+            24.0 + self.monitors.len() as f32 * 28.0
+        };
+        let w = (width_dip * scale).round() as i32;
+        let h = (height_dip * scale).round() as i32;
         unsafe {
             let mut cursor = POINT::default();
             let _ = GetCursorPos(&mut cursor);
@@ -384,6 +462,9 @@ impl AppState {
         }
         let mut need_panel_repaint = false;
         let mut need_resize = false;
+        let mut need_tooltip = false;
+        let mut got_monitors = false;
+
         for msg in msgs {
             match msg {
                 IpcMessage::StatusChanged(s) => {
@@ -393,7 +474,9 @@ impl AppState {
                 IpcMessage::Monitors(list) => {
                     let count_changed = list.len() != self.monitors.len();
                     self.monitors = list;
+                    got_monitors = true;
                     need_panel_repaint = true;
+                    need_tooltip = true;
                     if count_changed {
                         need_resize = true;
                     }
@@ -401,27 +484,189 @@ impl AppState {
                 IpcMessage::BrightnessUpdated { id, value, raw } => {
                     let is_dragging = self
                         .panel_active_slider
-                        .and_then(|(idx, is_c)| (!is_c).then_some(idx))
+                        .and_then(|(idx, kind)| (kind == SliderKind::Brightness).then_some(idx))
                         .and_then(|idx| self.monitors.get(idx))
                         .map(|dm| dm.id == id)
                         .unwrap_or(false);
-                    if !is_dragging {
-                        if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
+                    let suppress = match self.last_brightness_target.get(&id).copied() {
+                        Some((_, target)) if value == target => {
+                            self.last_brightness_target.remove(&id);
+                            false
+                        }
+                        Some((ts, _)) if ts.elapsed() < Duration::from_millis(1500) => true,
+                        Some(_) => {
+                            self.last_brightness_target.remove(&id);
+                            false
+                        }
+                        None => false,
+                    };
+                    if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
+                        if !is_dragging && !suppress {
                             m.brightness = value;
                             m.brightness_raw = raw;
                             need_panel_repaint = true;
+                            need_tooltip = true;
+                        } else if !suppress {
+                            m.brightness_raw = raw;
                         }
+                    }
+                }
+                IpcMessage::FeatureUpdated {
+                    id,
+                    code,
+                    value,
+                    max,
+                } => {
+                    let pct = match code {
+                        0x12 => Some(value.min(100) as u8),
+                        0x62 => Some(
+                            ((value as f32 / max.max(1) as f32) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u8,
+                        ),
+                        _ => None,
+                    };
+                    let suppress = if let Some(p) = pct {
+                        let key = (id.clone(), code);
+                        match self.last_feature_target.get(&key).copied() {
+                            Some((_, target)) if p == target => {
+                                self.last_feature_target.remove(&key);
+                                false
+                            }
+                            Some((ts, _)) if ts.elapsed() < Duration::from_millis(1500) => true,
+                            Some(_) => {
+                                self.last_feature_target.remove(&key);
+                                false
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
+                        m.features.insert(code, (value, max));
+                        if !suppress {
+                            match code {
+                                0x12 => m.contrast = value.min(100) as u8,
+                                0x62 => {
+                                    if let Some(p) = pct {
+                                        m.volume = p;
+                                    }
+                                    m.volume_max = max;
+                                }
+                                0x8D => m.muted = value == 1,
+                                0x60 => m.current_input = Some(value as u16),
+                                0xD6 => m.power_on = value == 1,
+                                _ => {}
+                            }
+                            need_panel_repaint = true;
+                        }
+                    }
+                }
+                IpcMessage::InputsDiscovered {
+                    id,
+                    inputs,
+                    current,
+                } => {
+                    if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
+                        m.supports_input = !inputs.is_empty();
+                        m.inputs = inputs;
+                        if current.is_some() {
+                            m.current_input = current;
+                        }
+                        need_panel_repaint = true;
+                        need_resize = true;
                     }
                 }
                 IpcMessage::Error(_) => {}
             }
         }
+
+        if need_tooltip {
+            self.update_tray_tooltip();
+        }
+
         let mut actions = Vec::new();
+        if got_monitors {
+            if let Some(cli) = self.pending_cli.take() {
+                actions.extend(self.apply_cli_command(&cli));
+            }
+        }
         if need_resize {
             actions.push(DeferredAction::ResizePanelIfVisible);
         } else if need_panel_repaint {
             actions.push(DeferredAction::RenderPanel);
         }
+        actions
+    }
+
+    fn apply_cli_command(&mut self, cli: &CliArgs) -> Vec<DeferredAction> {
+        let mut actions = Vec::new();
+        if cli.settings {
+            actions.push(DeferredAction::ShowSettings);
+        }
+        if cli.panel || cli.show_on_start {
+            actions.push(DeferredAction::ShowPanel { activate: true });
+        }
+
+        let targets: Vec<usize> = if cli.all {
+            (0..self.monitors.len()).collect()
+        } else if let Some(num) = cli.monitor_num {
+            let idx = num as usize;
+            if idx >= 1 && idx <= self.monitors.len() {
+                vec![idx - 1]
+            } else {
+                Vec::new()
+            }
+        } else if let Some(substr) = cli.monitor_id.as_deref() {
+            let needle = substr.to_ascii_lowercase();
+            self.monitors
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.id.to_ascii_lowercase().contains(&needle)
+                        || m.name.to_ascii_lowercase().contains(&needle)
+                })
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if let Some(op) = cli.brightness {
+            let mut changed = false;
+            for idx in &targets {
+                if let Some(m) = self.monitors.get_mut(*idx) {
+                    let next = match op {
+                        BrightnessOp::Set(v) => v.clamp(0, 100) as u8,
+                        BrightnessOp::Offset(d) => (m.brightness as i32 + d).clamp(0, 100) as u8,
+                    };
+                    m.brightness = next;
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_brightness(m.id.clone(), next);
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                self.update_tray_tooltip();
+                actions.push(DeferredAction::RenderPanel);
+                if cli.overlay {
+                    actions.push(DeferredAction::ShowOverlay);
+                }
+            }
+        }
+
+        if let Some(vcp) = cli.vcp {
+            for idx in &targets {
+                if let Some(m) = self.monitors.get(*idx) {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_vcp_feature(m.id.clone(), vcp.code, vcp.value);
+                    }
+                }
+            }
+        }
+
         actions
     }
 
@@ -439,25 +684,28 @@ impl AppState {
         }
 
         let updates = if self.settings.linked_levels {
-            apply_linked_delta(&self.monitors, delta, true)
+            apply_linked_delta_with_settings(&self.monitors, &self.settings, delta, true)
         } else {
             vec![(current.id.clone(), clamped)]
         };
 
+        let now = Instant::now();
         for (id, val) in &updates {
             if let Some(m) = self.monitors.iter_mut().find(|m| &m.id == id) {
                 m.brightness = *val;
+                self.last_brightness_target.insert(id.clone(), (now, *val));
             }
         }
 
-        let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(28);
+        let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(55);
         if should_send {
             if let Some(ipc) = self.ipc.as_ref() {
                 for (id, val) in updates {
                     ipc.set_brightness(id, val);
                 }
             }
-            self.last_ipc_send = Instant::now();
+            self.last_ipc_send = now;
+            self.update_tray_tooltip();
         }
         self.render_panel();
     }
@@ -467,15 +715,15 @@ impl AppState {
         let Some(m) = self.monitors.get_mut(index) else {
             return;
         };
-        if m.disabled || m.contrast == clamped {
-            if !force_send {
-                return;
-            }
+        if m.disabled || (m.contrast == clamped && !force_send) {
+            return;
         }
         m.contrast = clamped;
         let id = m.id.clone();
+        self.last_feature_target
+            .insert((id.clone(), 0x12), (Instant::now(), clamped));
 
-        let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(28);
+        let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(55);
         if should_send {
             if let Some(ipc) = self.ipc.as_ref() {
                 ipc.set_contrast(id, clamped);
@@ -485,15 +733,87 @@ impl AppState {
         self.render_panel();
     }
 
+    fn apply_volume_change(&mut self, index: usize, new_val: u8, force_send: bool) {
+        let clamped = new_val.min(100);
+        let Some(m) = self.monitors.get_mut(index) else {
+            return;
+        };
+        if m.disabled || (m.volume == clamped && !force_send) {
+            return;
+        }
+        m.volume = clamped;
+        let id = m.id.clone();
+        self.last_feature_target
+            .insert((id.clone(), 0x62), (Instant::now(), clamped));
+
+        let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(55);
+        if should_send {
+            if let Some(ipc) = self.ipc.as_ref() {
+                ipc.set_volume(id, clamped);
+            }
+            self.last_ipc_send = Instant::now();
+        }
+        self.render_panel();
+    }
+
+    fn apply_sdr_change(&mut self, index: usize, new_val: u8, force_send: bool) {
+        let clamped = new_val.min(100);
+        let Some(m) = self.monitors.get_mut(index) else {
+            return;
+        };
+        let nits = tt_core::percent_to_sdr_nits(clamped);
+        m.sdr_white_level_nits = Some(nits);
+        let id = m.id.clone();
+
+        let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(55);
+        if should_send {
+            if let Some(ipc) = self.ipc.as_ref() {
+                ipc.set_sdr_white_level(id, clamped);
+            }
+            self.last_ipc_send = Instant::now();
+        }
+        self.render_panel();
+    }
+
+    fn apply_slider_change(
+        &mut self,
+        index: usize,
+        kind: SliderKind,
+        val: u8,
+        force_send: bool,
+    ) {
+        match kind {
+            SliderKind::Brightness => self.apply_brightness_change(index, val, force_send),
+            SliderKind::Contrast => self.apply_contrast_change(index, val, force_send),
+            SliderKind::Volume => self.apply_volume_change(index, val, force_send),
+            SliderKind::Sdr => self.apply_sdr_change(index, val, force_send),
+        }
+    }
+
+    fn sleep_all_displays(&mut self) {
+        if let Some(ipc) = self.ipc.as_ref() {
+            for m in &mut self.monitors {
+                if m.supports_power {
+                    m.power_on = false;
+                    ipc.set_power(m.id.clone(), false);
+                }
+            }
+        }
+        self.render_panel();
+    }
+
     fn handle_hotkey_delta(&mut self, sign: i32) -> Vec<DeferredAction> {
         let step = self.settings.hotkey_percent.clamp(1, 50) as i32 * sign;
-        let updates = apply_linked_delta(&self.monitors, step, true);
+        let updates =
+            apply_linked_delta_with_settings(&self.monitors, &self.settings, step, true);
         if updates.is_empty() {
             return Vec::new();
         }
+        let now = Instant::now();
         for (id, val) in &updates {
             if let Some(m) = self.monitors.iter_mut().find(|m| &m.id == id) {
                 m.brightness = *val;
+                self.last_brightness_target.insert(id.clone(), (now, *val));
             }
         }
         if let Some(ipc) = self.ipc.as_ref() {
@@ -501,7 +821,211 @@ impl AppState {
                 ipc.set_brightness(id, val);
             }
         }
+        self.update_tray_tooltip();
         vec![DeferredAction::ShowOverlay, DeferredAction::RenderPanel]
+    }
+
+    fn run_automation_tick(&mut self) -> Vec<DeferredAction> {
+        let mut changed = false;
+
+        if self.settings.light_sensor.enabled {
+            let lux = if self.settings.light_sensor.source == "fake" {
+                let mut fake = FakeLightSensor::new(220.0);
+                fake.read_lux().ok()
+            } else {
+                let mut win = WindowsAmbientLightSensor::new();
+                win.read_lux().ok()
+            };
+            self.current_lux = lux;
+            if let Some(l) = lux {
+                let curve: Vec<LuxCurvePoint> = self
+                    .settings
+                    .light_sensor
+                    .curve
+                    .iter()
+                    .map(|&(lux_pt, brightness)| LuxCurvePoint {
+                        lux: lux_pt,
+                        brightness: brightness as f64,
+                    })
+                    .collect();
+                let target = tt_automation::light_sensor::get_brightness_from_curve(
+                    l,
+                    &curve,
+                    self.settings.light_sensor.min_brightness,
+                    self.settings.light_sensor.max_brightness,
+                );
+                if let Some(ipc) = self.ipc.as_ref() {
+                    for m in &mut self.monitors {
+                        if !m.disabled && m.brightness != target {
+                            m.brightness = target;
+                            ipc.set_brightness(m.id.clone(), target);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else if self.settings.adjustment_times.iter().any(|r| r.enabled) {
+            let events: Vec<AdjustmentEvent> = self
+                .settings
+                .adjustment_times
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| AdjustmentEvent {
+                    time: r.time.clone(),
+                    brightness: r.brightness,
+                    use_sun_calc: false,
+                    sun_calc: None,
+                    offset: 0,
+                    monitors: r
+                        .individual_monitors
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), v as i16))
+                        .collect(),
+                })
+                .collect();
+            let config = SchedulerConfig {
+                adjustment_times: events,
+                ..Default::default()
+            };
+            let (hour, min) = current_local_hh_mm();
+            let now_min = (hour as i32) * 60 + (min as i32);
+            let best = config
+                .adjustment_times
+                .iter()
+                .filter_map(|e| tt_automation::scheduler::parse_time(&e.time).map(|m| (m, e)))
+                .filter(|(m, _)| *m <= now_min)
+                .max_by_key(|(m, _)| *m)
+                .map(|(_, e)| e.brightness);
+            if let Some(target) = best {
+                if let Some(ipc) = self.ipc.as_ref() {
+                    for m in &mut self.monitors {
+                        if !m.disabled && m.brightness != target {
+                            m.brightness = target;
+                            ipc.set_brightness(m.id.clone(), target);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            let _ = TimeScheduler::new(config);
+        }
+
+        if changed {
+            self.update_tray_tooltip();
+            vec![DeferredAction::RenderPanel, DeferredAction::RenderSettings]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn toggle_in_vec(vec: &mut Vec<String>, id: &str) {
+        if let Some(pos) = vec.iter().position(|x| x == id) {
+            vec.remove(pos);
+        } else {
+            vec.push(id.to_string());
+        }
+    }
+}
+
+fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
+    let pick = |key: &str, fallback: &'static str| -> Cow<'static, str> {
+        let s = catalog.t(key);
+        if s.is_empty() {
+            Cow::Borrowed(fallback)
+        } else {
+            Cow::Owned(s.to_string())
+        }
+    };
+    PanelStrings {
+        title: pick("PANEL_TITLE", "Twinkle Tray"),
+        no_monitors: pick("PANEL_LABEL_NO_MONITORS", "No monitors detected"),
+        retry: pick("GENERIC_REFRESH", "Retry"),
+        mock_suffix: Cow::Borrowed("Mock"),
+        offline_suffix: Cow::Borrowed("Offline"),
+        contrast_label: pick("GENERIC_CONTRAST", "Contrast"),
+        volume_label: pick("GENERIC_VOLUME", "Volume"),
+        sdr_label: Cow::Borrowed("SDR White"),
+        inputs_label: pick("GENERIC_INPUT", "Inputs"),
+        sleep_tooltip: pick("GENERIC_TURN_OFF_DISPLAYS", "Sleep displays"),
+        link_tooltip: pick("PANEL_BUTTON_LINK_LEVELS", "Link brightness"),
+        refresh_tooltip: pick("GENERIC_REFRESH", "Refresh monitors"),
+        settings_tooltip: pick("SETTINGS_TITLE", "Settings"),
+        nav_general: pick("SETTINGS_SIDEBAR_GENERAL", "General"),
+        nav_monitors: pick("SETTINGS_SIDEBAR_MONITORS", "Monitors"),
+        nav_features: pick("SETTINGS_SIDEBAR_FEATURES", "Features"),
+        nav_time: pick("SETTINGS_SIDEBAR_TIME", "Time Adjustments"),
+        nav_hotkeys: pick("SETTINGS_SIDEBAR_HOTKEYS", "Hotkeys"),
+        nav_sensor: Cow::Borrowed("Light Sensor"),
+        nav_about: pick("SETTINGS_SIDEBAR_UPDATES", "About & Memory"),
+    }
+}
+
+fn build_tray_labels(catalog: &Catalog) -> TrayMenuLabels {
+    let pick = |key: &str, fallback: &str| -> String {
+        let s = catalog.t(key);
+        if s.is_empty() {
+            fallback.to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    TrayMenuLabels {
+        show_panel: "Show Brightness Panel".to_string(),
+        hide_panel: "Hide Brightness Panel".to_string(),
+        refresh: pick("GENERIC_REFRESH", "Refresh Monitors"),
+        sleep_monitors: pick("GENERIC_TURN_OFF_DISPLAYS", "Turn Off Displays"),
+        settings: pick("SETTINGS_TITLE", "Settings..."),
+        quit: pick("GENERIC_QUIT", "Quit Twinkle Tray"),
+    }
+}
+
+fn register_configured_hotkeys(hwnd: HWND, bindings: &[HotkeyBinding]) -> Vec<RegisteredHotkey> {
+    let mut registered = Vec::new();
+    let mut next_id = HOTKEY_BASE_ID;
+    for b in bindings {
+        if !b.enabled {
+            continue;
+        }
+        if let Ok(combo) = parse_accelerator(&b.accelerator) {
+            if register_hotkey(hwnd.0 as isize, next_id, combo).is_ok() {
+                registered.push(RegisteredHotkey {
+                    id: next_id,
+                    action: b.action.clone(),
+                });
+                next_id += 1;
+            }
+        }
+    }
+    if registered.is_empty() {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
+                hwnd,
+                HOTKEY_UP_ID,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                VK_UP.0 as u32,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
+                hwnd,
+                HOTKEY_DOWN_ID,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                VK_DOWN.0 as u32,
+            );
+        }
+        registered.push(RegisteredHotkey {
+            id: HOTKEY_UP_ID,
+            action: "brightness_up".into(),
+        });
+        registered.push(RegisteredHotkey {
+            id: HOTKEY_DOWN_ID,
+            action: "brightness_down".into(),
+        });
+    }
+    registered
+}
+
+fn unregister_all_hotkeys(hwnd: HWND, registered: &mut Vec<RegisteredHotkey>) {
+    for hk in registered.drain(..) {
+        let _ = unregister_hotkey(hwnd.0 as isize, hk.id);
     }
 }
 
@@ -665,11 +1189,32 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 }
             }
             DeferredAction::ShowTrayMenu { panel_visible } => {
-                // TrackPopupMenuEx enters a modal message loop, so never hold RefCell borrow across it.
                 if let Ok(s) = state.try_borrow() {
                     if let Some(tray) = s.tray.as_ref() {
-                        tray.show_context_menu(panel_visible);
+                        tray.show_context_menu(panel_visible, &s.tray_labels);
                     }
+                }
+            }
+            DeferredAction::SyncAutomationTimer => {
+                let params = state
+                    .try_borrow()
+                    .ok()
+                    .map(|s| (s.panel_hwnd, s.has_active_automation()));
+                if let Some((hwnd, active)) = params {
+                    unsafe {
+                        if active {
+                            let _ = SetTimer(hwnd, TIMER_AUTOMATION, 30_000, None);
+                        } else {
+                            let _ = KillTimer(hwnd, TIMER_AUTOMATION);
+                        }
+                    }
+                }
+            }
+            DeferredAction::ReregisterHotkeys => {
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    let hwnd = s.panel_hwnd;
+                    unregister_all_hotkeys(hwnd, &mut s.registered_hotkeys);
+                    s.registered_hotkeys = register_configured_hotkeys(hwnd, &s.settings.hotkeys);
                 }
             }
         }
@@ -715,6 +1260,10 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             settings.theme = t;
         }
 
+        let catalog = Catalog::load_for_setting(&settings.language);
+        let panel_strings = build_panel_strings(&catalog);
+        let tray_labels = build_tray_labels(&catalog);
+
         let is_win11 = is_windows_11();
         let accent_rgb = read_windows_accent_color();
         let palette = build_palette(resolve_is_dark(settings.theme), is_win11, accent_rgb);
@@ -722,6 +1271,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         let state = Rc::new(RefCell::new(AppState {
             res: None,
             settings,
+            panel_strings,
+            tray_labels,
             is_win11,
             accent_rgb,
             palette,
@@ -743,16 +1294,22 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             } else {
                 Vec::new()
             },
-            expanded_contrast: HashSet::new(),
+            expanded_features: HashSet::new(),
             panel_hover: PanelHit::None,
             panel_active_slider: None,
             panel_tracking_mouse: false,
             last_ipc_send: Instant::now(),
+            last_brightness_target: HashMap::new(),
+            last_feature_target: HashMap::new(),
+            settings_tab: SettingsTab::General,
             settings_hover: SettingsHit::None,
             settings_tracking_mouse: false,
             self_mem: current_process_memory(),
             worker_mem: None,
+            current_lux: None,
             last_toggle_time: Instant::now() - Duration::from_secs(1),
+            registered_hotkeys: Vec::new(),
+            pending_cli: opts.initial_cli,
         }));
 
         let state_ptr_panel = Rc::into_raw(state.clone());
@@ -797,15 +1354,21 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             right: (SETTINGS_WIDTH_DIP * scale).round() as i32,
             bottom: (SETTINGS_HEIGHT_DIP * scale).round() as i32,
         };
-        let _ = AdjustWindowRectExForDpi(&mut wr, settings_style, false, Default::default(), dpi as u32);
+        let _ = AdjustWindowRectExForDpi(
+            &mut wr,
+            settings_style,
+            false,
+            Default::default(),
+            dpi as u32,
+        );
         let state_ptr_settings = Rc::into_raw(state.clone());
         let settings_hwnd = CreateWindowExW(
             Default::default(),
             SETTINGS_CLASS,
             w!("Twinkle Tray Settings"),
             settings_style,
-            160,
             140,
+            110,
             wr.right - wr.left,
             wr.bottom - wr.top,
             None,
@@ -821,24 +1384,17 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             s.settings_hwnd = settings_hwnd;
             s.tray = Some(TrayIcon::new(panel_hwnd, taskbar_uses_dark_theme()));
             s.ipc = Some(IpcClient::start(panel_hwnd, s.settings.use_mock_monitors));
+            s.registered_hotkeys = register_configured_hotkeys(panel_hwnd, &s.settings.hotkeys);
         }
 
-        let _ = RegisterHotKey(
-            panel_hwnd,
-            HOTKEY_UP_ID,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            VK_UP.0 as u32,
-        );
-        let _ = RegisterHotKey(
-            panel_hwnd,
-            HOTKEY_DOWN_ID,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            VK_DOWN.0 as u32,
-        );
-
+        let mut startup_actions = vec![DeferredAction::SyncAutomationTimer];
         if opts.show_on_start {
-            execute_actions(&state, vec![DeferredAction::ShowPanel { activate: true }]);
+            startup_actions.push(DeferredAction::ShowPanel { activate: true });
         }
+        if opts.open_settings {
+            startup_actions.push(DeferredAction::ShowSettings);
+        }
+        execute_actions(&state, startup_actions);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -846,9 +1402,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             DispatchMessageW(&msg);
         }
 
-        let _ = UnregisterHotKey(panel_hwnd, HOTKEY_UP_ID);
-        let _ = UnregisterHotKey(panel_hwnd, HOTKEY_DOWN_ID);
         if let Ok(mut s) = state.try_borrow_mut() {
+            unregister_all_hotkeys(panel_hwnd, &mut s.registered_hotkeys);
             if let Some(ipc) = s.ipc.take() {
                 ipc.shutdown();
             }
@@ -902,13 +1457,12 @@ unsafe extern "system" fn panel_wnd_proc(
 
     match msg {
         WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
             if let Ok(mut s) = state.try_borrow_mut() {
                 s.render_panel();
-                validate_window(hwnd);
-            } else {
-                validate_window(hwnd);
-                let _ = InvalidateRect(hwnd, None, false);
             }
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -937,6 +1491,27 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_COPYDATA => {
+            #[repr(C)]
+            struct CopyDataStruct {
+                dw_data: usize,
+                cb_data: u32,
+                lp_data: *const u8,
+            }
+            if lparam.0 != 0 {
+                let cds = &*(lparam.0 as *const CopyDataStruct);
+                if let Some(cli) = decode_copydata(cds.dw_data, cds.lp_data, cds.cb_data as usize) {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.apply_cli_command(&cli))
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    return LRESULT(1);
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_dip(hwnd, lparam);
             if let Ok(mut s) = state.try_borrow_mut() {
@@ -950,17 +1525,18 @@ unsafe extern "system" fn panel_wnd_proc(
                     let _ = TrackMouseEvent(&mut tme);
                     s.panel_tracking_mouse = true;
                 }
-                if let Some((idx, is_contrast)) = s.panel_active_slider {
+                if let Some((idx, kind)) = s.panel_active_slider {
                     let layout = s.panel_layout();
                     if let Some(row) = layout.rows.get(idx) {
-                        if is_contrast {
-                            if let Some(cs) = row.contrast_slider {
-                                let val = cs.value_from_x(x);
-                                s.apply_contrast_change(idx, val, false);
-                            }
-                        } else {
-                            let val = row.brightness_slider.value_from_x(x);
-                            s.apply_brightness_change(idx, val, false);
+                        let rect_opt = match kind {
+                            SliderKind::Brightness => Some(row.brightness_slider),
+                            SliderKind::Contrast => row.contrast_slider,
+                            SliderKind::Volume => row.volume_slider,
+                            SliderKind::Sdr => row.sdr_slider,
+                        };
+                        if let Some(sr) = rect_opt {
+                            let val = sr.value_from_x(x);
+                            s.apply_slider_change(idx, kind, val, false);
                         }
                     }
                 } else {
@@ -992,30 +1568,100 @@ unsafe extern "system" fn panel_wnd_proc(
                 let mut acts = Vec::new();
                 match hit {
                     PanelHit::BrightnessSlider(idx) => {
-                        s.panel_active_slider = Some((idx, false));
+                        s.panel_active_slider = Some((idx, SliderKind::Brightness));
                         let _ = SetCapture(hwnd);
                         if let Some(row) = layout.rows.get(idx) {
                             let val = row.brightness_slider.value_from_x(x);
-                            s.apply_brightness_change(idx, val, true);
+                            s.apply_slider_change(idx, SliderKind::Brightness, val, true);
                         }
                     }
                     PanelHit::ContrastSlider(idx) => {
-                        s.panel_active_slider = Some((idx, true));
+                        s.panel_active_slider = Some((idx, SliderKind::Contrast));
                         let _ = SetCapture(hwnd);
                         if let Some(row) = layout.rows.get(idx) {
                             if let Some(cs) = row.contrast_slider {
                                 let val = cs.value_from_x(x);
-                                s.apply_contrast_change(idx, val, true);
+                                s.apply_slider_change(idx, SliderKind::Contrast, val, true);
                             }
                         }
                     }
-                    PanelHit::ContrastToggle(idx) => {
-                        if let Some(id) = s.monitors.get(idx).map(|m| m.id.clone()) {
-                            if !s.expanded_contrast.remove(&id) {
-                                s.expanded_contrast.insert(id);
+                    PanelHit::VolumeSlider(idx) => {
+                        s.panel_active_slider = Some((idx, SliderKind::Volume));
+                        let _ = SetCapture(hwnd);
+                        if let Some(row) = layout.rows.get(idx) {
+                            if let Some(vs) = row.volume_slider {
+                                let val = vs.value_from_x(x);
+                                s.apply_slider_change(idx, SliderKind::Volume, val, true);
+                            }
+                        }
+                    }
+                    PanelHit::SdrSlider(idx) => {
+                        s.panel_active_slider = Some((idx, SliderKind::Sdr));
+                        let _ = SetCapture(hwnd);
+                        if let Some(row) = layout.rows.get(idx) {
+                            if let Some(ss) = row.sdr_slider {
+                                let val = ss.value_from_x(x);
+                                s.apply_slider_change(idx, SliderKind::Sdr, val, true);
+                            }
+                        }
+                    }
+                    PanelHit::MuteToggle(idx) => {
+                        let toggle = s.monitors.get_mut(idx).map(|m| {
+                            m.muted = !m.muted;
+                            (m.id.clone(), m.muted)
+                        });
+                        if let Some((id, muted)) = toggle {
+                            if let Some(ipc) = s.ipc.as_ref() {
+                                ipc.set_mute(id, muted);
+                            }
+                            acts.push(DeferredAction::RenderPanel);
+                        }
+                    }
+                    PanelHit::InputButton(idx, code) => {
+                        let change = s.monitors.get_mut(idx).map(|m| {
+                            m.current_input = Some(code);
+                            m.id.clone()
+                        });
+                        if let Some(id) = change {
+                            if let Some(ipc) = s.ipc.as_ref() {
+                                ipc.set_input(id, code);
+                            }
+                            acts.push(DeferredAction::RenderPanel);
+                        }
+                    }
+                    PanelHit::PowerButton(idx) => {
+                        let toggle = s.monitors.get_mut(idx).map(|m| {
+                            m.power_on = !m.power_on;
+                            (m.id.clone(), m.power_on)
+                        });
+                        if let Some((id, on)) = toggle {
+                            if let Some(ipc) = s.ipc.as_ref() {
+                                ipc.set_power(id, on);
+                            }
+                            acts.push(DeferredAction::RenderPanel);
+                        }
+                    }
+                    PanelHit::FeaturesToggle(idx) => {
+                        let mut need_caps = false;
+                        if let Some((id, missing)) = s
+                            .monitors
+                            .get(idx)
+                            .map(|m| (m.id.clone(), !m.supports_input && !m.supports_volume))
+                        {
+                            if !s.expanded_features.remove(&id) {
+                                s.expanded_features.insert(id);
+                                need_caps = missing;
                             }
                             acts.push(DeferredAction::ResizePanelIfVisible);
                         }
+                        if need_caps {
+                            if let Some(ipc) = s.ipc.as_ref() {
+                                ipc.probe_capabilities();
+                            }
+                        }
+                    }
+                    PanelHit::FooterPowerButton => {
+                        s.sleep_all_displays();
                     }
                     PanelHit::LinkButton => {
                         s.settings.linked_levels = !s.settings.linked_levels;
@@ -1042,14 +1688,19 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_LBUTTONUP => {
             if let Ok(mut s) = state.try_borrow_mut() {
-                if let Some((idx, is_contrast)) = s.panel_active_slider.take() {
+                if let Some((idx, kind)) = s.panel_active_slider.take() {
                     let _ = ReleaseCapture();
-                    if is_contrast {
-                        if let Some(v) = s.monitors.get(idx).map(|m| m.contrast) {
-                            s.apply_contrast_change(idx, v, true);
-                        }
-                    } else if let Some(v) = s.monitors.get(idx).map(|m| m.brightness) {
-                        s.apply_brightness_change(idx, v, true);
+                    let current_val = s.monitors.get(idx).map(|m| match kind {
+                        SliderKind::Brightness => m.brightness,
+                        SliderKind::Contrast => m.contrast,
+                        SliderKind::Volume => m.volume,
+                        SliderKind::Sdr => m
+                            .sdr_white_level_nits
+                            .map(tt_core::sdr_nits_to_percent)
+                            .unwrap_or(50),
+                    });
+                    if let Some(v) = current_val {
+                        s.apply_slider_change(idx, kind, v, true);
                     }
                 }
             }
@@ -1070,6 +1721,22 @@ unsafe extern "system" fn panel_wnd_proc(
                         if let Some(cur) = s.monitors.get(idx).map(|m| m.contrast as i32) {
                             let next = (cur + step).clamp(0, 100) as u8;
                             s.apply_contrast_change(idx, next, true);
+                        }
+                    }
+                    PanelHit::VolumeSlider(idx) => {
+                        if let Some(cur) = s.monitors.get(idx).map(|m| m.volume as i32) {
+                            let next = (cur + step).clamp(0, 100) as u8;
+                            s.apply_volume_change(idx, next, true);
+                        }
+                    }
+                    PanelHit::SdrSlider(idx) => {
+                        if let Some(cur) = s.monitors.get(idx).map(|m| {
+                            m.sdr_white_level_nits
+                                .map(tt_core::sdr_nits_to_percent)
+                                .unwrap_or(50) as i32
+                        }) {
+                            let next = (cur + step).clamp(0, 100) as u8;
+                            s.apply_sdr_change(idx, next, true);
                         }
                     }
                     _ => {}
@@ -1111,6 +1778,11 @@ unsafe extern "system" fn panel_wnd_proc(
                         }
                     }
                 }
+                MENU_SLEEP_MONITORS => {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.sleep_all_displays();
+                    }
+                }
                 MENU_SETTINGS => {
                     execute_actions(state, vec![DeferredAction::ShowSettings]);
                 }
@@ -1130,23 +1802,54 @@ unsafe extern "system" fn panel_wnd_proc(
             execute_actions(state, acts);
             LRESULT(0)
         }
-        WM_HOTKEY => {
-            let id = wparam.0 as i32;
-            let sign = if id == HOTKEY_UP_ID {
-                1
-            } else if id == HOTKEY_DOWN_ID {
-                -1
-            } else {
-                0
-            };
-            if sign != 0 {
+        WM_TIMER => {
+            if wparam.0 == TIMER_AUTOMATION {
                 let acts = state
                     .try_borrow_mut()
                     .ok()
-                    .map(|mut s| s.handle_hotkey_delta(sign))
+                    .map(|mut s| s.run_automation_tick())
                     .unwrap_or_default();
                 execute_actions(state, acts);
             }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            let action = state
+                .try_borrow()
+                .ok()
+                .and_then(|s| s.registered_hotkeys.iter().find(|h| h.id == id).map(|h| h.action.clone()));
+            let acts = match action.as_deref() {
+                Some("brightness_up") => state
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut s| s.handle_hotkey_delta(1))
+                    .unwrap_or_default(),
+                Some("brightness_down") => state
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut s| s.handle_hotkey_delta(-1))
+                    .unwrap_or_default(),
+                Some("toggle_panel") => toggle_panel_action(state),
+                _ => {
+                    if id == HOTKEY_UP_ID {
+                        state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.handle_hotkey_delta(1))
+                            .unwrap_or_default()
+                    } else if id == HOTKEY_DOWN_ID {
+                        state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.handle_hotkey_delta(-1))
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            execute_actions(state, acts);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -1188,13 +1891,12 @@ unsafe extern "system" fn overlay_wnd_proc(
 
     match msg {
         WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
             if let Ok(mut s) = state.try_borrow_mut() {
                 s.render_overlay();
-                validate_window(hwnd);
-            } else {
-                validate_window(hwnd);
-                let _ = InvalidateRect(hwnd, None, false);
             }
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1237,13 +1939,12 @@ unsafe extern "system" fn settings_wnd_proc(
 
     match msg {
         WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
             if let Ok(mut s) = state.try_borrow_mut() {
                 s.render_settings();
-                validate_window(hwnd);
-            } else {
-                validate_window(hwnd);
-                let _ = InvalidateRect(hwnd, None, false);
             }
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -1278,8 +1979,15 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = TrackMouseEvent(&mut tme);
                     s.settings_tracking_mouse = true;
                 }
-                let hit =
-                    SettingsLayout::compute(SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP).hit_test(x, y);
+                let hit = SettingsLayout::compute(
+                    SETTINGS_WIDTH_DIP,
+                    SETTINGS_HEIGHT_DIP,
+                    s.settings_tab,
+                    s.monitors.len(),
+                    s.settings.adjustment_times.len(),
+                    s.settings.hotkeys.len(),
+                )
+                .hit_test(x, y);
                 if hit != s.settings_hover {
                     s.settings_hover = hit;
                     s.render_settings();
@@ -1300,11 +2008,23 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_dip(hwnd, lparam);
             let acts = if let Ok(mut s) = state.try_borrow_mut() {
-                let hit =
-                    SettingsLayout::compute(SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP).hit_test(x, y);
+                let hit = SettingsLayout::compute(
+                    SETTINGS_WIDTH_DIP,
+                    SETTINGS_HEIGHT_DIP,
+                    s.settings_tab,
+                    s.monitors.len(),
+                    s.settings.adjustment_times.len(),
+                    s.settings.hotkeys.len(),
+                )
+                .hit_test(x, y);
                 let mut acts = Vec::new();
                 let mut changed = false;
                 match hit {
+                    SettingsHit::Tab(tab) => {
+                        s.settings_tab = tab;
+                        s.settings_hover = SettingsHit::None;
+                        acts.push(DeferredAction::RenderSettings);
+                    }
                     SettingsHit::ThemeSystem => {
                         s.settings.theme = ThemeMode::System;
                         acts.extend(s.refresh_palette());
@@ -1335,6 +2055,26 @@ unsafe extern "system" fn settings_wnd_proc(
                         acts.extend(s.refresh_palette());
                         changed = true;
                     }
+                    SettingsHit::OverlayStyleWin11 => {
+                        s.settings.overlay_style = OverlayStyle::Win11;
+                        changed = true;
+                    }
+                    SettingsHit::OverlayStyleClassic => {
+                        s.settings.overlay_style = OverlayStyle::Classic;
+                        changed = true;
+                    }
+                    SettingsHit::ToggleAutoLaunch => {
+                        let next = !s.settings.auto_launch;
+                        let ok = if next {
+                            autolaunch::enable_current_exe().is_ok()
+                        } else {
+                            autolaunch::disable().is_ok()
+                        };
+                        if ok {
+                            s.settings.auto_launch = next;
+                            changed = true;
+                        }
+                    }
                     SettingsHit::ToggleLinked => {
                         s.settings.linked_levels = !s.settings.linked_levels;
                         changed = true;
@@ -1343,10 +2083,124 @@ unsafe extern "system" fn settings_wnd_proc(
                         s.settings.show_percentage = !s.settings.show_percentage;
                         changed = true;
                     }
+                    SettingsHit::ToggleCompactPanel => {
+                        s.settings.compact_panel = !s.settings.compact_panel;
+                        acts.push(DeferredAction::ResizePanelIfVisible);
+                        changed = true;
+                    }
+                    SettingsHit::ToggleHideClosedLid => {
+                        s.settings.hide_closed_lid = !s.settings.hide_closed_lid;
+                        changed = true;
+                    }
                     SettingsHit::ToggleMock => {
                         s.settings.use_mock_monitors = !s.settings.use_mock_monitors;
                         s.restart_ipc();
                         s.update_memory_stats();
+                        changed = true;
+                    }
+                    SettingsHit::ScrollMinus => {
+                        s.settings.scroll_amount = s.settings.scroll_amount.saturating_sub(1).max(1);
+                        changed = true;
+                    }
+                    SettingsHit::ScrollPlus => {
+                        s.settings.scroll_amount = (s.settings.scroll_amount + 1).min(20);
+                        changed = true;
+                    }
+                    SettingsHit::MonitorToggleHide(i) => {
+                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                            AppState::toggle_in_vec(&mut s.settings.hidden_displays, &key);
+                            s.update_tray_tooltip();
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorToggleDisableDdc(i) => {
+                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                            AppState::toggle_in_vec(&mut s.settings.disabled_ddc_displays, &key);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorToggleHdrSdr(i) => {
+                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                            AppState::toggle_in_vec(&mut s.settings.sdr_as_main_slider, &key);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorToggleGamma(i) => {
+                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                            AppState::toggle_in_vec(&mut s.settings.gamma_as_main_slider, &key);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::ToggleFeatureContrast => {
+                        s.settings.enable_contrast = !s.settings.enable_contrast;
+                        acts.push(DeferredAction::ResizePanelIfVisible);
+                        changed = true;
+                    }
+                    SettingsHit::ToggleFeatureVolume => {
+                        s.settings.enable_volume = !s.settings.enable_volume;
+                        acts.push(DeferredAction::ResizePanelIfVisible);
+                        changed = true;
+                    }
+                    SettingsHit::ToggleFeatureInput => {
+                        s.settings.enable_input_switch = !s.settings.enable_input_switch;
+                        acts.push(DeferredAction::ResizePanelIfVisible);
+                        changed = true;
+                    }
+                    SettingsHit::ToggleFeaturePower => {
+                        s.settings.enable_power = !s.settings.enable_power;
+                        acts.push(DeferredAction::ResizePanelIfVisible);
+                        changed = true;
+                    }
+                    SettingsHit::TimeRuleToggle(i) => {
+                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                            r.enabled = !r.enabled;
+                            acts.push(DeferredAction::SyncAutomationTimer);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::TimeRuleRemove(i) => {
+                        if i < s.settings.adjustment_times.len() {
+                            s.settings.adjustment_times.remove(i);
+                            acts.push(DeferredAction::SyncAutomationTimer);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::TimeRuleAdd => {
+                        if s.settings.adjustment_times.len() < 6 {
+                            let idx = s.settings.adjustment_times.len();
+                            let (time, bright) = match idx {
+                                0 => ("08:00", 85),
+                                1 => ("18:00", 50),
+                                _ => ("22:00", 25),
+                            };
+                            s.settings.adjustment_times.push(AdjustmentTimeRule {
+                                time: time.into(),
+                                brightness: bright,
+                                enabled: true,
+                                ..Default::default()
+                            });
+                            acts.push(DeferredAction::SyncAutomationTimer);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::HotkeyToggle(i) => {
+                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                            hk.enabled = !hk.enabled;
+                            acts.push(DeferredAction::ReregisterHotkeys);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::ToggleLightSensor => {
+                        s.settings.light_sensor.enabled = !s.settings.light_sensor.enabled;
+                        acts.push(DeferredAction::SyncAutomationTimer);
+                        changed = true;
+                    }
+                    SettingsHit::SensorSourceWindows => {
+                        s.settings.light_sensor.source = "windows".into();
+                        changed = true;
+                    }
+                    SettingsHit::SensorSourceFake => {
+                        s.settings.light_sensor.source = "fake".into();
                         changed = true;
                     }
                     SettingsHit::CloseButton => {
@@ -1372,6 +2226,18 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn current_local_hh_mm() -> (u8, u8) {
+    // Minimal Win32 GetLocalTime via SystemTime isn't needed; use Unix seconds fallback for simplicity.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let day_secs = (secs % 86_400) as u32;
+    let hour = (day_secs / 3600) as u8;
+    let min = ((day_secs % 3600) / 60) as u8;
+    (hour, min)
 }
 
 fn ensure_rt(
@@ -1425,12 +2291,6 @@ fn resize_rt(slot: &mut Option<ID2D1HwndRenderTarget>, hwnd: HWND) {
             let h = (rc.bottom - rc.top).max(1) as u32;
             let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
         }
-    }
-}
-
-fn validate_window(hwnd: HWND) {
-    unsafe {
-        let _ = ValidateRect(hwnd, None);
     }
 }
 

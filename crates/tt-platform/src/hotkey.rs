@@ -1,0 +1,274 @@
+use std::collections::HashMap;
+use std::fmt;
+
+use serde_json::Value;
+use tt_core::clamp_percent;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+};
+
+use crate::PlatformError;
+
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+pub const MOD_NOREPEAT: u32 = 0x4000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyCombo {
+    pub modifiers: u32,
+    pub vk: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyParseError {
+    Empty,
+    MissingKey,
+    UnknownToken(String),
+}
+
+impl fmt::Display for HotkeyParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "empty accelerator string"),
+            Self::MissingKey => write!(f, "accelerator contains modifiers but no key"),
+            Self::UnknownToken(tok) => write!(f, "unknown accelerator token: {tok}"),
+        }
+    }
+}
+
+impl std::error::Error for HotkeyParseError {}
+
+/// Parses an Electron-style accelerator string such as `"Ctrl+Alt+Up"`,
+/// `"CommandOrControl+Shift+B"`, or `"F13"` into Win32 `(modifiers, vk)`.
+pub fn parse_accelerator(accel: &str) -> Result<HotkeyCombo, HotkeyParseError> {
+    let trimmed = accel.trim();
+    if trimmed.is_empty() {
+        return Err(HotkeyParseError::Empty);
+    }
+
+    let mut modifiers = 0u32;
+    let mut vk: Option<u32> = None;
+
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" | "commandorcontrol" | "cmdorctrl" => modifiers |= MOD_CONTROL,
+            "alt" | "option" => modifiers |= MOD_ALT,
+            "shift" => modifiers |= MOD_SHIFT,
+            "super" | "meta" | "win" | "windows" | "command" | "cmd" => modifiers |= MOD_WIN,
+            "altgr" => modifiers |= MOD_CONTROL | MOD_ALT,
+            _ => {
+                let code = parse_key_token(&lower)
+                    .ok_or_else(|| HotkeyParseError::UnknownToken(part.to_string()))?;
+                vk = Some(code);
+            }
+        }
+    }
+
+    let vk = vk.ok_or(HotkeyParseError::MissingKey)?;
+    Ok(HotkeyCombo { modifiers, vk })
+}
+
+fn parse_key_token(lower: &str) -> Option<u32> {
+    if lower.len() == 1 {
+        let ch = lower.as_bytes()[0];
+        if ch.is_ascii_lowercase() {
+            return Some((ch.to_ascii_uppercase()) as u32);
+        }
+        if ch.is_ascii_digit() {
+            return Some(ch as u32);
+        }
+        return match ch {
+            b'-' => Some(0xBD), // VK_OEM_MINUS
+            b'=' => Some(0xBB), // VK_OEM_PLUS
+            b',' => Some(0xBC), // VK_OEM_COMMA
+            b'.' => Some(0xBE), // VK_OEM_PERIOD
+            b'/' => Some(0xBF), // VK_OEM_2
+            b';' => Some(0xBA), // VK_OEM_1
+            b'\'' => Some(0xDE), // VK_OEM_7
+            b'[' => Some(0xDB), // VK_OEM_4
+            b']' => Some(0xDD), // VK_OEM_6
+            b'\\' => Some(0xDC), // VK_OEM_5
+            b'`' => Some(0xC0), // VK_OEM_3
+            _ => None,
+        };
+    }
+
+    if let Some(num_str) = lower.strip_prefix('f') {
+        if let Ok(n) = num_str.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x70 + (n - 1)); // VK_F1..=VK_F24
+            }
+        }
+    }
+
+    if let Some(num_str) = lower
+        .strip_prefix("numpad")
+        .or_else(|| lower.strip_prefix("num"))
+    {
+        if let Ok(n) = num_str.parse::<u32>() {
+            if n <= 9 {
+                return Some(0x60 + n); // VK_NUMPAD0..=VK_NUMPAD9
+            }
+        }
+    }
+
+    match lower {
+        "up" => Some(0x26),
+        "down" => Some(0x28),
+        "left" => Some(0x25),
+        "right" => Some(0x27),
+        "space" => Some(0x20),
+        "enter" | "return" => Some(0x0D),
+        "escape" | "esc" => Some(0x1B),
+        "tab" => Some(0x09),
+        "backspace" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "insert" | "ins" => Some(0x2D),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "plus" => Some(0xBB),
+        "minus" => Some(0xBD),
+        "volumeup" => Some(0xAF),
+        "volumedown" => Some(0xAE),
+        "volumemute" => Some(0xAD),
+        "medianexttrack" => Some(0xB0),
+        "mediaprevioustrack" => Some(0xB1),
+        "mediastop" => Some(0xB2),
+        "mediaplaypause" => Some(0xB3),
+        "capslock" => Some(0x14),
+        "numlock" => Some(0x90),
+        "scrolllock" => Some(0x91),
+        "printscreen" | "prtsc" => Some(0x2C),
+        "pause" => Some(0x13),
+        _ => None,
+    }
+}
+
+/// Parses a single hotkey cycle entry, matching `src/electron.js` and
+/// `tests/hotkey-cycle.test.cjs`. Accepts numbers, numeric strings, and
+/// legacy single-element arrays like `[0]`; rejects blank, null, invalid,
+/// or non-finite values.
+pub fn parse_cycle_value(raw: &Value) -> Option<f64> {
+    match raw {
+        Value::Number(n) => {
+            let v = n.as_f64()?;
+            v.is_finite().then_some(v)
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let v = trimmed.parse::<f64>().ok()?;
+            v.is_finite().then_some(v)
+        }
+        Value::Array(items) if items.len() == 1 => parse_cycle_value(&items[0]),
+        _ => None,
+    }
+}
+
+/// Applies a relative offset to a numeric level and clamps to `0..=100`.
+pub fn apply_offset(current: f64, delta: f64) -> u8 {
+    if !current.is_finite() || !delta.is_finite() {
+        return clamp_percent(current.round() as i32);
+    }
+    clamp_percent((current + delta).round() as i32)
+}
+
+/// Tracks per-hotkey preset cycling indices, mirroring `hotkeyCycleIndexes`
+/// in `src/electron.js`.
+#[derive(Debug, Default)]
+pub struct HotkeyCycleState {
+    indexes: HashMap<String, usize>,
+}
+
+impl HotkeyCycleState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Advances the cycle index for `hotkey_id` (wrapping to 0 at end) and
+    /// returns the parsed numeric target value.
+    ///
+    /// Matches `tests/hotkey-cycle.test.cjs`: starting at index 0 with
+    /// `["20", "50"]`, the first call increments to index 1 (`50`), and the
+    /// second call wraps to index 0 (`20`).
+    pub fn next_value(&mut self, hotkey_id: &str, values: &[Value]) -> Option<f64> {
+        if values.is_empty() {
+            return None;
+        }
+        let entry = self.indexes.entry(hotkey_id.to_string()).or_insert(0);
+        if *entry >= values.len() - 1 {
+            *entry = 0;
+        } else {
+            *entry += 1;
+        }
+        parse_cycle_value(&values[*entry])
+    }
+
+    /// Advances to the next brightness preset using tolerance matching against
+    /// `current`: if `current` is within `tolerance` of the active preset,
+    /// moves to the next preset; otherwise resets to index 0.
+    pub fn next_brightness_with_tolerance(
+        &mut self,
+        hotkey_id: &str,
+        current: i32,
+        values: &[f64],
+        tolerance: f64,
+    ) -> Option<u8> {
+        if values.is_empty() {
+            return None;
+        }
+        let entry = self.indexes.entry(hotkey_id.to_string()).or_insert(0);
+        let active = *values.get(*entry).unwrap_or(&values[0]);
+        if (current as f64 - active).abs() <= tolerance {
+            if *entry >= values.len() - 1 {
+                *entry = 0;
+            } else {
+                *entry += 1;
+            }
+        } else {
+            *entry = 0;
+        }
+        let target = values[*entry];
+        if !target.is_finite() {
+            return None;
+        }
+        Some(clamp_percent(target.round() as i32))
+    }
+
+    pub fn current_index(&self, hotkey_id: &str) -> usize {
+        self.indexes.get(hotkey_id).copied().unwrap_or(0)
+    }
+
+    pub fn reset(&mut self, hotkey_id: &str) {
+        self.indexes.remove(hotkey_id);
+    }
+}
+
+pub fn register_hotkey(hwnd: isize, id: i32, combo: HotkeyCombo) -> Result<(), PlatformError> {
+    unsafe {
+        RegisterHotKey(
+            HWND(hwnd as *mut _),
+            id,
+            HOT_KEY_MODIFIERS(combo.modifiers),
+            combo.vk,
+        )
+    }
+    .map_err(|e| PlatformError::win32("RegisterHotKey", e.code().0 as u32))
+}
+
+pub fn unregister_hotkey(hwnd: isize, id: i32) -> Result<(), PlatformError> {
+    unsafe { UnregisterHotKey(HWND(hwnd as *mut _), id) }
+        .map_err(|e| PlatformError::win32("UnregisterHotKey", e.code().0 as u32))
+}

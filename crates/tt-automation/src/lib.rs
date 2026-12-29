@@ -1,0 +1,36 @@
+//! Pure Rust automation module for Twinkle Tray RS.
+//!
+//! Provides zero-tokio, low-memory implementations of:
+//! - [`suncalc`]: Solar position and sunrise/sunset calculations matching `suncalc` JS.
+//! - [`scheduler`]: Time-of-day brightness scheduler with solar times and LERP transitions.
+//! - [`light_sensor`]: Ambient light sensor lux-to-brightness curve, hysteresis, smoothing,
+//!   deterministic [`FakeLightSensor`], and Windows COM [`WindowsAmbientLightSensor`].
+//! - [`power`]: Power, sleep/resume, lid state, idle tracking, and Win32 notification helpers.
+
+pub mod light_sensor;
+pub mod power;
+pub mod scheduler;
+pub mod suncalc;
+
+pub use light_sensor::{
+    apply_monitor_brightness_from_lux, get_brightness_from_curve, get_brightness_from_lux,
+    FakeLightSensor, LightSensorBackend, LightSensorConfig, LightSensorController, LuxCurve,
+    LuxCurvePoint, LuxSmoother, MonitorSensorSettings, SensorError, SensorKind,
+    WindowsAmbientLightSensor,
+};
+pub use power::{
+    DisplayState, IdleTracker, IdleTransition, LidState, PowerEvent, PowerSource, PowerStatus,
+};
+#[cfg(windows)]
+pub use power::{
+    decode_power_broadcast, query_idle_duration_ms, query_power_status, PowerNotificationGuard,
+};
+pub use scheduler::{
+    compute_transition_step, parse_time, AdjustmentEvent, AdjustmentSpeed, LerpResult,
+    LocalTimeSnapshot, ResolvedEvent, ScheduledAction, SchedulerConfig, TimeScheduler,
+    TransitionStep,
+};
+pub use suncalc::{
+    date_to_unix_ms, get_position, get_times, get_times_at_surface, unix_ms_to_date, SunPosition,
+    SunTimeName, SunTimes,
+};

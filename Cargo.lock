@@ -102,7 +102,19 @@ name = "tt-app"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tt-automation",
  "tt-core",
+ "tt-i18n",
+ "tt-platform",
+ "windows",
+]
+
+[[package]]
+name = "tt-automation"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "windows",
 ]
 
@@ -115,9 +127,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tt-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "tt-monitor"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+ "tt-core",
+ "windows",
+]
+
+[[package]]
+name = "tt-platform"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "serde_json",
  "tt-core",
  "windows",

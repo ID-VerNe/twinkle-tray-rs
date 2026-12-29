@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -10,6 +11,29 @@ pub enum MonitorType {
     Simulated,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct InputSource {
+    pub code: u16,
+    pub label: String,
+}
+
+impl InputSource {
+    pub fn new(code: u16, label: impl Into<String>) -> Self {
+        Self {
+            code,
+            label: label.into(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_volume_max() -> u32 {
+    100
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorInfo {
@@ -17,17 +41,34 @@ pub struct MonitorInfo {
     pub key: String,
     pub hwid: Vec<String>,
     pub name: String,
+    pub serial: String,
+    pub connector: String,
     pub brightness: u8,
     pub brightness_raw: u32,
     pub brightness_min: u32,
     pub brightness_max: u32,
+    pub brightness_vcp_code: Option<u8>,
     pub monitor_type: MonitorType,
     pub supports_contrast: bool,
     pub contrast: u8,
+    pub supports_volume: bool,
+    pub volume: u8,
+    #[serde(default = "default_volume_max")]
+    pub volume_max: u32,
+    pub muted: bool,
+    pub supports_mute: bool,
+    pub supports_power: bool,
+    #[serde(default = "default_true")]
+    pub power_on: bool,
+    pub supports_input: bool,
+    pub current_input: Option<u16>,
+    pub inputs: Vec<InputSource>,
     pub is_hdr: bool,
     pub sdr_white_level_nits: Option<f32>,
+    pub gamma_brightness: Option<u8>,
     pub is_internal: bool,
     pub disabled: bool,
+    pub features: BTreeMap<u8, (u32, u32)>,
 }
 
 impl Default for MonitorInfo {
@@ -37,17 +78,32 @@ impl Default for MonitorInfo {
             key: String::new(),
             hwid: Vec::new(),
             name: String::new(),
+            serial: String::new(),
+            connector: "Unknown".to_string(),
             brightness: 50,
             brightness_raw: 50,
             brightness_min: 0,
             brightness_max: 100,
+            brightness_vcp_code: None,
             monitor_type: MonitorType::DdcCi,
             supports_contrast: false,
             contrast: 50,
+            supports_volume: false,
+            volume: 0,
+            volume_max: 100,
+            muted: false,
+            supports_mute: false,
+            supports_power: false,
+            power_on: true,
+            supports_input: false,
+            current_input: None,
+            inputs: Vec::new(),
             is_hdr: false,
             sdr_white_level_nits: None,
+            gamma_brightness: None,
             is_internal: false,
             disabled: false,
+            features: BTreeMap::new(),
         }
     }
 }
@@ -62,14 +118,23 @@ impl MonitorInfo {
         }
     }
 
-    /// Clamps brightness and contrast percentages to 0..=100.
+    /// Clamps percentage fields (`brightness`, `contrast`, `volume`) to `0..=100`.
     pub fn clamp_percentages(&mut self) {
         self.brightness = self.brightness.min(100);
         self.contrast = self.contrast.min(100);
+        self.volume = self.volume.min(100);
     }
 
     /// Returns deterministic mock monitors for UI development and headless verification.
     pub fn mock_monitors() -> Vec<Self> {
+        let mut dell_features = BTreeMap::new();
+        dell_features.insert(0x10, (72, 100));
+        dell_features.insert(0x12, (68, 100));
+        dell_features.insert(0x60, (0x0F, 0xFF));
+        dell_features.insert(0x62, (42, 100));
+        dell_features.insert(0x8D, (2, 2));
+        dell_features.insert(0xD6, (1, 5));
+
         vec![
             Self {
                 id: "DISPLAY\\DELA1C2\\4&1a2b3c4d&0&UID12345".to_string(),
@@ -80,17 +145,37 @@ impl MonitorInfo {
                     "4&1a2b3c4d&0&UID12345".to_string(),
                 ],
                 name: "Dell U2723QE".to_string(),
+                serial: "DL-U2723QE-001".to_string(),
+                connector: "DP".to_string(),
                 brightness: 72,
                 brightness_raw: 72,
                 brightness_min: 0,
                 brightness_max: 100,
+                brightness_vcp_code: Some(0x10),
                 monitor_type: MonitorType::DdcCi,
                 supports_contrast: true,
                 contrast: 68,
+                supports_volume: true,
+                volume: 42,
+                volume_max: 100,
+                muted: false,
+                supports_mute: true,
+                supports_power: true,
+                power_on: true,
+                supports_input: true,
+                current_input: Some(0x0F),
+                inputs: vec![
+                    InputSource::new(0x11, "HDMI 1"),
+                    InputSource::new(0x12, "HDMI 2"),
+                    InputSource::new(0x0F, "DP"),
+                    InputSource::new(0x1B, "USB-C"),
+                ],
                 is_hdr: false,
                 sdr_white_level_nits: None,
+                gamma_brightness: None,
                 is_internal: false,
                 disabled: false,
+                features: dell_features,
             },
             Self {
                 id: "DISPLAY\\BOE0925\\4&5e6f7a8b&0&UID8388688".to_string(),
@@ -101,17 +186,32 @@ impl MonitorInfo {
                     "4&5e6f7a8b&0&UID8388688".to_string(),
                 ],
                 name: "Built-in Display".to_string(),
+                serial: "BOE-INTERNAL-001".to_string(),
+                connector: "Internal".to_string(),
                 brightness: 55,
                 brightness_raw: 55,
                 brightness_min: 0,
                 brightness_max: 100,
+                brightness_vcp_code: None,
                 monitor_type: MonitorType::Wmi,
                 supports_contrast: false,
                 contrast: 50,
+                supports_volume: false,
+                volume: 0,
+                volume_max: 100,
+                muted: false,
+                supports_mute: false,
+                supports_power: false,
+                power_on: true,
+                supports_input: false,
+                current_input: None,
+                inputs: Vec::new(),
                 is_hdr: false,
                 sdr_white_level_nits: None,
+                gamma_brightness: None,
                 is_internal: true,
                 disabled: false,
+                features: BTreeMap::new(),
             },
         ]
     }
