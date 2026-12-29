@@ -56,7 +56,7 @@ pub enum Response {
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     DisplayChanged,
-    MonitorUpdated(MonitorInfo),
+    MonitorUpdated(Box<MonitorInfo>),
     WorkerWarning { message: String },
 }
 

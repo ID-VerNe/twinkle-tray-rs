@@ -107,8 +107,10 @@ pub fn read_autolaunch_command(value_name: &str) -> Result<Option<String>, Platf
     }
 
     let u16s: Vec<u16> = buf
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     let trimmed = u16s.split(|&c| c == 0).next().unwrap_or(&[]);
     Ok(Some(String::from_utf16_lossy(trimmed)))

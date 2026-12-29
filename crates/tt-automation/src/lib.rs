@@ -27,7 +27,7 @@ pub use power::{
 };
 pub use scheduler::{
     compute_transition_step, parse_time, AdjustmentEvent, AdjustmentSpeed, LerpResult,
-    LocalTimeSnapshot, ResolvedEvent, ScheduledAction, SchedulerConfig, TimeScheduler,
+    LocalTimeSnapshot, ResolvedEvent, ScheduledAction, SchedulerConfig, TickOptions, TimeScheduler,
     TransitionStep,
 };
 pub use suncalc::{

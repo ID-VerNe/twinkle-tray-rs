@@ -570,7 +570,7 @@ impl MonitorBackend for WindowsBackend {
             nits += 4 - (nits % 4);
         }
         let sdr_white_level = (nits as u32) * 1000 / 80;
-        let mut req = DisplayConfigSetSdrWhiteLevel {
+        let req = DisplayConfigSetSdrWhiteLevel {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(
                     DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL,
@@ -582,7 +582,7 @@ impl MonitorBackend for WindowsBackend {
             sdr_white_level,
             final_value: 1,
         };
-        let res = unsafe { DisplayConfigSetDeviceInfo(&mut req.header) };
+        let res = unsafe { DisplayConfigSetDeviceInfo(&req.header) };
         if res != 0 {
             return Err(BackendError::io(format!(
                 "DisplayConfigSetDeviceInfo(SET_SDR_WHITE_LEVEL) failed with status {res}"

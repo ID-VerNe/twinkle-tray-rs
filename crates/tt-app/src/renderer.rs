@@ -2379,8 +2379,7 @@ fn draw_monitor_row(
                 res,
                 palette,
                 power_rect,
-                hovered,
-                active,
+                ButtonState { hovered, active },
                 IconKind::Power,
                 if active {
                     palette.status_warn
@@ -2399,8 +2398,10 @@ fn draw_monitor_row(
                 res,
                 palette,
                 toggle_rect,
-                hovered,
-                false,
+                ButtonState {
+                    hovered,
+                    active: false,
+                },
                 if expanded {
                     IconKind::ChevronUp
                 } else {
@@ -2493,8 +2494,10 @@ fn draw_monitor_row(
                 res,
                 palette,
                 mute_rect,
-                m_hover,
-                monitor.muted,
+                ButtonState {
+                    hovered: m_hover,
+                    active: monitor.muted,
+                },
                 icon,
                 icon_col,
             );
@@ -2579,8 +2582,7 @@ fn draw_monitor_row(
                     palette,
                     pill.rect,
                     &pill.label,
-                    active,
-                    hovered,
+                    ButtonState { hovered, active },
                     alpha,
                 );
             }
@@ -2588,16 +2590,22 @@ fn draw_monitor_row(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ButtonState {
+    hovered: bool,
+    active: bool,
+}
+
 fn draw_small_icon_btn(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
     palette: &Palette,
     r: D2D_RECT_F,
-    hovered: bool,
-    active: bool,
+    btn_state: ButtonState,
     icon: IconKind,
     icon_color: D2D1_COLOR_F,
 ) {
+    let ButtonState { hovered, active } = btn_state;
     unsafe {
         if hovered || active {
             let bg = if active {
@@ -2628,10 +2636,10 @@ fn draw_input_pill(
     palette: &Palette,
     r: D2D_RECT_F,
     label: &str,
-    active: bool,
-    hovered: bool,
+    btn_state: ButtonState,
     alpha: f32,
 ) {
+    let ButtonState { hovered, active } = btn_state;
     unsafe {
         let rr = D2D1_ROUNDED_RECT {
             rect: r,
@@ -3077,63 +3085,29 @@ pub fn draw_settings_window(
         }
 
         // Tab content
+        let tab_brushes = TabBrushes {
+            text: &text_brush,
+            sec: &sec_brush,
+            muted: &muted_brush,
+        };
         match state.active_tab {
             SettingsTab::General => {
                 draw_tab_general(rt, res, palette, state, &layout, &text_brush, &muted_brush)
             }
-            SettingsTab::Monitors => draw_tab_monitors(
-                rt,
-                res,
-                palette,
-                state,
-                &layout,
-                &text_brush,
-                &sec_brush,
-                &muted_brush,
-            ),
+            SettingsTab::Monitors => {
+                draw_tab_monitors(rt, res, palette, state, &layout, tab_brushes)
+            }
             SettingsTab::Features => {
                 draw_tab_features(rt, res, palette, state, &layout, &text_brush, &muted_brush)
             }
-            SettingsTab::TimeAdjustments => draw_tab_time(
-                rt,
-                res,
-                palette,
-                state,
-                &layout,
-                &text_brush,
-                &sec_brush,
-                &muted_brush,
-            ),
-            SettingsTab::Hotkeys => draw_tab_hotkeys(
-                rt,
-                res,
-                palette,
-                state,
-                &layout,
-                &text_brush,
-                &sec_brush,
-                &muted_brush,
-            ),
-            SettingsTab::LightSensor => draw_tab_sensor(
-                rt,
-                res,
-                palette,
-                state,
-                &layout,
-                &text_brush,
-                &sec_brush,
-                &muted_brush,
-            ),
-            SettingsTab::About => draw_tab_about(
-                rt,
-                res,
-                palette,
-                state,
-                &layout,
-                &text_brush,
-                &sec_brush,
-                &muted_brush,
-            ),
+            SettingsTab::TimeAdjustments => {
+                draw_tab_time(rt, res, palette, state, &layout, tab_brushes)
+            }
+            SettingsTab::Hotkeys => draw_tab_hotkeys(rt, res, palette, state, &layout, tab_brushes),
+            SettingsTab::LightSensor => {
+                draw_tab_sensor(rt, res, palette, state, &layout, tab_brushes)
+            }
+            SettingsTab::About => draw_tab_about(rt, res, palette, state, &layout, tab_brushes),
         }
 
         // Footer Close button
@@ -3494,16 +3468,26 @@ unsafe fn draw_tab_general(
     );
 }
 
+#[derive(Clone, Copy)]
+struct TabBrushes<'a> {
+    text: &'a ID2D1SolidColorBrush,
+    sec: &'a ID2D1SolidColorBrush,
+    muted: &'a ID2D1SolidColorBrush,
+}
+
 unsafe fn draw_tab_monitors(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    text_brush: &ID2D1SolidColorBrush,
-    sec_brush: &ID2D1SolidColorBrush,
-    muted_brush: &ID2D1SolidColorBrush,
+    brushes: TabBrushes<'_>,
 ) {
+    let TabBrushes {
+        text: text_brush,
+        sec: sec_brush,
+        muted: muted_brush,
+    } = brushes;
     let s = state.strings;
     if state.monitors.is_empty() {
         draw_text(
@@ -3904,10 +3888,13 @@ unsafe fn draw_tab_time(
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    text_brush: &ID2D1SolidColorBrush,
-    sec_brush: &ID2D1SolidColorBrush,
-    muted_brush: &ID2D1SolidColorBrush,
+    brushes: TabBrushes<'_>,
 ) {
+    let TabBrushes {
+        text: text_brush,
+        sec: sec_brush,
+        muted: muted_brush,
+    } = brushes;
     let s = state.strings;
     if state.settings.adjustment_times.is_empty() {
         draw_text(
@@ -4107,10 +4094,13 @@ unsafe fn draw_tab_hotkeys(
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    text_brush: &ID2D1SolidColorBrush,
-    sec_brush: &ID2D1SolidColorBrush,
-    muted_brush: &ID2D1SolidColorBrush,
+    brushes: TabBrushes<'_>,
 ) {
+    let TabBrushes {
+        text: text_brush,
+        sec: sec_brush,
+        muted: muted_brush,
+    } = brushes;
     let s = state.strings;
     if state.settings.hotkeys.is_empty() {
         draw_card_bg(
@@ -4263,10 +4253,13 @@ unsafe fn draw_tab_sensor(
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    text_brush: &ID2D1SolidColorBrush,
-    sec_brush: &ID2D1SolidColorBrush,
-    muted_brush: &ID2D1SolidColorBrush,
+    brushes: TabBrushes<'_>,
 ) {
+    let TabBrushes {
+        text: text_brush,
+        sec: sec_brush,
+        muted: muted_brush,
+    } = brushes;
     let cl = layout.content_left;
     let cr = layout.content_right;
     let cfg = &state.settings.light_sensor;
@@ -4441,11 +4434,11 @@ unsafe fn draw_tab_sensor(
         );
     }
     if cfg.curve.len() >= 2 {
-        let max_lux = (cfg.max_lux as f64).max(1.0);
+        let max_lux = cfg.max_lux.max(1.0);
         if let Ok(accent) = rt.CreateSolidColorBrush(&palette.accent_fill, None) {
             let mut prev: Option<D2D_POINT_2F> = None;
             for (lux, pct) in &cfg.curve {
-                let x = gx + ((*lux as f64 / max_lux).clamp(0.0, 1.0) as f32) * gw;
+                let x = gx + ((*lux / max_lux).clamp(0.0, 1.0) as f32) * gw;
                 let y = gy + gh - ((*pct as f32 / 100.0).clamp(0.0, 1.0)) * gh;
                 let pt = D2D_POINT_2F { x, y };
                 if let Some(p) = prev {
@@ -4485,10 +4478,13 @@ unsafe fn draw_tab_about(
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    text_brush: &ID2D1SolidColorBrush,
-    sec_brush: &ID2D1SolidColorBrush,
-    muted_brush: &ID2D1SolidColorBrush,
+    brushes: TabBrushes<'_>,
 ) {
+    let TabBrushes {
+        text: text_brush,
+        sec: sec_brush,
+        muted: muted_brush,
+    } = brushes;
     let cl = layout.content_left;
     let cr = layout.content_right;
     let s = state.strings;
