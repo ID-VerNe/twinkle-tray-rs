@@ -55,8 +55,7 @@ fn build_backend(mock: bool) -> Box<dyn MonitorBackend> {
 }
 
 fn write_response(out: &mut impl Write, resp: &Response) -> io::Result<()> {
-    let line = encode_json_line(resp)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let line = encode_json_line(resp).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     out.write_all(line.as_bytes())?;
     out.flush()
 }
@@ -73,7 +72,10 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
         Request::Ping => (Response::Pong, false),
         Request::Enumerate {
             include_capabilities,
-        } => (Response::Monitors(backend.enumerate(include_capabilities)), false),
+        } => (
+            Response::Monitors(backend.enumerate(include_capabilities)),
+            false,
+        ),
         Request::RefreshAll => (Response::Monitors(backend.enumerate(true)), false),
         Request::SetBrightness { id, value } => match backend.set_brightness(&id, value) {
             Ok((val, raw)) => (
@@ -353,7 +355,14 @@ mod tests {
                 value: 65,
             },
         );
-        assert!(matches!(resp, Response::FeatureUpdated { code: 0x62, value: 65, .. }));
+        assert!(matches!(
+            resp,
+            Response::FeatureUpdated {
+                code: 0x62,
+                value: 65,
+                ..
+            }
+        ));
 
         let (resp, _) = handle_request(
             &mut backend,
@@ -362,7 +371,14 @@ mod tests {
                 muted: true,
             },
         );
-        assert!(matches!(resp, Response::FeatureUpdated { code: 0x8D, value: 1, .. }));
+        assert!(matches!(
+            resp,
+            Response::FeatureUpdated {
+                code: 0x8D,
+                value: 1,
+                ..
+            }
+        ));
 
         let (resp, _) = handle_request(
             &mut backend,
@@ -371,7 +387,14 @@ mod tests {
                 code: 0x11,
             },
         );
-        assert!(matches!(resp, Response::FeatureUpdated { code: 0x60, value: 0x11, .. }));
+        assert!(matches!(
+            resp,
+            Response::FeatureUpdated {
+                code: 0x60,
+                value: 0x11,
+                ..
+            }
+        ));
 
         let (resp, _) = handle_request(
             &mut backend,
@@ -380,7 +403,14 @@ mod tests {
                 on: false,
             },
         );
-        assert!(matches!(resp, Response::FeatureUpdated { code: 0xD6, value: 5, .. }));
+        assert!(matches!(
+            resp,
+            Response::FeatureUpdated {
+                code: 0xD6,
+                value: 5,
+                ..
+            }
+        ));
 
         let (resp, _) = handle_request(
             &mut backend,
@@ -389,7 +419,14 @@ mod tests {
                 percent: 50,
             },
         );
-        assert!(matches!(resp, Response::BrightnessUpdated { value: 50, raw: 280, .. }));
+        assert!(matches!(
+            resp,
+            Response::BrightnessUpdated {
+                value: 50,
+                raw: 280,
+                ..
+            }
+        ));
 
         let (resp, _) = handle_request(
             &mut backend,
@@ -398,7 +435,14 @@ mod tests {
                 percent: 5,
             },
         );
-        assert!(matches!(resp, Response::BrightnessUpdated { value: 20, raw: 20, .. }));
+        assert!(matches!(
+            resp,
+            Response::BrightnessUpdated {
+                value: 20,
+                raw: 20,
+                ..
+            }
+        ));
 
         let (resp, _) = handle_request(
             &mut backend,
@@ -407,7 +451,14 @@ mod tests {
                 code: 0x12,
             },
         );
-        assert!(matches!(resp, Response::FeatureUpdated { code: 0x12, value: 42, .. }));
+        assert!(matches!(
+            resp,
+            Response::FeatureUpdated {
+                code: 0x12,
+                value: 42,
+                ..
+            }
+        ));
 
         let (resp, _) = handle_request(
             &mut backend,
@@ -417,7 +468,14 @@ mod tests {
                 value: 77,
             },
         );
-        assert!(matches!(resp, Response::FeatureUpdated { code: 0x12, value: 77, .. }));
+        assert!(matches!(
+            resp,
+            Response::FeatureUpdated {
+                code: 0x12,
+                value: 77,
+                ..
+            }
+        ));
 
         let (resp, exit) = handle_request(&mut backend, Request::Shutdown);
         assert!(exit);
@@ -426,7 +484,8 @@ mod tests {
 
     #[test]
     fn capabilities_parser_extracts_unique_input_sources_and_labels() {
-        let caps = "(prot(monitor)type(lcd)vcp(02 04 10 12 60(0F 11 11 12 1B ZZ) 62 8D D6(01 04 05)))";
+        let caps =
+            "(prot(monitor)type(lcd)vcp(02 04 10 12 60(0F 11 11 12 1B ZZ) 62 8D D6(01 04 05)))";
         let inputs = parse_input_sources_from_capabilities(caps);
         let codes: Vec<u16> = inputs.iter().map(|i| i.code).collect();
         assert_eq!(codes, vec![0x0F, 0x11, 0x12, 0x1B]);
@@ -468,7 +527,8 @@ mod tests {
 
     #[test]
     fn parse_windows_device_path_extracts_hwid() {
-        let path = r"\\?\DISPLAY#DELA1C2#4&1a2b3c4d&0&UID12345#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let path =
+            r"\\?\DISPLAY#DELA1C2#4&1a2b3c4d&0&UID12345#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
         let (id, key, hwid) = parse_device_path(path, 0);
         assert_eq!(id, r"DISPLAY\DELA1C2\4&1a2b3c4d&0&UID12345");
         assert_eq!(key, "DELA1C2_4&1a2b3c4d&0&UID12345");

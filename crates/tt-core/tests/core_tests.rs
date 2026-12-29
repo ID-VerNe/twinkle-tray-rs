@@ -8,10 +8,9 @@ use tt_core::{
     get_volume_maximum, lerp_step, load_settings, percent_to_raw, percent_to_sdr_nits,
     raw_to_percent, raw_to_percent_range, remap_from_hardware, remap_to_hardware, resolve_remap,
     save_settings, scale_feature, scale_volume, sdr_nits_to_percent, set_monitor_remap,
-    split_extended_minimum, unscale_feature, unscale_volume, uses_gamma_slider,
-    AdjustmentTimeRule, AppSettings, BackdropMode, DdcSentinel, Event, HotkeyBinding, InputSource,
-    MonitorInfo, MonitorType, OverlayStyle, Request, Response, StoragePaths, ThemeMode,
-    TransactionalFileSaver,
+    split_extended_minimum, unscale_feature, unscale_volume, uses_gamma_slider, AdjustmentTimeRule,
+    AppSettings, BackdropMode, DdcSentinel, Event, HotkeyBinding, InputSource, MonitorInfo,
+    MonitorType, OverlayStyle, Request, Response, StoragePaths, ThemeMode, TransactionalFileSaver,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -101,7 +100,10 @@ fn protocol_json_lines_roundtrip() {
         },
         Response::InputsDiscovered {
             id: "DISPLAY\\TEST\\1".to_string(),
-            inputs: vec![InputSource::new(0x11, "HDMI 1"), InputSource::new(0x0F, "DP")],
+            inputs: vec![
+                InputSource::new(0x11, "HDMI 1"),
+                InputSource::new(0x0F, "DP"),
+            ],
             current: Some(0x0F),
         },
         Response::Error {
@@ -423,7 +425,9 @@ fn sentinel_tracks_begin_end_and_guard() {
     let sentinel = DdcSentinel::new(&path);
     assert!(sentinel.was_previous_run_unstable().is_none());
 
-    sentinel.begin("DISPLAY\\A", "GetMonitorBrightness").unwrap();
+    sentinel
+        .begin("DISPLAY\\A", "GetMonitorBrightness")
+        .unwrap();
     let state = sentinel.was_previous_run_unstable().unwrap();
     assert!(state.active);
     assert_eq!(state.monitor_id, "DISPLAY\\A");
@@ -515,7 +519,10 @@ fn storage_paths_and_portable_detection() {
     assert_eq!(paths.sentinel_file(), dir.join("ddc-unstable.json"));
     assert_eq!(paths.updates_dir(), dir.join("updates"));
     assert_eq!(paths.logs_dir(), dir.join("logs"));
-    assert_eq!(paths.log_file(), dir.join("logs").join("twinkle-tray-rs.log"));
+    assert_eq!(
+        paths.log_file(),
+        dir.join("logs").join("twinkle-tray-rs.log")
+    );
 
     assert!(!StoragePaths::is_portable_exe_dir(&dir));
     paths.ensure_dirs().unwrap();

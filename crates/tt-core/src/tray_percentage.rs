@@ -8,7 +8,11 @@ pub fn is_visible_brightness_monitor(monitor: &MonitorInfo, settings: &AppSettin
     if monitor.disabled {
         return false;
     }
-    if settings.hidden_displays.iter().any(|h| h == &monitor.id || h == &monitor.key) {
+    if settings
+        .hidden_displays
+        .iter()
+        .any(|h| h == &monitor.id || h == &monitor.key)
+    {
         return false;
     }
     true
@@ -49,7 +53,11 @@ pub fn uses_gamma_slider(monitor: &MonitorInfo, settings: &AppSettings) -> bool 
 }
 
 /// Formats the system tray tooltip text (e.g. `"Twinkle Tray (54%)"` or `"Twinkle Tray"`).
-pub fn format_tray_tooltip(monitors: &[MonitorInfo], settings: &AppSettings, is_dev: bool) -> String {
+pub fn format_tray_tooltip(
+    monitors: &[MonitorInfo],
+    settings: &AppSettings,
+    is_dev: bool,
+) -> String {
     let base = if is_dev {
         "Twinkle Tray (Dev)"
     } else {

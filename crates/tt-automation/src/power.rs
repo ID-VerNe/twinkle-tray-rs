@@ -99,6 +99,7 @@ impl IdleTracker {
 #[cfg(windows)]
 mod win32 {
     use super::*;
+    use windows::core::{Error, GUID};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Power::{
         GetSystemPowerStatus, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
@@ -107,14 +108,15 @@ mod win32 {
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DEVICE_NOTIFY_WINDOW_HANDLE, PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+        DEVICE_NOTIFY_WINDOW_HANDLE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
         PBT_POWERSETTINGCHANGE,
     };
-    use windows::core::{Error, GUID};
 
     // Standard Windows power setting GUIDs (from winnt.h / poclass.h)
-    const GUID_LIDSWITCH_STATE_CHANGE: GUID = GUID::from_u128(0xBA3E0F4D_B817_4094_A2D1_D56379E6A0F3);
-    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
+    const GUID_LIDSWITCH_STATE_CHANGE: GUID =
+        GUID::from_u128(0xBA3E0F4D_B817_4094_A2D1_D56379E6A0F3);
+    const GUID_CONSOLE_DISPLAY_STATE: GUID =
+        GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
     const GUID_MONITOR_POWER_ON: GUID = GUID::from_u128(0x02731015_4510_4526_99E6_E5A17EBD1AEA);
 
     /// RAII guard for Win32 `RegisterPowerSettingNotification` handles.

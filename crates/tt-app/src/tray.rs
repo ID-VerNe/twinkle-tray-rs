@@ -114,9 +114,19 @@ impl TrayIcon {
             let settings_w = to_wide(&labels.settings);
             let quit_w = to_wide(&labels.quit);
 
-            let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PANEL, PCWSTR(toggle_w.as_ptr()));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_TOGGLE_PANEL,
+                PCWSTR(toggle_w.as_ptr()),
+            );
             let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, PCWSTR(refresh_w.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_SLEEP_MONITORS, PCWSTR(sleep_w.as_ptr()));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_SLEEP_MONITORS,
+                PCWSTR(sleep_w.as_ptr()),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, PCWSTR(settings_w.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

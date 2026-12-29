@@ -35,7 +35,10 @@ fn main() {
         let result = if let Some(tab_name) = parsed.preview_tab.as_deref() {
             let tab = parse_settings_tab(tab_name);
             preview::render_settings_preview(&path, theme_override, tab)
-        } else if raw_args.iter().any(|a| a.eq_ignore_ascii_case("--preview-overlay")) {
+        } else if raw_args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("--preview-overlay"))
+        {
             let classic = raw_args.iter().any(|a| a.eq_ignore_ascii_case("--classic"));
             preview::render_overlay_preview(&path, theme_override, classic)
         } else {
@@ -104,15 +107,19 @@ fn print_monitors_list() {
         if let Some(dir) = exe.parent() {
             let worker = dir.join("tt-monitor.exe");
             if worker.exists() {
-                let _ = std::process::Command::new(worker)
-                    .arg("--probe")
-                    .status();
+                let _ = std::process::Command::new(worker).arg("--probe").status();
                 return;
             }
         }
     }
     let mocks = tt_core::MonitorInfo::mock_monitors();
     for (i, m) in mocks.iter().enumerate() {
-        println!("[{}] {} ({:?}) {}%", i + 1, m.name, m.monitor_type, m.brightness);
+        println!(
+            "[{}] {} ({:?}) {}%",
+            i + 1,
+            m.name,
+            m.monitor_type,
+            m.brightness
+        );
     }
 }

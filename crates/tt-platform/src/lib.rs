@@ -16,8 +16,8 @@ pub use cli::{
 pub use error::PlatformError;
 pub use hotkey::{
     apply_offset, parse_accelerator, parse_cycle_value, register_hotkey, unregister_hotkey,
-    HotkeyCombo, HotkeyCycleState, HotkeyParseError, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    HotkeyCombo, HotkeyCycleState, HotkeyParseError, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    MOD_WIN,
 };
 pub use single_instance::{
     decode_copydata, find_window_and_forward, send_copydata_command, SingleInstanceGuard,

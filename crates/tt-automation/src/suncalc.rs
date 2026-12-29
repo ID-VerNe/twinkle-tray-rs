@@ -339,7 +339,14 @@ pub fn get_times(unix_ms: i64, lat_deg: f64, lon_deg: f64, height_m: f64) -> Sun
 }
 
 /// Convert a UTC civil date/time to Unix milliseconds using Howard Hinnant's algorithm.
-pub fn date_to_unix_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+pub fn date_to_unix_ms(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> i64 {
     let y = if month <= 2 { year - 1 } else { year } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;

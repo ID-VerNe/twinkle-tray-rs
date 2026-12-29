@@ -37,10 +37,22 @@ fn cli_parses_list_vcp_and_launch_flags() {
     assert_eq!(args.validate_command(), Ok(()));
 
     let args = parse_args(["--All", "--VCP=0xD6:5"]);
-    assert_eq!(args.vcp, Some(VcpArg { code: 0xD6, value: 5 }));
+    assert_eq!(
+        args.vcp,
+        Some(VcpArg {
+            code: 0xD6,
+            value: 5
+        })
+    );
     assert_eq!(args.validate_command(), Ok(()));
 
-    assert_eq!(parse_vcp_arg("214:1"), Some(VcpArg { code: 214, value: 1 }));
+    assert_eq!(
+        parse_vcp_arg("214:1"),
+        Some(VcpArg {
+            code: 214,
+            value: 1
+        })
+    );
     assert_eq!(parse_vcp_arg("invalid"), None);
 
     let args = parse_args([
@@ -78,7 +90,12 @@ fn cli_validates_missing_arguments() {
 
 #[test]
 fn cli_command_roundtrips_json() {
-    let cmd = parse_args(["--MonitorNum=1", "--Offset=10", "--Overlay", "--theme=light"]);
+    let cmd = parse_args([
+        "--MonitorNum=1",
+        "--Offset=10",
+        "--Overlay",
+        "--theme=light",
+    ]);
     let json = serialize_command(&cmd).expect("serialize");
     let decoded = deserialize_command(&json).expect("deserialize");
     assert_eq!(decoded, cmd);
@@ -86,8 +103,14 @@ fn cli_command_roundtrips_json() {
 
 #[test]
 fn autolaunch_command_builder_quotes_paths() {
-    let cmd = build_launch_command(Path::new(r"C:\Program Files\Twinkle Tray\twinkle-tray-rs.exe"), &[]);
-    assert_eq!(cmd, r#""C:\Program Files\Twinkle Tray\twinkle-tray-rs.exe""#);
+    let cmd = build_launch_command(
+        Path::new(r"C:\Program Files\Twinkle Tray\twinkle-tray-rs.exe"),
+        &[],
+    );
+    assert_eq!(
+        cmd,
+        r#""C:\Program Files\Twinkle Tray\twinkle-tray-rs.exe""#
+    );
 
     let cmd = build_launch_command(Path::new(r"C:\tt\app.exe"), &["--mock", "--some flag"]);
     assert_eq!(cmd, r#""C:\tt\app.exe" --mock "--some flag""#);
@@ -124,7 +147,10 @@ fn accelerator_parser_handles_electron_strings() {
         })
     );
     assert_eq!(parse_accelerator(""), Err(HotkeyParseError::Empty));
-    assert_eq!(parse_accelerator("Ctrl+Alt"), Err(HotkeyParseError::MissingKey));
+    assert_eq!(
+        parse_accelerator("Ctrl+Alt"),
+        Err(HotkeyParseError::MissingKey)
+    );
     assert_eq!(
         parse_accelerator("Ctrl+UnknownKey"),
         Err(HotkeyParseError::UnknownToken("UnknownKey".into()))
@@ -173,7 +199,13 @@ fn hotkey_cycle_single_value_and_scroll_offset() {
 #[test]
 fn hotkey_cycle_invalid_values_and_legacy_zero_entry() {
     let mut state = HotkeyCycleState::new();
-    for bad in [json!(""), json!(" "), json!(null), json!("invalid"), json!("Infinity")] {
+    for bad in [
+        json!(""),
+        json!(" "),
+        json!(null),
+        json!("invalid"),
+        json!("Infinity"),
+    ] {
         assert_eq!(parse_cycle_value(&bad), None);
         assert_eq!(state.next_value("bad", &[bad]), None);
     }
@@ -187,10 +219,19 @@ fn hotkey_cycle_invalid_values_and_legacy_zero_entry() {
 fn hotkey_cycle_with_tolerance_resets_when_far() {
     let mut state = HotkeyCycleState::new();
     let values = [10.0, 50.0, 90.0];
-    assert_eq!(state.next_brightness_with_tolerance("h", 10, &values, 2.0), Some(50));
-    assert_eq!(state.next_brightness_with_tolerance("h", 51, &values, 2.0), Some(90));
+    assert_eq!(
+        state.next_brightness_with_tolerance("h", 10, &values, 2.0),
+        Some(50)
+    );
+    assert_eq!(
+        state.next_brightness_with_tolerance("h", 51, &values, 2.0),
+        Some(90)
+    );
     // Current brightness far from 90 -> reset to index 0 (10)
-    assert_eq!(state.next_brightness_with_tolerance("h", 25, &values, 2.0), Some(10));
+    assert_eq!(
+        state.next_brightness_with_tolerance("h", 25, &values, 2.0),
+        Some(10)
+    );
 }
 
 #[test]

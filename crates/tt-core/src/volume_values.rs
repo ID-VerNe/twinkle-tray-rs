@@ -21,7 +21,12 @@ pub fn get_volume_maximum(current_raw: u32, reported_max: u32, override_max: Opt
 }
 
 fn volume_range(min_pct: f64, max_pct: f64) -> (f64, f64) {
-    if min_pct.is_finite() && max_pct.is_finite() && min_pct >= 0.0 && max_pct <= 100.0 && min_pct <= max_pct {
+    if min_pct.is_finite()
+        && max_pct.is_finite()
+        && min_pct >= 0.0
+        && max_pct <= 100.0
+        && min_pct <= max_pct
+    {
         (min_pct, max_pct)
     } else {
         (0.0, 100.0)

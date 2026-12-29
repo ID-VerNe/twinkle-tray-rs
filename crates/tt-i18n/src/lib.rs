@@ -212,7 +212,11 @@ mod tests {
             let lang_name = parsed
                 .get("LANGUAGE")
                 .unwrap_or_else(|| panic!("locale {} missing LANGUAGE key", info.code));
-            assert!(!lang_name.is_empty(), "locale {} has empty LANGUAGE", info.code);
+            assert!(
+                !lang_name.is_empty(),
+                "locale {} has empty LANGUAGE",
+                info.code
+            );
             assert_eq!(
                 lang_name.as_str(),
                 info.name,
@@ -224,7 +228,14 @@ mod tests {
 
     #[test]
     fn chinese_script_resolution_matches_original_tests() {
-        for tag in ["zh", "zh-CN", "zh-SG", "zh-Hans-CN", "zh_Hans", "zh-Hans-TW"] {
+        for tag in [
+            "zh",
+            "zh-CN",
+            "zh-SG",
+            "zh-Hans-CN",
+            "zh_Hans",
+            "zh-Hans-TW",
+        ] {
             assert_eq!(resolve_system_language(&[tag, "en-US"]), "zh_Hans", "{tag}");
         }
         for tag in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant-TW", "zh-Hant-CN"] {
@@ -299,9 +310,14 @@ mod tests {
             assert!(is_rtl(code), "{code} should be RTL");
             assert!(Catalog::load(code).is_rtl(), "catalog {code} should be RTL");
         }
-        for code in ["en", "en-GB", "de", "fr", "ja", "ko", "zh_Hans", "zh-Hant", "ru"] {
+        for code in [
+            "en", "en-GB", "de", "fr", "ja", "ko", "zh_Hans", "zh-Hant", "ru",
+        ] {
             assert!(!is_rtl(code), "{code} should not be RTL");
-            assert!(!Catalog::load(code).is_rtl(), "catalog {code} should not be RTL");
+            assert!(
+                !Catalog::load(code).is_rtl(),
+                "catalog {code} should not be RTL"
+            );
         }
     }
 

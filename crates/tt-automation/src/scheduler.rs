@@ -186,11 +186,7 @@ fn lerp_f64(start: f64, finish: f64, perc: f64) -> f64 {
 }
 
 /// Compute one smooth transition step from `current` toward `target`.
-pub fn compute_transition_step(
-    current: u8,
-    target: u8,
-    speed: AdjustmentSpeed,
-) -> TransitionStep {
+pub fn compute_transition_step(current: u8, target: u8, speed: AdjustmentSpeed) -> TransitionStep {
     let cur = current.min(100);
     let tgt = target.min(100);
     if cur == tgt || speed == AdjustmentSpeed::Instant {
@@ -300,8 +296,9 @@ impl TimeScheduler {
             .drain(..)
             .enumerate()
             .map(|(idx, ev)| {
-                let mins = Self::get_adjustment_minutes_with_times(&ev, sun_times, &offset_for_utc_ms)
-                    .unwrap_or(i32::MAX);
+                let mins =
+                    Self::get_adjustment_minutes_with_times(&ev, sun_times, &offset_for_utc_ms)
+                        .unwrap_or(i32::MAX);
                 (mins, idx, ev)
             })
             .collect();
@@ -602,7 +599,9 @@ mod tests {
         assert!(writes.is_empty());
 
         // At 12:01, the new scheduled event fires once
-        if let Some(a) = sched.evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, false, true, false, false) {
+        if let Some(a) =
+            sched.evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, false, true, false, false)
+        {
             writes.push(a.event.event.brightness);
         }
         // Repeated tick at 12:01 does not re-fire
@@ -612,7 +611,9 @@ mod tests {
         assert_eq!(writes, vec![80]);
 
         // Forced tick re-applies
-        if let Some(a) = sched.evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, true, true, false, false) {
+        if let Some(a) =
+            sched.evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, true, true, false, false)
+        {
             writes.push(a.event.event.brightness);
         }
         assert_eq!(writes, vec![80, 80]);
@@ -675,11 +676,19 @@ mod tests {
 
         let s = snap(1, 19, 44);
         assert_eq!(
-            sched.get_current_event_with(&s, &st, |_| 0).unwrap().event.brightness,
+            sched
+                .get_current_event_with(&s, &st, |_| 0)
+                .unwrap()
+                .event
+                .brightness,
             50
         );
         assert_eq!(
-            sched.get_next_event_with(&s, &st, |_| 0).unwrap().event.brightness,
+            sched
+                .get_next_event_with(&s, &st, |_| 0)
+                .unwrap()
+                .event
+                .brightness,
             40
         );
     }

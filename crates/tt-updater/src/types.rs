@@ -97,21 +97,12 @@ pub enum UpdateStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateError {
     InvalidUrl(String),
-    Http {
-        status: u16,
-        message: String,
-    },
+    Http { status: u16, message: String },
     Network(String),
     Json(String),
-    ChecksumMismatch {
-        expected: String,
-        actual: String,
-    },
+    ChecksumMismatch { expected: String, actual: String },
     MissingChecksum,
-    SizeMismatch {
-        expected: u64,
-        actual: u64,
-    },
+    SizeMismatch { expected: u64, actual: u64 },
     Io(String),
     UnsupportedPlatform,
 }

@@ -111,7 +111,10 @@ impl PendingQueue {
         } else {
             // Also avoid stacking duplicate RefreshAll / Enumerate requests while one is already queued.
             if matches!(req, Request::RefreshAll)
-                && self.discrete.iter().any(|r| matches!(r, Request::RefreshAll))
+                && self
+                    .discrete
+                    .iter()
+                    .any(|r| matches!(r, Request::RefreshAll))
             {
                 return;
             }
@@ -624,8 +627,14 @@ mod tests {
             id: "mon1".into(),
             muted: true,
         });
-        assert!(matches!(q.pop(now), Some(Request::SetMute { muted: true, .. })));
-        assert!(matches!(q.pop(now), Some(Request::SetBrightness { value: 42, .. })));
+        assert!(matches!(
+            q.pop(now),
+            Some(Request::SetMute { muted: true, .. })
+        ));
+        assert!(matches!(
+            q.pop(now),
+            Some(Request::SetBrightness { value: 42, .. })
+        ));
         // Shutdown bypasses in-flight backpressure immediately.
         q.push(Request::Shutdown);
         assert!(matches!(q.pop(now), Some(Request::Shutdown)));

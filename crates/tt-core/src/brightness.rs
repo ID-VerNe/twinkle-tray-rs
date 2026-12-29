@@ -70,11 +70,7 @@ pub fn clamp_software_brightness(percent: i32) -> u8 {
 /// - When `linked == true`, the first enabled monitor supplies the reference level;
 ///   every enabled monitor moves to `clamp(reference + delta, 0, 100)`.
 /// - When `linked == false`, each enabled monitor shifts individually by `delta`.
-pub fn apply_linked_delta(
-    monitors: &[MonitorInfo],
-    delta: i32,
-    linked: bool,
-) -> Vec<(String, u8)> {
+pub fn apply_linked_delta(monitors: &[MonitorInfo], delta: i32, linked: bool) -> Vec<(String, u8)> {
     let enabled: Vec<&MonitorInfo> = monitors.iter().filter(|m| !m.disabled).collect();
     if enabled.is_empty() {
         return Vec::new();

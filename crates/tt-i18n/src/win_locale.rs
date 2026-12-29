@@ -7,7 +7,10 @@ pub fn detect_windows_languages() -> Vec<String> {
     {
         let mut langs = get_preferred_ui_languages();
         if let Some(default_locale) = get_user_default_locale_name() {
-            if !langs.iter().any(|l| l.eq_ignore_ascii_case(&default_locale)) {
+            if !langs
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(&default_locale))
+            {
                 langs.push(default_locale);
             }
         }

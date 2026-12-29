@@ -29,10 +29,26 @@ pub enum Response {
     Ready,
     Pong,
     Monitors(Vec<MonitorInfo>),
-    BrightnessUpdated { id: String, value: u8, raw: u32 },
-    FeatureUpdated { id: String, code: u8, value: u32, max: u32 },
-    InputsDiscovered { id: String, inputs: Vec<InputSource>, current: Option<u16> },
-    Error { code: String, message: String },
+    BrightnessUpdated {
+        id: String,
+        value: u8,
+        raw: u32,
+    },
+    FeatureUpdated {
+        id: String,
+        code: u8,
+        value: u32,
+        max: u32,
+    },
+    InputsDiscovered {
+        id: String,
+        inputs: Vec<InputSource>,
+        current: Option<u16>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 /// Asynchronous events emitted by `tt-monitor`.

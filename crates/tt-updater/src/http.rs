@@ -97,7 +97,8 @@ pub fn download_and_verify(
         "application/octet-stream",
         Some(asset.size),
         |chunk, content_len| {
-            file.write_all(chunk).map_err(|e| UpdateError::Io(e.to_string()))?;
+            file.write_all(chunk)
+                .map_err(|e| UpdateError::Io(e.to_string()))?;
             hasher.update(chunk);
             downloaded = downloaded.saturating_add(chunk.len() as u64);
 
@@ -197,7 +198,9 @@ fn parse_url(raw: &str) -> Result<ParsedUrl, UpdateError> {
     };
 
     if authority.is_empty() {
-        return Err(UpdateError::InvalidUrl(format!("missing host in {trimmed}")));
+        return Err(UpdateError::InvalidUrl(format!(
+            "missing host in {trimmed}"
+        )));
     }
 
     let (host, port) = if let Some(colon) = authority.rfind(':') {
@@ -249,9 +252,8 @@ fn winhttp_get(
         WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
         WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
         WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-        WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     let parsed = parse_url(url)?;
@@ -363,13 +365,8 @@ fn winhttp_get(
             }
             let to_read = (available as usize).min(buf.len()) as u32;
             let mut read: u32 = 0;
-            WinHttpReadData(
-                request.0,
-                buf.as_mut_ptr().cast(),
-                to_read,
-                &mut read,
-            )
-            .map_err(|e| UpdateError::Network(e.to_string()))?;
+            WinHttpReadData(request.0, buf.as_mut_ptr().cast(), to_read, &mut read)
+                .map_err(|e| UpdateError::Network(e.to_string()))?;
             if read == 0 {
                 break;
             }

@@ -95,7 +95,13 @@ impl Default for LightSensorConfig {
             max_lux: 1000.0,
             min_brightness: 10,
             max_brightness: 100,
-            curve: vec![(0.0, 10), (50.0, 35), (200.0, 65), (500.0, 85), (1000.0, 100)],
+            curve: vec![
+                (0.0, 10),
+                (50.0, 35),
+                (200.0, 65),
+                (500.0, 85),
+                (1000.0, 100),
+            ],
         }
     }
 }

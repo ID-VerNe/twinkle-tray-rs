@@ -336,7 +336,11 @@ impl MonitorBackend for WindowsBackend {
             set_lcd_brightness(clamped)?;
             (clamped, u32::from(clamped))
         } else {
-            let raw = percent_to_raw(clamped, target.info.brightness_min, target.info.effective_max());
+            let raw = percent_to_raw(
+                clamped,
+                target.info.brightness_min,
+                target.info.effective_max(),
+            );
             self.with_physical_handle(&target, "set_brightness", |handle| {
                 let ok = if target.use_high_level_ddc {
                     unsafe { SetMonitorBrightness(handle, raw) != 0 }
@@ -401,7 +405,8 @@ impl MonitorBackend for WindowsBackend {
                 target.info.name
             )));
         }
-        let vol_max = get_volume_maximum(u32::from(target.info.volume), target.info.volume_max, None);
+        let vol_max =
+            get_volume_maximum(u32::from(target.info.volume), target.info.volume_max, None);
         let raw = scale_volume(
             f64::from(clamped),
             u32::from(target.info.volume),
@@ -559,7 +564,12 @@ impl MonitorBackend for WindowsBackend {
         Ok(res)
     }
 
-    fn set_vcp_feature(&mut self, id: &str, code: u8, value: u16) -> Result<(u32, u32), BackendError> {
+    fn set_vcp_feature(
+        &mut self,
+        id: &str,
+        code: u8,
+        value: u16,
+    ) -> Result<(u32, u32), BackendError> {
         let target = self.find_target_clone(id)?;
         let val = u32::from(value);
         self.with_physical_handle(&target, "set_vcp_feature", |handle| {
@@ -573,7 +583,12 @@ impl MonitorBackend for WindowsBackend {
                 )))
             }
         })?;
-        let max = target.info.features.get(&code).map(|&(_, m)| m).unwrap_or(100);
+        let max = target
+            .info
+            .features
+            .get(&code)
+            .map(|&(_, m)| m)
+            .unwrap_or(100);
         if let Some(t) = self.find_target_mut(id) {
             t.info.features.insert(code, (val, max));
         }
@@ -648,8 +663,7 @@ fn probe_ddc_monitor(
     let mut min_b = 0u32;
     let mut cur_b = 0u32;
     let mut max_b = 0u32;
-    let hl_ok =
-        unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) != 0 };
+    let hl_ok = unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) != 0 };
 
     let (brightness, raw, min, max, use_high_level, vcp_code) = if hl_ok && max_b > 0 {
         let pct = raw_to_percent_range(cur_b, min_b, max_b);
@@ -815,8 +829,9 @@ impl Drop for PhysicalMonitorsGuard {
 fn get_physical_monitors(hmonitor: HMONITOR) -> Result<PhysicalMonitorsGuard, BackendError> {
     let mut count = 0u32;
     unsafe {
-        GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count)
-            .map_err(|e| BackendError::io(format!("GetNumberOfPhysicalMonitorsFromHMONITOR: {e}")))?;
+        GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count).map_err(|e| {
+            BackendError::io(format!("GetNumberOfPhysicalMonitorsFromHMONITOR: {e}"))
+        })?;
     }
     if count == 0 {
         return Ok(PhysicalMonitorsGuard {
@@ -989,11 +1004,20 @@ pub(crate) fn build_gamma_ramp(percent: u8) -> [[u16; 256]; 3] {
 
 fn apply_gamma_ramp(gdi_name: &str, percent: u8) -> Result<(), BackendError> {
     if gdi_name.is_empty() {
-        return Err(BackendError::unsupported("missing GDI device name for gamma ramp"));
+        return Err(BackendError::unsupported(
+            "missing GDI device name for gamma ramp",
+        ));
     }
     let driver: Vec<u16> = "DISPLAY\0".encode_utf16().collect();
     let device: Vec<u16> = gdi_name.encode_utf16().chain(std::iter::once(0)).collect();
-    let hdc = unsafe { CreateDCW(PCWSTR(driver.as_ptr()), PCWSTR(device.as_ptr()), PCWSTR::null(), None) };
+    let hdc = unsafe {
+        CreateDCW(
+            PCWSTR(driver.as_ptr()),
+            PCWSTR(device.as_ptr()),
+            PCWSTR::null(),
+            None,
+        )
+    };
     if hdc.is_invalid() {
         return Err(BackendError::io(format!("CreateDCW failed for {gdi_name}")));
     }
@@ -1006,7 +1030,9 @@ fn apply_gamma_ramp(gdi_name: &str, percent: u8) -> Result<(), BackendError> {
     if ok {
         Ok(())
     } else {
-        Err(BackendError::io(format!("SetDeviceGammaRamp failed for {gdi_name}")))
+        Err(BackendError::io(format!(
+            "SetDeviceGammaRamp failed for {gdi_name}"
+        )))
     }
 }
 
@@ -1041,7 +1067,10 @@ fn enumerate_hmonitors() -> HashMap<String, HMONITOR> {
 }
 
 fn open_lcd_handle() -> Option<HANDLE> {
-    let mut path: Vec<u16> = r"\\.\LCD".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut path: Vec<u16> = r"\\.\LCD"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path.as_mut_ptr()),

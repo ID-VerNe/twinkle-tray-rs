@@ -16,7 +16,9 @@ pub use brightness::{
     split_extended_minimum, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT, EXTENDED_MINIMUM_BREAKPOINT_MAX,
     SOFTWARE_BRIGHTNESS_MIN,
 };
-pub use feature_values::{get_feature_maximum, get_feature_raw_range, scale_feature, unscale_feature};
+pub use feature_values::{
+    get_feature_maximum, get_feature_raw_range, scale_feature, unscale_feature,
+};
 pub use monitor::{InputSource, MonitorInfo, MonitorType};
 pub use protocol::{decode_json_line, encode_json_line, Event, Request, Response};
 pub use sentinel::{default_sentinel_path, DdcSentinel, SentinelGuard, SentinelState};

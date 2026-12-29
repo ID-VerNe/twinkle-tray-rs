@@ -11,20 +11,20 @@ use tt_automation::light_sensor::{
 use tt_automation::scheduler::{AdjustmentEvent, SchedulerConfig, TimeScheduler};
 use tt_core::{
     apply_linked_delta_with_settings, default_settings_path, format_tray_tooltip,
-    load_settings_or_default, remap_from_hardware, remap_to_hardware, resolve_remap,
-    save_settings, set_monitor_remap, split_extended_minimum, AdjustmentTimeRule, AppSettings,
-    BackdropMode, HotkeyBinding, MonitorInfo, OverlayStyle, StoragePaths, ThemeMode,
+    load_settings_or_default, remap_from_hardware, remap_to_hardware, resolve_remap, save_settings,
+    set_monitor_remap, split_extended_minimum, AdjustmentTimeRule, AppSettings, BackdropMode,
+    HotkeyBinding, MonitorInfo, OverlayStyle, StoragePaths, ThemeMode,
     EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
-};
-use tt_updater::{
-    check_for_updates, download_and_verify, select_portable_asset, write_apply_script,
-    UpdateManifest, UpdateStatus, DEFAULT_FEED_URL,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
 use tt_platform::cli::{BrightnessOp, CliArgs};
 use tt_platform::hotkey::{parse_accelerator, register_hotkey, unregister_hotkey};
 use tt_platform::single_instance::decode_copydata;
+use tt_updater::{
+    check_for_updates, download_and_verify, select_portable_asset, write_apply_script,
+    UpdateManifest, UpdateStatus, DEFAULT_FEED_URL,
+};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -435,7 +435,10 @@ impl AppState {
                     true,
                 ),
                 UpdateStatus::Available { manifest } => (
-                    format!("{} v{}", self.panel_strings.update_available_label, manifest.version),
+                    format!(
+                        "{} v{}",
+                        self.panel_strings.update_available_label, manifest.version
+                    ),
                     "Download & Install".to_string(),
                     None,
                     true,
@@ -562,7 +565,11 @@ impl AppState {
             let gap = (20.0 * scale).round() as i32;
             let x = work.left + ((work.right - work.left) - w) / 2;
             let y = work.bottom - h - gap;
-            let timeout = self.settings.overlay_timeout_ms.max(800).min(u32::MAX as u64) as u32;
+            let timeout = self
+                .settings
+                .overlay_timeout_ms
+                .max(800)
+                .min(u32::MAX as u64) as u32;
             Some((self.overlay_hwnd, x, y, w, h, timeout))
         }
     }
@@ -934,13 +941,7 @@ impl AppState {
         self.render_panel();
     }
 
-    fn apply_slider_change(
-        &mut self,
-        index: usize,
-        kind: SliderKind,
-        val: u8,
-        force_send: bool,
-    ) {
+    fn apply_slider_change(&mut self, index: usize, kind: SliderKind, val: u8, force_send: bool) {
         match kind {
             SliderKind::Brightness => self.apply_brightness_change(index, val, force_send),
             SliderKind::Contrast => self.apply_contrast_change(index, val, force_send),
@@ -963,8 +964,7 @@ impl AppState {
 
     fn handle_hotkey_delta(&mut self, sign: i32) -> Vec<DeferredAction> {
         let step = self.settings.hotkey_percent.clamp(1, 50) as i32 * sign;
-        let updates =
-            apply_linked_delta_with_settings(&self.monitors, &self.settings, step, true);
+        let updates = apply_linked_delta_with_settings(&self.monitors, &self.settings, step, true);
         if updates.is_empty() {
             return Vec::new();
         }
@@ -1254,7 +1254,11 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
     };
     PanelStrings {
         title: pick("PANEL_TITLE", "Twinkle Tray", "Twinkle Tray"),
-        no_monitors: pick("PANEL_LABEL_NO_MONITORS", "No monitors detected", "未检测到显示器"),
+        no_monitors: pick(
+            "PANEL_LABEL_NO_MONITORS",
+            "No monitors detected",
+            "未检测到显示器",
+        ),
         retry: pick("GENERIC_REFRESH", "Retry", "重试"),
         mock_suffix: fixed("Mock", "模拟"),
         offline_suffix: fixed("Offline", "离线"),
@@ -1271,7 +1275,11 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         nav_features: pick("SETTINGS_SIDEBAR_FEATURES", "Features", "DDC/CI 功能"),
         nav_time: pick("SETTINGS_SIDEBAR_TIME", "Time Adjustments", "定时调整"),
         nav_hotkeys: pick("SETTINGS_SIDEBAR_HOTKEYS", "Hotkeys", "快捷键"),
-        nav_sensor: pick("SETTINGS_SIDEBAR_LIGHT_SENSOR", "Light Sensor", "光照传感器"),
+        nav_sensor: pick(
+            "SETTINGS_SIDEBAR_LIGHT_SENSOR",
+            "Light Sensor",
+            "光照传感器",
+        ),
         nav_about: fixed("About & Memory", "关于与内存"),
         close_label: pick("GENERIC_CLOSE", "Close", "关闭"),
         brightness_label: pick("PANEL_LABEL_BRIGHTNESS", "Brightness", "亮度"),
@@ -1284,19 +1292,38 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         ddc_off_label: fixed("DDC Off", "DDC 关"),
         hdr_sdr_label: fixed("HDR SDR", "HDR SDR"),
         gamma_label: fixed("Gamma", "Gamma"),
-        extend_min_label: pick("SETTINGS_MONITORS_EXTEND_MINIMUM_TITLE", "Extend Min", "扩展最低亮度"),
+        extend_min_label: pick(
+            "SETTINGS_MONITORS_EXTEND_MINIMUM_TITLE",
+            "Extend Min",
+            "扩展最低亮度",
+        ),
         add_rule_label: pick("SETTINGS_TIME_ADD", "Add Rule", "添加时间点"),
-        enable_sensor_label: pick("SETTINGS_LIGHT_SENSOR_ENABLE", "Enable sensor", "启用传感器"),
-        sensor_source_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_TITLE", "Sensor source", "传感器来源"),
+        enable_sensor_label: pick(
+            "SETTINGS_LIGHT_SENSOR_ENABLE",
+            "Enable sensor",
+            "启用传感器",
+        ),
+        sensor_source_label: pick(
+            "SETTINGS_LIGHT_SENSOR_TYPE_TITLE",
+            "Sensor source",
+            "传感器来源",
+        ),
         sensor_windows_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_WINDOWS", "Windows", "Windows"),
         sensor_fake_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_FAKE", "Fake", "模拟"),
         min_lux_label: fixed("Min Lux", "最低照度"),
         max_lux_label: fixed("Max Lux", "最高照度"),
         min_bright_label: fixed("Min Bright", "最低亮度"),
         max_bright_label: fixed("Max Bright", "最高亮度"),
-        no_monitors_settings: pick("PANEL_LABEL_NO_MONITORS", "No monitors detected", "未检测到显示器"),
+        no_monitors_settings: pick(
+            "PANEL_LABEL_NO_MONITORS",
+            "No monitors detected",
+            "未检测到显示器",
+        ),
         no_rules_hint: fixed("No time rules configured.", "尚未配置定时规则。"),
-        about_subtitle: fixed("Native Rust Win32 + Direct2D prototype", "原生 Rust Win32 + Direct2D 轻量实现"),
+        about_subtitle: fixed(
+            "Native Rust Win32 + Direct2D prototype",
+            "原生 Rust Win32 + Direct2D 轻量实现",
+        ),
         memory_title: fixed("Memory Footprint (Live)", "实时内存占用"),
         current_reading_label: fixed("Current lux", "当前照度"),
         unavailable_label: fixed("unavailable", "不可用"),
@@ -1387,7 +1414,16 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     state.try_borrow_mut().ok().map(|mut s| {
                         let _ = s.ensure_res();
                         let (hwnd, x, y, w, h) = s.compute_panel_rect();
-                        (hwnd, x, y, w, h, s.is_dark(), s.effective_backdrop(), s.is_win11)
+                        (
+                            hwnd,
+                            x,
+                            y,
+                            w,
+                            h,
+                            s.is_dark(),
+                            s.effective_backdrop(),
+                            s.is_win11,
+                        )
                     })
                 else {
                     continue;
@@ -1435,7 +1471,10 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 }
             }
             DeferredAction::ShowOverlay => {
-                let params = state.try_borrow().ok().and_then(|s| s.compute_overlay_rect());
+                let params = state
+                    .try_borrow()
+                    .ok()
+                    .and_then(|s| s.compute_overlay_rect());
                 let Some((hwnd, x, y, w, h, timeout)) = params else {
                     continue;
                 };
@@ -1476,7 +1515,12 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     state.try_borrow_mut().ok().map(|mut s| {
                         s.update_memory_stats();
                         let _ = s.ensure_res();
-                        (s.settings_hwnd, s.is_dark(), s.effective_backdrop(), s.is_win11)
+                        (
+                            s.settings_hwnd,
+                            s.is_dark(),
+                            s.effective_backdrop(),
+                            s.is_win11,
+                        )
                     })
                 else {
                     continue;
@@ -2191,10 +2235,12 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
-            let action = state
-                .try_borrow()
-                .ok()
-                .and_then(|s| s.registered_hotkeys.iter().find(|h| h.id == id).map(|h| h.action.clone()));
+            let action = state.try_borrow().ok().and_then(|s| {
+                s.registered_hotkeys
+                    .iter()
+                    .find(|h| h.id == id)
+                    .map(|h| h.action.clone())
+            });
             let acts = match action.as_deref() {
                 Some("brightness_up") => state
                     .try_borrow_mut()
@@ -2501,7 +2547,8 @@ unsafe extern "system" fn settings_wnd_proc(
                         changed = true;
                     }
                     SettingsHit::ScrollMinus => {
-                        s.settings.scroll_amount = s.settings.scroll_amount.saturating_sub(1).max(1);
+                        s.settings.scroll_amount =
+                            s.settings.scroll_amount.saturating_sub(1).max(1);
                         changed = true;
                     }
                     SettingsHit::ScrollPlus => {
@@ -2534,7 +2581,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     SettingsHit::MonitorToggleExtendMin(i) => {
-                        if let Some((key, ui_b)) = s.monitors.get(i).map(|m| (m.key.clone(), m.brightness)) {
+                        if let Some((key, ui_b)) =
+                            s.monitors.get(i).map(|m| (m.key.clone(), m.brightness))
+                        {
                             AppState::toggle_in_vec(&mut s.settings.extend_minimum_displays, &key);
                             s.send_monitor_brightness(i, ui_b);
                             changed = true;
@@ -2678,8 +2727,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     SettingsHit::SensorMinLuxMinus => {
                         let max_lux = s.settings.light_sensor.max_lux;
-                        s.settings.light_sensor.min_lux =
-                            (s.settings.light_sensor.min_lux - 25.0).max(0.0).min(max_lux);
+                        s.settings.light_sensor.min_lux = (s.settings.light_sensor.min_lux - 25.0)
+                            .max(0.0)
+                            .min(max_lux);
                         changed = true;
                     }
                     SettingsHit::SensorMinLuxPlus => {
@@ -2712,8 +2762,12 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     SettingsHit::SensorMaxBrightMinus => {
                         let min_b = s.settings.light_sensor.min_brightness;
-                        s.settings.light_sensor.max_brightness =
-                            s.settings.light_sensor.max_brightness.saturating_sub(5).max(min_b);
+                        s.settings.light_sensor.max_brightness = s
+                            .settings
+                            .light_sensor
+                            .max_brightness
+                            .saturating_sub(5)
+                            .max(min_b);
                         changed = true;
                     }
                     SettingsHit::SensorMaxBrightPlus => {
@@ -2791,10 +2845,16 @@ fn ensure_rt(
         };
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
-            pixelSize: D2D_SIZE_U { width: w, height: h },
+            pixelSize: D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
-        match res.d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+        match res
+            .d2d_factory
+            .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+        {
             Ok(rt) => {
                 *slot = Some(rt.clone());
                 Some(rt)
@@ -2811,7 +2871,10 @@ fn resize_rt(slot: &mut Option<ID2D1HwndRenderTarget>, hwnd: HWND) {
             let _ = GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(1) as u32;
             let h = (rc.bottom - rc.top).max(1) as u32;
-            let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
+            let _ = rt.Resize(&D2D_SIZE_U {
+                width: w,
+                height: h,
+            });
         }
     }
 }

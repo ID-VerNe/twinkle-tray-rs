@@ -130,9 +130,8 @@ pub fn set_autolaunch(
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(cmd_wide.as_ptr() as *const u8, cmd_wide.len() * 2) };
 
-    let status = unsafe {
-        RegSetValueExW(key.0, PCWSTR(name_wide.as_ptr()), 0, REG_SZ, Some(bytes))
-    };
+    let status =
+        unsafe { RegSetValueExW(key.0, PCWSTR(name_wide.as_ptr()), 0, REG_SZ, Some(bytes)) };
     if status != WIN32_ERROR(0) {
         return Err(PlatformError::win32("RegSetValueExW", status.0));
     }

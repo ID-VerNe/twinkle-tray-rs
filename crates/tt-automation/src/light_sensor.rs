@@ -92,9 +92,7 @@ pub fn get_brightness_from_lux(lux: f64, min_lux: f64, max_lux: f64) -> u8 {
     if !span.is_finite() || span <= 0.0 || !lux.is_finite() {
         return 0;
     }
-    (((lux - min_lux) / span) * 100.0)
-        .clamp(0.0, 100.0)
-        .round() as u8
+    (((lux - min_lux) / span) * 100.0).clamp(0.0, 100.0).round() as u8
 }
 
 /// Piecewise-linear curve interpolation with min/max brightness clamping.
@@ -115,7 +113,11 @@ pub fn get_brightness_from_curve(
     }
 
     let mut sorted = points.to_vec();
-    sorted.sort_by(|a, b| a.lux.partial_cmp(&b.lux).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(|a, b| {
+        a.lux
+            .partial_cmp(&b.lux)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     if lux <= sorted[0].lux {
         return sorted[0].brightness.clamp(lo, hi).round() as u8;
@@ -432,13 +434,15 @@ impl WindowsAmbientLightSensor {
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
             COINIT_MULTITHREADED,
         };
-        use windows::Win32::System::Variant::{VT_R4, VT_R8, VT_UI4, VT_I4};
+        use windows::Win32::System::Variant::{VT_I4, VT_R4, VT_R8, VT_UI4};
 
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             let should_uninit = hr.is_ok();
             if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-                return Err(SensorError::ReadFailed(format!("CoInitializeEx failed: {hr:?}")));
+                return Err(SensorError::ReadFailed(format!(
+                    "CoInitializeEx failed: {hr:?}"
+                )));
             }
 
             let result = (|| -> Result<(f64, usize), SensorError> {
@@ -450,7 +454,9 @@ impl WindowsAmbientLightSensor {
                     .GetSensorsByType(&SENSOR_TYPE_AMBIENT_LIGHT)
                     .map_err(|_| SensorError::Unavailable)?;
 
-                let count = collection.GetCount().map_err(|_| SensorError::Unavailable)?;
+                let count = collection
+                    .GetCount()
+                    .map_err(|_| SensorError::Unavailable)?;
                 if count == 0 {
                     return Err(SensorError::Unavailable);
                 }
@@ -674,7 +680,8 @@ mod tests {
         let settings = default_monitor_settings();
 
         let (u1, prev) = apply_monitor_brightness_from_lux(300.0, &monitors, &settings, None);
-        let (u2, prev) = apply_monitor_brightness_from_lux(450.0, &monitors, &settings, Some(&prev));
+        let (u2, prev) =
+            apply_monitor_brightness_from_lux(450.0, &monitors, &settings, Some(&prev));
         let (u3, _) = apply_monitor_brightness_from_lux(451.0, &monitors, &settings, Some(&prev));
 
         let mut all = Vec::new();
@@ -715,10 +722,7 @@ mod tests {
         let (u, _) = apply_monitor_brightness_from_lux(5.0, &m_ab, &settings, Some(&prev));
         all.extend(u);
 
-        assert_eq!(
-            all,
-            vec![("A".into(), 0), ("B".into(), 1), ("A".into(), 0)]
-        );
+        assert_eq!(all, vec![("A".into(), 0), ("B".into(), 1), ("A".into(), 0)]);
     }
 
     #[test]
@@ -827,9 +831,15 @@ mod tests {
         fake.push_sequence([20.0, 60.0]);
 
         let mut ctrl = LightSensorController::new(config);
-        assert_eq!(ctrl.poll(&mut fake, &monitors).unwrap(), vec![("MON1".into(), 20)]);
+        assert_eq!(
+            ctrl.poll(&mut fake, &monitors).unwrap(),
+            vec![("MON1".into(), 20)]
+        );
         // Smoothed average of (20, 60) = 40
-        assert_eq!(ctrl.poll(&mut fake, &monitors).unwrap(), vec![("MON1".into(), 40)]);
+        assert_eq!(
+            ctrl.poll(&mut fake, &monitors).unwrap(),
+            vec![("MON1".into(), 40)]
+        );
     }
 
     #[test]
@@ -837,7 +847,11 @@ mod tests {
         let mut sensor = WindowsAmbientLightSensor::new();
         match sensor.read_lux() {
             Ok(lux) => assert!(lux.is_finite() && lux >= 0.0),
-            Err(SensorError::Unavailable | SensorError::PermissionDenied | SensorError::ReadFailed(_)) => {}
+            Err(
+                SensorError::Unavailable
+                | SensorError::PermissionDenied
+                | SensorError::ReadFailed(_),
+            ) => {}
             Err(other) => panic!("unexpected error variant: {other:?}"),
         }
     }

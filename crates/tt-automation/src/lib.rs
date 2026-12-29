@@ -18,12 +18,12 @@ pub use light_sensor::{
     LuxCurvePoint, LuxSmoother, MonitorSensorSettings, SensorError, SensorKind,
     WindowsAmbientLightSensor,
 };
-pub use power::{
-    DisplayState, IdleTracker, IdleTransition, LidState, PowerEvent, PowerSource, PowerStatus,
-};
 #[cfg(windows)]
 pub use power::{
     decode_power_broadcast, query_idle_duration_ms, query_power_status, PowerNotificationGuard,
+};
+pub use power::{
+    DisplayState, IdleTracker, IdleTransition, LidState, PowerEvent, PowerSource, PowerStatus,
 };
 pub use scheduler::{
     compute_transition_step, parse_time, AdjustmentEvent, AdjustmentSpeed, LerpResult,

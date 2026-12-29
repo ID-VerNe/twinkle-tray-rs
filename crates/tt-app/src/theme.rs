@@ -85,9 +85,11 @@ pub fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
 }
 
 pub fn is_windows_11() -> bool {
-    if let Some(build_str) =
-        read_reg_string(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"))
-    {
+    if let Some(build_str) = read_reg_string(
+        HKEY_LOCAL_MACHINE,
+        w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+        w!("CurrentBuildNumber"),
+    ) {
         if let Ok(build) = build_str.trim().parse::<u32>() {
             return build >= 22000;
         }
@@ -127,7 +129,11 @@ pub fn resolve_is_dark(mode: ThemeMode) -> bool {
 
 pub fn read_windows_accent_color() -> (u8, u8, u8) {
     // DWM AccentColor is stored as ABGR DWORD
-    if let Some(abgr) = read_reg_dword(HKEY_CURRENT_USER, w!("SOFTWARE\\Microsoft\\Windows\\DWM"), w!("AccentColor")) {
+    if let Some(abgr) = read_reg_dword(
+        HKEY_CURRENT_USER,
+        w!("SOFTWARE\\Microsoft\\Windows\\DWM"),
+        w!("AccentColor"),
+    ) {
         let r = (abgr & 0xFF) as u8;
         let g = ((abgr >> 8) & 0xFF) as u8;
         let b = ((abgr >> 16) & 0xFF) as u8;
@@ -136,7 +142,11 @@ pub fn read_windows_accent_color() -> (u8, u8, u8) {
         }
     }
     // ColorizationColor is stored as ARGB DWORD
-    if let Some(argb) = read_reg_dword(HKEY_CURRENT_USER, w!("SOFTWARE\\Microsoft\\Windows\\DWM"), w!("ColorizationColor")) {
+    if let Some(argb) = read_reg_dword(
+        HKEY_CURRENT_USER,
+        w!("SOFTWARE\\Microsoft\\Windows\\DWM"),
+        w!("ColorizationColor"),
+    ) {
         let r = ((argb >> 16) & 0xFF) as u8;
         let g = ((argb >> 8) & 0xFF) as u8;
         let b = (argb & 0xFF) as u8;
@@ -342,7 +352,15 @@ fn read_reg_string(
         }
         let mut size: u32 = 0;
         let mut kind = REG_SZ;
-        if RegQueryValueExW(hkey, value_name, None, Some(&mut kind), None, Some(&mut size)).is_err()
+        if RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut size),
+        )
+        .is_err()
             || size == 0
         {
             let _ = RegCloseKey(hkey);

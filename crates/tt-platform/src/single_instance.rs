@@ -3,7 +3,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::slice;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
+};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -85,8 +87,7 @@ pub fn send_copydata_command(hwnd: isize, cmd_json: &str) -> Result<bool, Platfo
 /// Returns `Ok(false)` if no matching window exists.
 pub fn find_window_and_forward(class_name: &str, cmd: &CliArgs) -> Result<bool, PlatformError> {
     let wide = to_wide_null(class_name);
-    let hwnd = unsafe { FindWindowW(PCWSTR(wide.as_ptr()), PCWSTR::null()) }
-        .unwrap_or_default();
+    let hwnd = unsafe { FindWindowW(PCWSTR(wide.as_ptr()), PCWSTR::null()) }.unwrap_or_default();
     if hwnd.0.is_null() {
         return Ok(false);
     }

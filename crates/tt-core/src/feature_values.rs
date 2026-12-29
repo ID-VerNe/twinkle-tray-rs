@@ -14,12 +14,16 @@ pub fn get_feature_maximum(reported_max: u32) -> u32 {
 /// `min` rounds up and `max` rounds down so the slider never sends a value outside the range.
 /// Invalid bounds fall back to `[0, 100]`.
 pub fn get_feature_raw_range(reported_max: u32, min_pct: f64, max_pct: f64) -> (u32, u32) {
-    let (min, max) =
-        if min_pct.is_finite() && max_pct.is_finite() && min_pct >= 0.0 && max_pct <= 100.0 && min_pct <= max_pct {
-            (min_pct, max_pct)
-        } else {
-            (0.0, 100.0)
-        };
+    let (min, max) = if min_pct.is_finite()
+        && max_pct.is_finite()
+        && min_pct >= 0.0
+        && max_pct <= 100.0
+        && min_pct <= max_pct
+    {
+        (min_pct, max_pct)
+    } else {
+        (0.0, 100.0)
+    };
     let maximum = get_feature_maximum(reported_max) as f64;
     let low = ((min * maximum / 100.0).ceil()).min(maximum) as u32;
     let high = ((max * maximum / 100.0).floor()).max(low as f64) as u32;

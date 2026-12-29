@@ -41,7 +41,10 @@ mod tests {
     #[test]
     fn calver_parsing_handles_prefix_and_suffix() {
         assert_eq!(parse_calver("2026.1229.181200"), Some((2026, 1229, 181200)));
-        assert_eq!(parse_calver("v2026.1229.181200"), Some((2026, 1229, 181200)));
+        assert_eq!(
+            parse_calver("v2026.1229.181200"),
+            Some((2026, 1229, 181200))
+        );
         assert_eq!(
             parse_calver(" V2026.1222.202928-rc1 "),
             Some((2026, 1222, 202928))

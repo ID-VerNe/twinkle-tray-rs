@@ -86,17 +86,17 @@ fn parse_key_token(lower: &str) -> Option<u32> {
             return Some(ch as u32);
         }
         return match ch {
-            b'-' => Some(0xBD), // VK_OEM_MINUS
-            b'=' => Some(0xBB), // VK_OEM_PLUS
-            b',' => Some(0xBC), // VK_OEM_COMMA
-            b'.' => Some(0xBE), // VK_OEM_PERIOD
-            b'/' => Some(0xBF), // VK_OEM_2
-            b';' => Some(0xBA), // VK_OEM_1
+            b'-' => Some(0xBD),  // VK_OEM_MINUS
+            b'=' => Some(0xBB),  // VK_OEM_PLUS
+            b',' => Some(0xBC),  // VK_OEM_COMMA
+            b'.' => Some(0xBE),  // VK_OEM_PERIOD
+            b'/' => Some(0xBF),  // VK_OEM_2
+            b';' => Some(0xBA),  // VK_OEM_1
             b'\'' => Some(0xDE), // VK_OEM_7
-            b'[' => Some(0xDB), // VK_OEM_4
-            b']' => Some(0xDD), // VK_OEM_6
+            b'[' => Some(0xDB),  // VK_OEM_4
+            b']' => Some(0xDD),  // VK_OEM_6
             b'\\' => Some(0xDC), // VK_OEM_5
-            b'`' => Some(0xC0), // VK_OEM_3
+            b'`' => Some(0xC0),  // VK_OEM_3
             _ => None,
         };
     }

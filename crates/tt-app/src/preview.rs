@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use tt_core::{
-    AdjustmentTimeRule, AppSettings, HotkeyBinding, MonitorInfo, ThemeMode,
-};
+use tt_core::{AdjustmentTimeRule, AppSettings, HotkeyBinding, MonitorInfo, ThemeMode};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::GENERIC_WRITE;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1RenderTarget, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 };
@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, WICBitmapCacheOnDemand, WICBitmapEncoderNoCache,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 
 use crate::ipc::WorkerStatus;
@@ -48,7 +49,13 @@ pub fn render_settings_preview(
 ) -> windows::core::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let result = render_settings_inner(output_path, theme_override, tab, PanelStrings::default(), false);
+        let result = render_settings_inner(
+            output_path,
+            theme_override,
+            tab,
+            PanelStrings::default(),
+            false,
+        );
         CoUninitialize();
         result
     }
@@ -64,7 +71,8 @@ pub fn render_settings_preview_with_strings(
 ) -> windows::core::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let result = render_settings_inner(output_path, theme_override, tab, strings, extra_monitor);
+        let result =
+            render_settings_inner(output_path, theme_override, tab, strings, extra_monitor);
         CoUninitialize();
         result
     }
@@ -162,7 +170,8 @@ unsafe fn render_panel_inner(
         }
     }
 
-    let layout = PanelLayout::compute_with_settings(PANEL_WIDTH_DIP, &monitors, &expanded, &settings);
+    let layout =
+        PanelLayout::compute_with_settings(PANEL_WIDTH_DIP, &monitors, &expanded, &settings);
     let strings = PanelStrings::default();
 
     render_to_png(&res, output_path, layout.width, layout.height, |rt| {
@@ -210,37 +219,43 @@ unsafe fn render_settings_inner(
         private_mb: 1.18,
     });
 
-    render_to_png(&res, output_path, SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP, |rt| {
-        let state = SettingsRenderState {
-            settings: &settings,
-            monitors: &monitors,
-            active_tab: tab,
-            self_mem,
-            worker_mem,
-            worker_status: WorkerStatus::Mock,
-            current_lux: Some(285.0),
-            hovered: SettingsHit::None,
-            backdrop_transparent: false,
-            scroll_y: 0.0,
-            update: UpdateViewState {
-                app_version: "2026.1229.181200",
-                storage_path: "%LOCALAPPDATA%\\TwinkleTrayRs",
-                status_text: "Up to date (latest checked just now)",
-                button_label: "Check for updates",
-                progress: None,
-                action_enabled: true,
-            },
-            strings: &strings,
-        };
-        draw_settings_window(
-            rt,
-            &res,
-            &palette,
-            &state,
-            SETTINGS_WIDTH_DIP,
-            SETTINGS_HEIGHT_DIP,
-        );
-    })
+    render_to_png(
+        &res,
+        output_path,
+        SETTINGS_WIDTH_DIP,
+        SETTINGS_HEIGHT_DIP,
+        |rt| {
+            let state = SettingsRenderState {
+                settings: &settings,
+                monitors: &monitors,
+                active_tab: tab,
+                self_mem,
+                worker_mem,
+                worker_status: WorkerStatus::Mock,
+                current_lux: Some(285.0),
+                hovered: SettingsHit::None,
+                backdrop_transparent: false,
+                scroll_y: 0.0,
+                update: UpdateViewState {
+                    app_version: "2026.1229.181200",
+                    storage_path: "%LOCALAPPDATA%\\TwinkleTrayRs",
+                    status_text: "Up to date (latest checked just now)",
+                    button_label: "Check for updates",
+                    progress: None,
+                    action_enabled: true,
+                },
+                strings: &strings,
+            };
+            draw_settings_window(
+                rt,
+                &res,
+                &palette,
+                &state,
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+            );
+        },
+    )
 }
 
 unsafe fn render_overlay_inner(
@@ -296,7 +311,9 @@ where
         ..Default::default()
     };
 
-    let rt = res.d2d_factory.CreateWicBitmapRenderTarget(&bitmap, &rt_props)?;
+    let rt = res
+        .d2d_factory
+        .CreateWicBitmapRenderTarget(&bitmap, &rt_props)?;
     rt.BeginDraw();
     draw(&rt);
     rt.EndDraw(None, None)?;

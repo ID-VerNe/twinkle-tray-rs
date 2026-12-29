@@ -66,7 +66,12 @@ pub trait MonitorBackend {
     fn get_vcp_feature(&mut self, id: &str, code: u8) -> Result<(u32, u32), BackendError>;
 
     /// Writes an arbitrary VCP feature code.
-    fn set_vcp_feature(&mut self, id: &str, code: u8, value: u16) -> Result<(u32, u32), BackendError>;
+    fn set_vcp_feature(
+        &mut self,
+        id: &str,
+        code: u8,
+        value: u16,
+    ) -> Result<(u32, u32), BackendError>;
 }
 
 /// Deterministic mock backend for testing UI/IPC without DDC/CI hardware.
@@ -137,7 +142,14 @@ impl MonitorBackend for MockBackend {
             )));
         }
         let vol_max = get_volume_maximum(u32::from(mon.volume), mon.volume_max, None);
-        let raw = scale_volume(f64::from(clamped), u32::from(mon.volume), vol_max, None, 0.0, 100.0);
+        let raw = scale_volume(
+            f64::from(clamped),
+            u32::from(mon.volume),
+            vol_max,
+            None,
+            0.0,
+            100.0,
+        );
         mon.volume = clamped;
         mon.volume_max = vol_max;
         mon.features.insert(0x62, (raw, vol_max));
@@ -209,7 +221,12 @@ impl MonitorBackend for MockBackend {
         Ok((cur, max))
     }
 
-    fn set_vcp_feature(&mut self, id: &str, code: u8, value: u16) -> Result<(u32, u32), BackendError> {
+    fn set_vcp_feature(
+        &mut self,
+        id: &str,
+        code: u8,
+        value: u16,
+    ) -> Result<(u32, u32), BackendError> {
         let mon = self.find_mut(id)?;
         let max = mon.features.get(&code).map(|&(_, m)| m).unwrap_or(100);
         let val = u32::from(value);
@@ -243,7 +260,10 @@ impl MonitorBackend for MockBackend {
 /// Parses a Windows monitor device path such as
 /// `\\?\DISPLAY#DELA1C2#4&1a2b3c4d&0&UID12345#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}`
 /// into `(id, key, hwid)`.
-pub fn parse_device_path(device_path: &str, fallback_index: usize) -> (String, String, Vec<String>) {
+pub fn parse_device_path(
+    device_path: &str,
+    fallback_index: usize,
+) -> (String, String, Vec<String>) {
     let trimmed = device_path
         .strip_prefix(r"\\?\")
         .or_else(|| device_path.strip_prefix(r"\\.\"))
@@ -330,7 +350,12 @@ pub fn parse_input_sources_from_capabilities(caps: &str) -> Vec<InputSource> {
         } else if ch == b')' {
             depth -= 1;
             i += 1;
-        } else if depth == 1 && (ch == b'6') && i + 2 < sbytes.len() && sbytes[i + 1] == b'0' && sbytes[i + 2] == b'(' {
+        } else if depth == 1
+            && (ch == b'6')
+            && i + 2 < sbytes.len()
+            && sbytes[i + 1] == b'0'
+            && sbytes[i + 2] == b'('
+        {
             // Ensure token boundary before "60("
             let prev_ok = i == 0 || sbytes[i - 1].is_ascii_whitespace() || sbytes[i - 1] == b')';
             if prev_ok {
