@@ -15,6 +15,8 @@ tt-automation = { path = "../tt-automation" }
 tt-platform = { path = "../tt-platform" }
 tt-updater = { path = "../tt-updater" }
 serde_json.workspace = true
+accesskit = "0.18"
+accesskit_windows = "0.26"
 windows = { version = "0.58", features = [
     "Foundation_Numerics",
     "Win32_Foundation",

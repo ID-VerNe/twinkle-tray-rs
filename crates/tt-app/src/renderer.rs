@@ -35,6 +35,9 @@ pub const OVERLAY_WIDTH_DIP: f32 = 216.0;
 pub const SETTINGS_WIDTH_DIP: f32 = 720.0;
 pub const SETTINGS_HEIGHT_DIP: f32 = 500.0;
 pub const SETTINGS_SIDEBAR_WIDTH_DIP: f32 = 188.0;
+pub const MIN_TARGET_SIZE_DIP: f32 = 24.0;
+pub const TOGGLE_WIDTH_DIP: f32 = 44.0;
+pub const TOGGLE_HEIGHT_DIP: f32 = 24.0;
 
 /// Shared overlay window dimensions `(width_dip, height_dip)` for live windows and PNG previews.
 pub fn overlay_dimensions(monitor_count: usize, classic: bool) -> (f32, f32) {
@@ -136,6 +139,7 @@ pub struct PanelStrings {
     pub no_monitors: Cow<'static, str>,
     pub retry: Cow<'static, str>,
     pub mock_suffix: Cow<'static, str>,
+    pub connecting_suffix: Cow<'static, str>,
     pub offline_suffix: Cow<'static, str>,
     pub contrast_label: Cow<'static, str>,
     pub volume_label: Cow<'static, str>,
@@ -268,6 +272,7 @@ impl Default for PanelStrings {
             no_monitors: Cow::Borrowed("No monitors detected"),
             retry: Cow::Borrowed("Retry"),
             mock_suffix: Cow::Borrowed("Mock"),
+            connecting_suffix: Cow::Borrowed("Connecting"),
             offline_suffix: Cow::Borrowed("Offline"),
             contrast_label: Cow::Borrowed("Contrast"),
             volume_label: Cow::Borrowed("Volume"),
@@ -435,6 +440,25 @@ pub enum PanelHit {
     RefreshButton,
     SettingsButton,
     RetryButton,
+}
+
+impl PanelHit {
+    pub fn is_footer_button(&self) -> bool {
+        matches!(
+            self,
+            Self::FooterPowerButton | Self::LinkButton | Self::RefreshButton | Self::SettingsButton
+        )
+    }
+
+    pub fn slider_info(&self) -> Option<(&str, SliderKind)> {
+        match self {
+            Self::BrightnessSlider(id) => Some((id.as_str(), SliderKind::Brightness)),
+            Self::ContrastSlider(id) => Some((id.as_str(), SliderKind::Contrast)),
+            Self::VolumeSlider(id) => Some((id.as_str(), SliderKind::Volume)),
+            Self::SdrSlider(id) => Some((id.as_str(), SliderKind::Sdr)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -705,9 +729,9 @@ impl PanelLayout {
         let mut banner_dismiss_rect = None;
 
         if let Some(b) = banner {
-            let banner_h = 74.0;
+            let banner_h = 78.0;
             let br = rect(content_left, y, content_right, y + banner_h);
-            let btn_top = br.bottom - 26.0;
+            let btn_top = br.bottom - (MIN_TARGET_SIZE_DIP + 6.0);
             let btn_bottom = br.bottom - 6.0;
             let mut bx = br.left + 8.0;
             if b.show_retry {
@@ -1136,6 +1160,307 @@ impl PanelLayout {
         }
         PanelHit::None
     }
+
+    /// Returns ordered visible interactive targets and their DIP rectangles in visual reading order.
+    pub fn focus_order(&self) -> Vec<(PanelHit, D2D_RECT_F)> {
+        let mut items = Vec::new();
+        if let Some(r) = self.banner_retry_rect {
+            items.push((PanelHit::BannerRetry, r));
+        }
+        if let Some(r) = self.banner_reenable_rect {
+            items.push((PanelHit::BannerReenableDdc, r));
+        }
+        if let Some(r) = self.banner_dismiss_rect {
+            items.push((PanelHit::BannerDismiss, r));
+        }
+        for row in &self.rows {
+            if let Some(r) = row.power_btn_rect {
+                items.push((PanelHit::PowerButton(row.monitor_id.clone()), r));
+            }
+            if let Some(r) = row.features_toggle_rect {
+                items.push((PanelHit::FeaturesToggle(row.monitor_id.clone()), r));
+            }
+            items.push((
+                PanelHit::BrightnessSlider(row.monitor_id.clone()),
+                row.brightness_slider.hit,
+            ));
+            if let Some(cs) = row.contrast_slider {
+                items.push((PanelHit::ContrastSlider(row.monitor_id.clone()), cs.hit));
+            }
+            if let Some(mb) = row.mute_btn_rect {
+                items.push((PanelHit::MuteToggle(row.monitor_id.clone()), mb));
+            }
+            if let Some(vs) = row.volume_slider {
+                items.push((PanelHit::VolumeSlider(row.monitor_id.clone()), vs.hit));
+            }
+            if let Some(ss) = row.sdr_slider {
+                items.push((PanelHit::SdrSlider(row.monitor_id.clone()), ss.hit));
+            }
+            for pill in &row.input_pills {
+                items.push((
+                    PanelHit::InputButton(row.monitor_id.clone(), pill.code),
+                    pill.rect,
+                ));
+            }
+        }
+        if let Some(r) = self.empty_retry_rect {
+            items.push((PanelHit::RetryButton, r));
+        }
+        items.push((PanelHit::FooterPowerButton, self.power_btn));
+        items.push((PanelHit::LinkButton, self.link_btn));
+        items.push((PanelHit::RefreshButton, self.refresh_btn));
+        items.push((PanelHit::SettingsButton, self.settings_btn));
+        items
+    }
+
+    pub fn footer_anchor_rect(&self, target: &PanelHit) -> Option<D2D_RECT_F> {
+        match target {
+            PanelHit::FooterPowerButton => Some(self.power_btn),
+            PanelHit::LinkButton => Some(self.link_btn),
+            PanelHit::RefreshButton => Some(self.refresh_btn),
+            PanelHit::SettingsButton => Some(self.settings_btn),
+            _ => None,
+        }
+    }
+
+    /// Computes the clamped DIP rectangle for a footer button tooltip (5 DIP above anchor).
+    pub fn footer_tooltip_rect(&self, target: &PanelHit, text: &str) -> Option<D2D_RECT_F> {
+        let anchor = self.footer_anchor_rect(target)?;
+        let w = (text.chars().count() as f32 * 6.2 + 16.0).clamp(52.0, 150.0);
+        let h = 22.0;
+        let cx = (anchor.left + anchor.right) * 0.5;
+        let left = (cx - w * 0.5).clamp(8.0, (self.width - w - 8.0).max(8.0));
+        let top = (anchor.top - h - 5.0).max(4.0);
+        Some(rect(left, top, left + w, top + h))
+    }
+
+    /// Returns whether `(x, y)` lies inside the active footer tooltip or the 5 DIP vertical bridge
+    /// connecting it to its anchor button (horizontally clamped so moving sideways onto an adjacent
+    /// footer button switches tooltips immediately).
+    pub fn hit_test_footer_tooltip_zone(
+        &self,
+        target: &PanelHit,
+        text: &str,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let Some(anchor) = self.footer_anchor_rect(target) else {
+            return false;
+        };
+        let Some(tip) = self.footer_tooltip_rect(target, text) else {
+            return false;
+        };
+        if hit_rect(tip, x, y) {
+            return true;
+        }
+        let bridge_left = anchor.left.min(tip.left);
+        let bridge_right = anchor.right.max(tip.right);
+        let bridge = rect(bridge_left, tip.bottom, bridge_right, anchor.top);
+        hit_rect(bridge, x, y)
+    }
+}
+
+pub fn footer_tooltip_text<'a>(target: &PanelHit, strings: &'a PanelStrings) -> Option<&'a str> {
+    match target {
+        PanelHit::FooterPowerButton => Some(strings.sleep_tooltip.as_ref()),
+        PanelHit::LinkButton => Some(strings.link_tooltip.as_ref()),
+        PanelHit::RefreshButton => Some(strings.refresh_tooltip.as_ref()),
+        PanelHit::SettingsButton => Some(strings.settings_tooltip.as_ref()),
+        _ => None,
+    }
+}
+
+/// Resolves which footer tooltip (if any) should be shown, preferring pointer hover over keyboard
+/// focus and respecting Escape dismissal for the active target.
+pub fn resolve_active_footer_tooltip<'a>(
+    hovered: &PanelHit,
+    focused: &PanelHit,
+    keyboard_focus_visible: bool,
+    dismissed_for: Option<&PanelHit>,
+    strings: &'a PanelStrings,
+) -> Option<(PanelHit, &'a str)> {
+    let candidate = if hovered.is_footer_button() {
+        Some(hovered)
+    } else if keyboard_focus_visible && focused.is_footer_button() {
+        Some(focused)
+    } else {
+        None
+    }?;
+    if dismissed_for == Some(candidate) {
+        return None;
+    }
+    let text = footer_tooltip_text(candidate, strings)?;
+    Some((candidate.clone(), text))
+}
+
+/// Formats the panel footer title including non-color worker status suffixes.
+pub fn panel_footer_title(worker_status: WorkerStatus, strings: &PanelStrings) -> String {
+    match worker_status {
+        WorkerStatus::Mock => format!("{} · {}", strings.title, strings.mock_suffix),
+        WorkerStatus::Connecting => format!("{} · {}", strings.title, strings.connecting_suffix),
+        WorkerStatus::Disconnected => format!("{} · {}", strings.title, strings.offline_suffix),
+        WorkerStatus::Live => strings.title.to_string(),
+    }
+}
+
+pub fn step_focus_index(len: usize, current: Option<usize>, backward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, backward) {
+        (None, false) => 0,
+        (None, true) => len - 1,
+        (Some(idx), false) => (idx + 1) % len,
+        (Some(idx), true) => (idx + len - 1) % len,
+    })
+}
+
+pub fn clamp_panel_focus(current: &PanelHit, layout: &PanelLayout) -> PanelHit {
+    if *current == PanelHit::None {
+        return PanelHit::None;
+    }
+    let order = layout.focus_order();
+    if order.iter().any(|(h, _)| h == current) {
+        return current.clone();
+    }
+    order
+        .first()
+        .map(|(h, _)| h.clone())
+        .unwrap_or(PanelHit::None)
+}
+
+pub fn clamp_settings_focus(
+    current: SettingsHit,
+    layout: &SettingsLayout,
+    settings: &AppSettings,
+) -> SettingsHit {
+    if current == SettingsHit::None {
+        return SettingsHit::None;
+    }
+    let order = layout.focus_order(settings);
+    if order.iter().any(|(h, _)| *h == current) {
+        return current;
+    }
+    // Try nearest valid neighbor for indexed controls before falling back to active tab.
+    match current {
+        SettingsHit::MonitorMoveUp(i)
+        | SettingsHit::MonitorMoveDown(i)
+        | SettingsHit::MonitorRename(i)
+        | SettingsHit::MonitorCycleVcp(i)
+        | SettingsHit::MonitorMinMinus(i)
+        | SettingsHit::MonitorMinPlus(i)
+        | SettingsHit::MonitorMaxMinus(i)
+        | SettingsHit::MonitorMaxPlus(i)
+        | SettingsHit::MonitorToggleHide(i)
+        | SettingsHit::MonitorToggleDisableDdc(i)
+        | SettingsHit::MonitorToggleHdrSdr(i)
+        | SettingsHit::MonitorToggleGamma(i)
+        | SettingsHit::MonitorToggleExtendMin(i) => {
+            if !layout.monitor_cards.is_empty() {
+                let clamped = i.min(layout.monitor_cards.len() - 1);
+                return SettingsHit::MonitorRename(clamped);
+            }
+        }
+        SettingsHit::TimeRuleTimeMinus(i)
+        | SettingsHit::TimeRuleTimePlus(i)
+        | SettingsHit::TimeRuleBrightMinus(i)
+        | SettingsHit::TimeRuleBrightPlus(i)
+        | SettingsHit::TimeRuleCycleSun(i)
+        | SettingsHit::TimeRuleToggle(i)
+        | SettingsHit::TimeRuleRemove(i) => {
+            if !layout.time_rows.is_empty() {
+                let clamped = i.min(layout.time_rows.len() - 1);
+                return SettingsHit::TimeRuleTimeMinus(clamped);
+            }
+            return SettingsHit::TimeRuleAdd;
+        }
+        SettingsHit::HotkeyBadge(i)
+        | SettingsHit::HotkeyToggle(i)
+        | SettingsHit::HotkeyCycleAction(i)
+        | SettingsHit::HotkeyCycleTarget(i)
+        | SettingsHit::HotkeyPresetMinus(i)
+        | SettingsHit::HotkeyPresetPlus(i)
+        | SettingsHit::HotkeyRemove(i) => {
+            if !layout.hotkey_rows.is_empty() {
+                let clamped = i.min(layout.hotkey_rows.len() - 1);
+                return SettingsHit::HotkeyBadge(clamped);
+            }
+            return SettingsHit::HotkeyAdd;
+        }
+        _ => {}
+    }
+    SettingsHit::Tab(layout.active_tab)
+}
+
+/// Computes an updated `scroll_y` that brings `target_rect` fully inside `viewport`.
+pub fn compute_scroll_for_rect(
+    target_rect: D2D_RECT_F,
+    viewport: D2D_RECT_F,
+    scroll_y: f32,
+    max_scroll: f32,
+) -> f32 {
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let pad = 6.0;
+    let mut next = scroll_y;
+    if target_rect.top < viewport.top + pad {
+        next -= (viewport.top + pad) - target_rect.top;
+    } else if target_rect.bottom > viewport.bottom - pad {
+        next += target_rect.bottom - (viewport.bottom - pad);
+    }
+    next.clamp(0.0, max_scroll)
+}
+
+pub fn is_scrollable_settings_hit(tab: SettingsTab, hit: SettingsHit) -> bool {
+    match tab {
+        SettingsTab::Monitors => matches!(
+            hit,
+            SettingsHit::MonitorMoveUp(_)
+                | SettingsHit::MonitorMoveDown(_)
+                | SettingsHit::MonitorRename(_)
+                | SettingsHit::MonitorCycleVcp(_)
+                | SettingsHit::MonitorMinMinus(_)
+                | SettingsHit::MonitorMinPlus(_)
+                | SettingsHit::MonitorMaxMinus(_)
+                | SettingsHit::MonitorMaxPlus(_)
+                | SettingsHit::MonitorToggleHide(_)
+                | SettingsHit::MonitorToggleDisableDdc(_)
+                | SettingsHit::MonitorToggleHdrSdr(_)
+                | SettingsHit::MonitorToggleGamma(_)
+                | SettingsHit::MonitorToggleExtendMin(_)
+        ),
+        SettingsTab::TimeAdjustments => matches!(
+            hit,
+            SettingsHit::TimeRuleTimeMinus(_)
+                | SettingsHit::TimeRuleTimePlus(_)
+                | SettingsHit::TimeRuleBrightMinus(_)
+                | SettingsHit::TimeRuleBrightPlus(_)
+                | SettingsHit::TimeRuleCycleSun(_)
+                | SettingsHit::TimeRuleToggle(_)
+                | SettingsHit::TimeRuleRemove(_)
+                | SettingsHit::TimeRuleAdd
+                | SettingsHit::SunCalcLatMinus
+                | SettingsHit::SunCalcLatPlus
+                | SettingsHit::SunCalcLonMinus
+                | SettingsHit::SunCalcLonPlus
+                | SettingsHit::TimeSpeedCycle
+                | SettingsHit::TimeToggleAnimate
+                | SettingsHit::TimeToggleWakeCatchup
+                | SettingsHit::TimePriorityCycle
+        ),
+        SettingsTab::Hotkeys => matches!(
+            hit,
+            SettingsHit::HotkeyBadge(_)
+                | SettingsHit::HotkeyToggle(_)
+                | SettingsHit::HotkeyCycleAction(_)
+                | SettingsHit::HotkeyCycleTarget(_)
+                | SettingsHit::HotkeyPresetMinus(_)
+                | SettingsHit::HotkeyPresetPlus(_)
+                | SettingsHit::HotkeyRemove(_)
+        ),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1325,10 +1650,10 @@ impl SettingsLayout {
 
         let content_left = sb_w + 26.0;
         let content_right = width - 26.0;
-        let toggle_w = 42.0;
-        let toggle_h = if has_warning_banner { 20.0 } else { 21.0 };
+        let toggle_w = TOGGLE_WIDTH_DIP;
+        let toggle_h = TOGGLE_HEIGHT_DIP;
         let toggle_left = content_right - toggle_w;
-        let seg_h = if has_warning_banner { 23.0 } else { 24.0 };
+        let seg_h = MIN_TARGET_SIZE_DIP;
 
         let make_segs3 = |y: f32| {
             let seg_w = 64.0;
@@ -1368,23 +1693,23 @@ impl SettingsLayout {
 
         // Optional recovery / save warning banner at top of General tab
         let (warning_banner_rect, warning_dismiss_btn) = if has_warning_banner {
-            let br = rect(content_left, 62.0, content_right, 94.0);
+            let br = rect(content_left, 58.0, content_right, 88.0);
             let dismiss = rect(
                 br.right - 68.0,
-                br.top + 4.0,
+                br.top + 3.0,
                 br.right - 6.0,
-                br.bottom - 4.0,
+                br.top + 3.0 + MIN_TARGET_SIZE_DIP,
             );
             (Some(br), Some(dismiss))
         } else {
             (None, None)
         };
 
-        // General tab rows (tight clean spacing leaving room for bottom utility buttons)
+        // General tab rows (all interactive controls >= 24x24 DIP, non-overlapping inside 500 DIP height)
         let (seg_y0, seg_step, tog_y0, tog_step, step_y) = if has_warning_banner {
-            (98.0, 26.0, 258.0, 21.0, 410.0)
+            (92.0, 26.0, 250.0, 25.0, 428.0)
         } else {
-            (64.0, 28.0, 236.0, 23.0, 404.0)
+            (62.0, 27.0, 228.0, 27.0, 422.0)
         };
         let theme_btns = make_segs3(seg_y0);
         let backdrop_btns = make_segs3(seg_y0 + seg_step);
@@ -1392,12 +1717,7 @@ impl SettingsLayout {
         let tray_style_btns = make_segs2(seg_y0 + seg_step * 3.0);
         let sleep_action_btns = make_segs2(seg_y0 + seg_step * 4.0);
         let tb_y = seg_y0 + seg_step * 5.0;
-        let taskbar_pos_btn = rect(
-            content_right - 118.0,
-            tb_y,
-            content_right,
-            tb_y + seg_h + 2.0,
-        );
+        let taskbar_pos_btn = rect(content_right - 118.0, tb_y, content_right, tb_y + seg_h);
         let toggle_auto_launch = rect(toggle_left, tog_y0, content_right, tog_y0 + toggle_h);
         let toggle_linked = rect(
             toggle_left,
@@ -1563,21 +1883,21 @@ impl SettingsLayout {
             );
             let move_down = rect(
                 content_right - 140.0,
-                my + 10.0,
-                content_right - 118.0,
-                my + 30.0,
+                my + 8.0,
+                content_right - 140.0 + MIN_TARGET_SIZE_DIP,
+                my + 8.0 + MIN_TARGET_SIZE_DIP,
             );
             let move_up = rect(
-                move_down.left - 24.0,
-                my + 10.0,
-                move_down.left - 2.0,
-                my + 30.0,
+                move_down.left - 4.0 - MIN_TARGET_SIZE_DIP,
+                my + 8.0,
+                move_down.left - 4.0,
+                my + 8.0 + MIN_TARGET_SIZE_DIP,
             );
             let rename_btn = rect(
                 move_up.left - 62.0,
-                my + 10.0,
+                my + 8.0,
                 move_up.left - 6.0,
-                my + 30.0,
+                my + 8.0 + MIN_TARGET_SIZE_DIP,
             );
 
             let pill_h = 24.0;
@@ -1661,10 +1981,10 @@ impl SettingsLayout {
 
             let remove_btn = rect(content_right - 34.0, sy, content_right - 10.0, sy + sh);
             let toggle = rect(
-                remove_btn.left - 50.0,
-                ty + 11.5,
+                remove_btn.left - 8.0 - toggle_w,
+                sy,
                 remove_btn.left - 8.0,
-                ty + 32.5,
+                sy + toggle_h,
             );
             time_rows.push(TimeRuleRowLayout {
                 row,
@@ -1714,16 +2034,16 @@ impl SettingsLayout {
         let time_speed_btn = rect(mid_x - 102.0, opt_r1_y, mid_x - 12.0, opt_r1_y + 24.0);
         let time_animate_toggle = rect(
             content_right - 12.0 - toggle_w,
-            opt_r1_y + 1.5,
+            opt_r1_y,
             content_right - 12.0,
-            opt_r1_y + 1.5 + toggle_h,
+            opt_r1_y + toggle_h,
         );
         let time_priority_btn = rect(mid_x - 144.0, opt_r2_y, mid_x - 12.0, opt_r2_y + 24.0);
         let time_wake_toggle = rect(
             content_right - 12.0 - toggle_w,
-            opt_r2_y + 1.5,
+            opt_r2_y,
             content_right - 12.0,
-            opt_r2_y + 1.5 + toggle_h,
+            opt_r2_y + toggle_h,
         );
 
         // Hotkeys tab (scrollable list above pinned footer controls)
@@ -1746,14 +2066,14 @@ impl SettingsLayout {
                 top_y + 24.0,
             );
             let toggle = rect(
-                remove_btn.left - 50.0,
-                top_y + 1.5,
+                remove_btn.left - 8.0 - toggle_w,
+                top_y,
                 remove_btn.left - 8.0,
-                top_y + 1.5 + toggle_h,
+                top_y + toggle_h,
             );
             let badge_rect = rect(toggle.left - 122.0, top_y, toggle.left - 10.0, top_y + 24.0);
             let bot_y = hy + 34.0;
-            let bot_h = 22.0;
+            let bot_h = MIN_TARGET_SIZE_DIP;
             let action_btn = rect(
                 content_left + 12.0,
                 bot_y,
@@ -1763,25 +2083,25 @@ impl SettingsLayout {
             let target_btn = rect(
                 action_btn.right + 6.0,
                 bot_y,
-                action_btn.right + 144.0,
+                action_btn.right + 142.0,
                 bot_y + bot_h,
             );
             let preset_minus = rect(
                 target_btn.right + 8.0,
                 bot_y,
-                target_btn.right + 30.0,
+                target_btn.right + 8.0 + MIN_TARGET_SIZE_DIP,
                 bot_y + bot_h,
             );
             let preset_val = rect(
                 preset_minus.right,
                 bot_y,
-                preset_minus.right + 122.0,
+                preset_minus.right + 120.0,
                 bot_y + bot_h,
             );
             let preset_plus = rect(
                 preset_val.right,
                 bot_y,
-                preset_val.right + 22.0,
+                preset_val.right + MIN_TARGET_SIZE_DIP,
                 bot_y + bot_h,
             );
             hotkey_rows.push(HotkeyRowLayout {
@@ -2248,6 +2568,166 @@ impl SettingsLayout {
         }
         SettingsHit::None
     }
+
+    /// Returns ordered interactive targets and their DIP rectangles in visual reading order for
+    /// keyboard focus traversal and UI Automation tree construction.
+    pub fn focus_order(&self, settings: &AppSettings) -> Vec<(SettingsHit, D2D_RECT_F)> {
+        let mut items = Vec::new();
+        for (i, &tab) in SettingsTab::ALL.iter().enumerate() {
+            items.push((SettingsHit::Tab(tab), self.tab_rects[i]));
+        }
+        match self.active_tab {
+            SettingsTab::General => {
+                if let Some(r) = self.warning_dismiss_btn {
+                    items.push((SettingsHit::DismissSettingsWarning, r));
+                }
+                items.push((SettingsHit::ThemeSystem, self.theme_btns[0]));
+                items.push((SettingsHit::ThemeDark, self.theme_btns[1]));
+                items.push((SettingsHit::ThemeLight, self.theme_btns[2]));
+                items.push((SettingsHit::BackdropMica, self.backdrop_btns[0]));
+                items.push((SettingsHit::BackdropAcrylic, self.backdrop_btns[1]));
+                items.push((SettingsHit::BackdropSolid, self.backdrop_btns[2]));
+                items.push((SettingsHit::OverlayStyleWin11, self.overlay_style_btns[0]));
+                items.push((SettingsHit::OverlayStyleClassic, self.overlay_style_btns[1]));
+                items.push((SettingsHit::TrayStyleSun, self.tray_style_btns[0]));
+                items.push((SettingsHit::TrayStylePercent, self.tray_style_btns[1]));
+                items.push((SettingsHit::SleepActionWindows, self.sleep_action_btns[0]));
+                items.push((SettingsHit::SleepActionDdc, self.sleep_action_btns[1]));
+                items.push((SettingsHit::TaskbarPosCycle, self.taskbar_pos_btn));
+                items.push((SettingsHit::ToggleAutoLaunch, self.toggle_auto_launch));
+                items.push((SettingsHit::ToggleLinked, self.toggle_linked));
+                items.push((SettingsHit::TogglePercentage, self.toggle_percentage));
+                items.push((SettingsHit::ToggleCompactPanel, self.toggle_compact));
+                items.push((SettingsHit::ToggleHideClosedLid, self.toggle_hide_lid));
+                items.push((
+                    SettingsHit::ToggleHardwareRendering,
+                    self.toggle_hardware_rendering,
+                ));
+                items.push((SettingsHit::ToggleMock, self.toggle_mock));
+                items.push((SettingsHit::ScrollMinus, self.scroll_minus));
+                items.push((SettingsHit::ScrollPlus, self.scroll_plus));
+                items.push((SettingsHit::OverlayTimeoutMinus, self.overlay_timeout_minus));
+                items.push((SettingsHit::OverlayTimeoutPlus, self.overlay_timeout_plus));
+                items.push((SettingsHit::OpenSettingsFile, self.open_settings_btn));
+                if let (Some(confirm_r), Some(cancel_r)) =
+                    (self.reset_confirm_btn, self.reset_cancel_btn)
+                {
+                    items.push((SettingsHit::ConfirmResetSettings, confirm_r));
+                    items.push((SettingsHit::CancelResetSettings, cancel_r));
+                } else {
+                    items.push((SettingsHit::ResetSettings, self.reset_settings_btn));
+                    if let Some(report_r) = self.generate_report_btn {
+                        items.push((SettingsHit::GenerateReport, report_r));
+                    }
+                }
+            }
+            SettingsTab::Monitors => {
+                for (i, card) in self.monitor_cards.iter().enumerate() {
+                    items.push((SettingsHit::MonitorRename(i), card.rename_btn));
+                    items.push((SettingsHit::MonitorMoveUp(i), card.move_up));
+                    items.push((SettingsHit::MonitorMoveDown(i), card.move_down));
+                    items.push((SettingsHit::MonitorMinMinus(i), card.min_minus));
+                    items.push((SettingsHit::MonitorMinPlus(i), card.min_plus));
+                    items.push((SettingsHit::MonitorMaxMinus(i), card.max_minus));
+                    items.push((SettingsHit::MonitorMaxPlus(i), card.max_plus));
+                    items.push((SettingsHit::MonitorCycleVcp(i), card.vcp_btn));
+                    items.push((SettingsHit::MonitorToggleHide(i), card.toggle_hide));
+                    items.push((
+                        SettingsHit::MonitorToggleDisableDdc(i),
+                        card.toggle_disable_ddc,
+                    ));
+                    items.push((SettingsHit::MonitorToggleHdrSdr(i), card.toggle_hdr_sdr));
+                    items.push((SettingsHit::MonitorToggleGamma(i), card.toggle_gamma));
+                    items.push((
+                        SettingsHit::MonitorToggleExtendMin(i),
+                        card.toggle_extend_min,
+                    ));
+                }
+            }
+            SettingsTab::Features => {
+                items.push((
+                    SettingsHit::ToggleFeatureContrast,
+                    self.toggle_feat_contrast,
+                ));
+                items.push((SettingsHit::ToggleFeatureVolume, self.toggle_feat_volume));
+                items.push((SettingsHit::ToggleFeatureInput, self.toggle_feat_input));
+                items.push((SettingsHit::ToggleFeaturePower, self.toggle_feat_power));
+            }
+            SettingsTab::TimeAdjustments => {
+                for (i, row) in self.time_rows.iter().enumerate() {
+                    items.push((SettingsHit::TimeRuleTimeMinus(i), row.time_minus));
+                    items.push((SettingsHit::TimeRuleTimePlus(i), row.time_plus));
+                    items.push((SettingsHit::TimeRuleBrightMinus(i), row.bright_minus));
+                    items.push((SettingsHit::TimeRuleBrightPlus(i), row.bright_plus));
+                    items.push((SettingsHit::TimeRuleCycleSun(i), row.sun_btn));
+                    items.push((SettingsHit::TimeRuleToggle(i), row.toggle));
+                    items.push((SettingsHit::TimeRuleRemove(i), row.remove_btn));
+                }
+                items.push((SettingsHit::TimeRuleAdd, self.time_add_btn));
+                items.push((SettingsHit::SunCalcLatMinus, self.lat_minus));
+                items.push((SettingsHit::SunCalcLatPlus, self.lat_plus));
+                items.push((SettingsHit::SunCalcLonMinus, self.lon_minus));
+                items.push((SettingsHit::SunCalcLonPlus, self.lon_plus));
+                items.push((SettingsHit::TimeSpeedCycle, self.time_speed_btn));
+                items.push((SettingsHit::TimeToggleAnimate, self.time_animate_toggle));
+                items.push((SettingsHit::TimePriorityCycle, self.time_priority_btn));
+                items.push((SettingsHit::TimeToggleWakeCatchup, self.time_wake_toggle));
+            }
+            SettingsTab::Hotkeys => {
+                for (i, row) in self.hotkey_rows.iter().enumerate() {
+                    items.push((SettingsHit::HotkeyBadge(i), row.badge_rect));
+                    items.push((SettingsHit::HotkeyToggle(i), row.toggle));
+                    items.push((SettingsHit::HotkeyRemove(i), row.remove_btn));
+                    items.push((SettingsHit::HotkeyCycleAction(i), row.action_btn));
+                    let action = settings
+                        .hotkeys
+                        .get(i)
+                        .map(|hk| hk.action.as_str())
+                        .unwrap_or("brightness_up");
+                    if hotkey_action_has_target(action) {
+                        items.push((SettingsHit::HotkeyCycleTarget(i), row.target_btn));
+                    }
+                    if hotkey_action_has_preset(action) {
+                        items.push((SettingsHit::HotkeyPresetMinus(i), row.preset_minus));
+                        items.push((SettingsHit::HotkeyPresetPlus(i), row.preset_plus));
+                    }
+                }
+                items.push((SettingsHit::HotkeyAdd, self.hotkey_add_btn));
+                items.push((SettingsHit::HotkeyStepMinus, self.hotkey_step_minus));
+                items.push((SettingsHit::HotkeyStepPlus, self.hotkey_step_plus));
+            }
+            SettingsTab::LightSensor => {
+                items.push((SettingsHit::ToggleLightSensor, self.toggle_light_sensor));
+                items.push((SettingsHit::SensorSourceWindows, self.sensor_source_btns[0]));
+                items.push((SettingsHit::SensorSourceFake, self.sensor_source_btns[1]));
+                items.push((SettingsHit::SensorMinLuxMinus, self.sensor_min_lux_minus));
+                items.push((SettingsHit::SensorMinLuxPlus, self.sensor_min_lux_plus));
+                items.push((SettingsHit::SensorMaxLuxMinus, self.sensor_max_lux_minus));
+                items.push((SettingsHit::SensorMaxLuxPlus, self.sensor_max_lux_plus));
+                items.push((
+                    SettingsHit::SensorMinBrightMinus,
+                    self.sensor_min_bright_minus,
+                ));
+                items.push((
+                    SettingsHit::SensorMinBrightPlus,
+                    self.sensor_min_bright_plus,
+                ));
+                items.push((
+                    SettingsHit::SensorMaxBrightMinus,
+                    self.sensor_max_bright_minus,
+                ));
+                items.push((
+                    SettingsHit::SensorMaxBrightPlus,
+                    self.sensor_max_bright_plus,
+                ));
+            }
+            SettingsTab::About => {
+                items.push((SettingsHit::CheckOrApplyUpdate, self.update_btn));
+            }
+        }
+        items.push((SettingsHit::CloseButton, self.close_btn));
+        items
+    }
 }
 
 fn hash_bool_slice(flags: &[bool]) -> u64 {
@@ -2509,6 +2989,9 @@ pub struct PanelRenderState<'a> {
     pub worker_status: WorkerStatus,
     pub expanded_features: &'a HashSet<String>,
     pub hovered: &'a PanelHit,
+    pub focused: &'a PanelHit,
+    pub keyboard_focus_visible: bool,
+    pub tooltip_dismissed_for: Option<&'a PanelHit>,
     pub active_slider: Option<(&'a str, SliderKind)>,
     pub backdrop_transparent: bool,
     pub rounded_clip: bool,
@@ -2548,6 +3031,8 @@ pub struct SettingsRenderState<'a> {
     pub worker_status: WorkerStatus,
     pub current_lux: Option<f64>,
     pub hovered: SettingsHit,
+    pub focused: SettingsHit,
+    pub keyboard_focus_visible: bool,
     pub backdrop_transparent: bool,
     pub update: UpdateViewState<'a>,
     pub report_status: Option<&'a str>,
@@ -3051,18 +3536,14 @@ pub fn draw_brightness_panel(
                 radiusX: 3.5,
                 radiusY: 3.5,
             };
-            rt.FillEllipse(&dot, &dot_brush);
+            if state.worker_status == WorkerStatus::Connecting {
+                rt.DrawEllipse(&dot, &dot_brush, 1.5, None);
+            } else {
+                rt.FillEllipse(&dot, &dot_brush);
+            }
         }
 
-        let title_label = match state.worker_status {
-            WorkerStatus::Mock => {
-                format!("{} · {}", state.strings.title, state.strings.mock_suffix)
-            }
-            WorkerStatus::Disconnected => {
-                format!("{} · {}", state.strings.title, state.strings.offline_suffix)
-            }
-            _ => state.strings.title.to_string(),
-        };
+        let title_label = panel_footer_title(state.worker_status, state.strings);
         if let Some(text_brush) = brushes.get(rt, palette.text_secondary) {
             let title_rect = rect(
                 33.0,
@@ -3099,7 +3580,7 @@ pub fn draw_brightness_panel(
             layout.link_btn,
             *state.hovered == PanelHit::LinkButton,
             state.settings.linked_levels,
-            IconKind::Link,
+            link_icon_kind(state.settings.linked_levels),
         );
         draw_icon_button(
             rt,
@@ -3122,22 +3603,28 @@ pub fn draw_brightness_panel(
             IconKind::Settings,
         );
 
-        // Hover tooltip for footer icon buttons
-        let tooltip = match state.hovered {
-            PanelHit::FooterPowerButton => {
-                Some((layout.power_btn, state.strings.sleep_tooltip.as_ref()))
+        // Keyboard focus ring for the active panel control
+        if state.keyboard_focus_visible && *state.focused != PanelHit::None {
+            if let Some((_, focus_rect)) = layout
+                .focus_order()
+                .into_iter()
+                .find(|(hit, _)| hit == state.focused)
+            {
+                draw_focus_ring(rt, brushes, palette, focus_rect, 5.0);
             }
-            PanelHit::LinkButton => Some((layout.link_btn, state.strings.link_tooltip.as_ref())),
-            PanelHit::RefreshButton => {
-                Some((layout.refresh_btn, state.strings.refresh_tooltip.as_ref()))
+        }
+
+        // Hover or keyboard-focus tooltip for footer icon buttons (Escape-dismissible)
+        if let Some((target, text)) = resolve_active_footer_tooltip(
+            state.hovered,
+            state.focused,
+            state.keyboard_focus_visible,
+            state.tooltip_dismissed_for,
+            state.strings,
+        ) {
+            if let Some(tip_rect) = layout.footer_tooltip_rect(&target, text) {
+                draw_tooltip(rt, res, brushes, palette, tip_rect, text);
             }
-            PanelHit::SettingsButton => {
-                Some((layout.settings_btn, state.strings.settings_tooltip.as_ref()))
-            }
-            _ => None,
-        };
-        if let Some((anchor, text)) = tooltip {
-            draw_tooltip(rt, res, brushes, palette, anchor, text, layout.width);
         }
 
         // Outer hairline border
@@ -3162,17 +3649,10 @@ fn draw_tooltip(
     res: &RenderResources,
     brushes: &mut BrushCache,
     palette: &Palette,
-    anchor: D2D_RECT_F,
+    tip_rect: D2D_RECT_F,
     text: &str,
-    max_width: f32,
 ) {
     unsafe {
-        let w = (text.chars().count() as f32 * 6.2 + 16.0).clamp(52.0, 150.0);
-        let h = 22.0;
-        let cx = (anchor.left + anchor.right) * 0.5;
-        let left = (cx - w * 0.5).clamp(8.0, (max_width - w - 8.0).max(8.0));
-        let top = (anchor.top - h - 5.0).max(4.0);
-        let tip_rect = rect(left, top, left + w, top + h);
         let rr = D2D1_ROUNDED_RECT {
             rect: tip_rect,
             radiusX: 4.0,
@@ -3187,6 +3667,34 @@ fn draw_tooltip(
         if let Some(fg) = brushes.get(rt, palette.text_primary) {
             let _ = res.fmt_badge.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             draw_text(rt, res, text, &res.fmt_badge, &tip_rect, &fg);
+        }
+    }
+}
+
+/// Draws a high-contrast two-tone outer/inner keyboard focus outline around `r`.
+fn draw_focus_ring(
+    rt: &ID2D1RenderTarget,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    r: D2D_RECT_F,
+    radius: f32,
+) {
+    unsafe {
+        let inner = D2D1_ROUNDED_RECT {
+            rect: rect(r.left - 1.0, r.top - 1.0, r.right + 1.0, r.bottom + 1.0),
+            radiusX: radius + 1.0,
+            radiusY: radius + 1.0,
+        };
+        let outer = D2D1_ROUNDED_RECT {
+            rect: rect(r.left - 2.5, r.top - 2.5, r.right + 2.5, r.bottom + 2.5),
+            radiusX: radius + 2.0,
+            radiusY: radius + 2.0,
+        };
+        if let Some(inner_b) = brushes.get(rt, palette.window_bg_solid) {
+            rt.DrawRoundedRectangle(&inner, &inner_b, 1.25, None);
+        }
+        if let Some(outer_b) = brushes.get(rt, palette.text_primary) {
+            rt.DrawRoundedRectangle(&outer, &outer_b, 2.0, None);
         }
     }
 }
@@ -3437,7 +3945,7 @@ fn draw_monitor_row(
                 palette,
                 power_rect,
                 ButtonState { hovered, active },
-                IconKind::Power,
+                power_icon_kind(monitor.power_on),
                 if active {
                     palette.status_warn
                 } else {
@@ -3705,6 +4213,16 @@ fn draw_small_icon_btn(
                     radiusY: 4.0,
                 };
                 rt.FillRoundedRectangle(&rr, &b);
+            }
+            if active {
+                if let Some(border_b) = brushes.get(rt, icon_color) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
+                }
             }
         }
         if let Some(brush) = brushes.get(rt, icon_color) {
@@ -4238,6 +4756,24 @@ pub fn draw_settings_window(
             false,
             state.hovered == SettingsHit::CloseButton,
         );
+
+        // Keyboard focus ring for the active settings control
+        if state.keyboard_focus_visible && state.focused != SettingsHit::None {
+            if let Some((_, focus_rect)) = layout
+                .focus_order(state.settings)
+                .into_iter()
+                .find(|(hit, _)| *hit == state.focused)
+            {
+                let scrollable = is_scrollable_settings_hit(state.active_tab, state.focused);
+                if scrollable {
+                    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                draw_focus_ring(rt, brushes, palette, focus_rect, 5.0);
+                if scrollable {
+                    rt.PopAxisAlignedClip();
+                }
+            }
+        }
     }
 }
 
@@ -6694,17 +7230,19 @@ fn draw_toggle(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IconKind {
     Monitor,
     Laptop,
     Link,
+    LinkOff,
     Refresh,
     Settings,
     Contrast,
     Volume,
     VolumeMuted,
     Power,
+    PowerOff,
     Sun,
     InputSource,
     ChevronDown,
@@ -6714,6 +7252,22 @@ enum IconKind {
     Keyboard,
     Sensor,
     Info,
+}
+
+fn link_icon_kind(linked: bool) -> IconKind {
+    if linked {
+        IconKind::Link
+    } else {
+        IconKind::LinkOff
+    }
+}
+
+fn power_icon_kind(power_on: bool) -> IconKind {
+    if power_on {
+        IconKind::Power
+    } else {
+        IconKind::PowerOff
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6736,6 +7290,14 @@ fn draw_icon_button(
                     radiusY: 5.0,
                 };
                 rt.FillRoundedRectangle(&rr, &ab);
+            }
+            if let Some(border_b) = brushes.get(rt, palette.accent_text) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
             }
         } else if hovered {
             if let Some(hb) = brushes.get(rt, palette.button_hover) {
@@ -6863,6 +7425,44 @@ fn draw_vector_icon(
                 };
                 rt.DrawRoundedRectangle(&left, brush, sw, Some(&res.round_stroke));
                 rt.DrawRoundedRectangle(&right, brush, sw, Some(&res.round_stroke));
+            }
+            IconKind::LinkOff => {
+                // Separated chain links with a clear diagonal slash
+                let left = D2D1_ROUNDED_RECT {
+                    rect: rect(
+                        cx - radius * 0.96,
+                        cy - radius * 0.35,
+                        cx - radius * 0.10,
+                        cy + radius * 0.45,
+                    ),
+                    radiusX: radius * 0.38,
+                    radiusY: radius * 0.38,
+                };
+                let right = D2D1_ROUNDED_RECT {
+                    rect: rect(
+                        cx + radius * 0.10,
+                        cy - radius * 0.45,
+                        cx + radius * 0.96,
+                        cy + radius * 0.35,
+                    ),
+                    radiusX: radius * 0.38,
+                    radiusY: radius * 0.38,
+                };
+                rt.DrawRoundedRectangle(&left, brush, sw, Some(&res.round_stroke));
+                rt.DrawRoundedRectangle(&right, brush, sw, Some(&res.round_stroke));
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx - radius * 0.85,
+                        y: cy - radius * 0.85,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + radius * 0.85,
+                        y: cy + radius * 0.85,
+                    },
+                    brush,
+                    sw * 1.1,
+                    Some(&res.round_stroke),
+                );
             }
             IconKind::Refresh => {
                 let r = radius * 0.78;
@@ -7076,8 +7676,8 @@ fn draw_vector_icon(
                     );
                 }
             }
-            IconKind::Power => {
-                // U+E7E8 equivalent: open ring at top + vertical stem
+            IconKind::Power | IconKind::PowerOff => {
+                // U+E7E8 equivalent: open ring at top + vertical stem (+ diagonal slash for PowerOff)
                 let r = radius * 0.78;
                 let mut prev = Matrix3x2::default();
                 rt.GetTransform(&mut prev);
@@ -7110,6 +7710,21 @@ fn draw_vector_icon(
                     sw,
                     Some(&res.round_stroke),
                 );
+                if matches!(icon, IconKind::PowerOff) {
+                    rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: cx - radius * 0.85,
+                            y: cy - radius * 0.85,
+                        },
+                        D2D_POINT_2F {
+                            x: cx + radius * 0.85,
+                            y: cy + radius * 0.85,
+                        },
+                        brush,
+                        sw * 1.1,
+                        Some(&res.round_stroke),
+                    );
+                }
             }
             IconKind::Sun => {
                 let core = radius * 0.44;
@@ -7835,5 +8450,281 @@ mod tests {
         assert_eq!(cache.len(), 0);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    fn rects_overlap(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+        let eps = 0.01;
+        a.left + eps < b.right
+            && b.left + eps < a.right
+            && a.top + eps < b.bottom
+            && b.top + eps < a.bottom
+    }
+
+    #[test]
+    fn settings_all_tabs_meet_minimum_target_size_and_do_not_overlap() {
+        let settings = AppSettings {
+            adjustment_times: vec![
+                tt_core::AdjustmentTimeRule {
+                    time: "08:00".to_string(),
+                    brightness: 80,
+                    enabled: true,
+                    ..Default::default()
+                },
+                tt_core::AdjustmentTimeRule {
+                    time: "sunset".to_string(),
+                    brightness: 40,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            hotkeys: vec![
+                tt_core::HotkeyBinding {
+                    id: "hk1".to_string(),
+                    name: "Up".to_string(),
+                    accelerator: "Ctrl+Alt+Up".to_string(),
+                    action: "brightness_up".to_string(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                tt_core::HotkeyBinding {
+                    id: "hk2".to_string(),
+                    name: "Cycle".to_string(),
+                    accelerator: "Ctrl+Alt+B".to_string(),
+                    action: "cycle_brightness".to_string(),
+                    enabled: true,
+                    cycle_presets: vec![25, 50, 100],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let conflicts = [false, true];
+        for &tab in &SettingsTab::ALL {
+            for has_warning in [false, true] {
+                for reset_confirm in [false, true] {
+                    if tab != SettingsTab::General && (has_warning || reset_confirm) {
+                        continue;
+                    }
+                    let layout = SettingsLayout::compute(
+                        SETTINGS_WIDTH_DIP,
+                        SETTINGS_HEIGHT_DIP,
+                        tab,
+                        2,
+                        settings.adjustment_times.len(),
+                        settings.hotkeys.len(),
+                        &conflicts,
+                        0.0,
+                        reset_confirm,
+                        has_warning,
+                    );
+                    let targets = layout.focus_order(&settings);
+                    assert!(!targets.is_empty(), "tab={tab:?} should have focus targets");
+                    for (hit, r) in &targets {
+                        let w = r.right - r.left;
+                        let h = r.bottom - r.top;
+                        assert!(
+                            w >= MIN_TARGET_SIZE_DIP - 0.01 && h >= MIN_TARGET_SIZE_DIP - 0.01,
+                            "tab={tab:?} hit={hit:?} undersized: {w}x{h} DIP (has_warning={has_warning})"
+                        );
+                    }
+                    for i in 0..targets.len() {
+                        for j in (i + 1)..targets.len() {
+                            let (hi, ri) = &targets[i];
+                            let (hj, rj) = &targets[j];
+                            // Only compare pairs that are both in the same layer (both pinned or both scrollable).
+                            let si = is_scrollable_settings_hit(tab, *hi);
+                            let sj = is_scrollable_settings_hit(tab, *hj);
+                            if si == sj {
+                                assert!(
+                                    !rects_overlap(*ri, *rj),
+                                    "tab={tab:?} overlap between {hi:?} ({ri:?}) and {hj:?} ({rj:?}) (has_warning={has_warning})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panel_controls_meet_minimum_target_size_and_do_not_overlap() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        if let Some(m) = monitors.first_mut() {
+            m.is_hdr = true;
+            m.supports_contrast = true;
+            m.supports_volume = true;
+            m.supports_power = true;
+            m.supports_input = true;
+        }
+        let mut expanded = HashSet::new();
+        expanded.insert(monitors[0].id.clone());
+        let banner = PanelBanner {
+            severity: BannerSeverity::Warning,
+            message: "DDC/CI quarantined".to_string(),
+            show_retry: true,
+            quarantined_monitor_id: Some(monitors[0].id.clone()),
+        };
+
+        for compact in [false, true] {
+            let settings = AppSettings {
+                compact_panel: compact,
+                enable_contrast: true,
+                enable_volume: true,
+                enable_input_switch: true,
+                enable_power: true,
+                ..Default::default()
+            };
+
+            let layout = PanelLayout::compute_with_banner(
+                PANEL_WIDTH_DIP,
+                &monitors,
+                &expanded,
+                &settings,
+                Some(&banner),
+            );
+            let targets = layout.focus_order();
+            assert!(!targets.is_empty());
+            for (hit, r) in &targets {
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                assert!(
+                    w >= MIN_TARGET_SIZE_DIP - 0.01 && h >= MIN_TARGET_SIZE_DIP - 0.01,
+                    "panel compact={compact} hit={hit:?} undersized: {w}x{h} DIP"
+                );
+            }
+            for i in 0..targets.len() {
+                for j in (i + 1)..targets.len() {
+                    let (hi, ri) = &targets[i];
+                    let (hj, rj) = &targets[j];
+                    assert!(
+                        !rects_overlap(*ri, *rj),
+                        "panel compact={compact} overlap between {hi:?} ({ri:?}) and {hj:?} ({rj:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn footer_status_title_and_toggle_icons_convey_state_without_color() {
+        let strings = PanelStrings::default();
+        assert_eq!(
+            panel_footer_title(WorkerStatus::Live, &strings),
+            "Twinkle Tray"
+        );
+        assert_eq!(
+            panel_footer_title(WorkerStatus::Connecting, &strings),
+            "Twinkle Tray · Connecting"
+        );
+        assert_eq!(
+            panel_footer_title(WorkerStatus::Mock, &strings),
+            "Twinkle Tray · Mock"
+        );
+        assert_eq!(
+            panel_footer_title(WorkerStatus::Disconnected, &strings),
+            "Twinkle Tray · Offline"
+        );
+
+        assert_eq!(link_icon_kind(true), IconKind::Link);
+        assert_eq!(link_icon_kind(false), IconKind::LinkOff);
+        assert_eq!(power_icon_kind(true), IconKind::Power);
+        assert_eq!(power_icon_kind(false), IconKind::PowerOff);
+    }
+
+    #[test]
+    fn footer_tooltip_geometry_bridge_focus_and_two_step_escape() {
+        let monitors = MonitorInfo::mock_monitors();
+        let settings = AppSettings::default();
+        let strings = PanelStrings::default();
+        let layout = PanelLayout::compute_with_settings(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &HashSet::new(),
+            &settings,
+        );
+
+        // Tooltip rect is clamped inside panel width and positioned 5 DIP above anchor.
+        let tip = layout
+            .footer_tooltip_rect(&PanelHit::SettingsButton, &strings.settings_tooltip)
+            .expect("settings tooltip rect");
+        assert!(tip.left >= 8.0);
+        assert!(tip.right <= layout.width - 8.0 + 0.01);
+        assert!((layout.settings_btn.top - tip.bottom - 5.0).abs() < 0.01);
+
+        // Pointer in the 5 DIP vertical bridge between anchor and tooltip stays in tooltip zone.
+        let cx = (layout.settings_btn.left + layout.settings_btn.right) * 0.5;
+        let bridge_y = tip.bottom + 2.5;
+        assert!(layout.hit_test_footer_tooltip_zone(
+            &PanelHit::SettingsButton,
+            &strings.settings_tooltip,
+            cx,
+            bridge_y
+        ));
+        // Pointer inside tooltip rect itself stays in tooltip zone, while hit_test stays None.
+        let tip_cx = (tip.left + tip.right) * 0.5;
+        let tip_cy = (tip.top + tip.bottom) * 0.5;
+        assert!(layout.hit_test_footer_tooltip_zone(
+            &PanelHit::SettingsButton,
+            &strings.settings_tooltip,
+            tip_cx,
+            tip_cy
+        ));
+        assert_eq!(layout.hit_test(tip_cx, tip_cy), PanelHit::None);
+
+        // Focus-triggered tooltip shows when keyboard_focus_visible is true.
+        let resolved = resolve_active_footer_tooltip(
+            &PanelHit::None,
+            &PanelHit::LinkButton,
+            true,
+            None,
+            &strings,
+        );
+        assert_eq!(
+            resolved,
+            Some((PanelHit::LinkButton, strings.link_tooltip.as_ref()))
+        );
+
+        // Hover takes precedence over keyboard focus when both apply.
+        let resolved_hover = resolve_active_footer_tooltip(
+            &PanelHit::RefreshButton,
+            &PanelHit::LinkButton,
+            true,
+            None,
+            &strings,
+        );
+        assert_eq!(
+            resolved_hover,
+            Some((PanelHit::RefreshButton, strings.refresh_tooltip.as_ref()))
+        );
+
+        // Two-step Escape dismissal suppresses tooltip for the active target.
+        let dismissed = resolve_active_footer_tooltip(
+            &PanelHit::None,
+            &PanelHit::LinkButton,
+            true,
+            Some(&PanelHit::LinkButton),
+            &strings,
+        );
+        assert!(dismissed.is_none());
+    }
+
+    #[test]
+    fn focus_step_and_scroll_into_view_behave_cleanly() {
+        assert_eq!(step_focus_index(0, None, false), None);
+        assert_eq!(step_focus_index(5, None, false), Some(0));
+        assert_eq!(step_focus_index(5, None, true), Some(4));
+        assert_eq!(step_focus_index(5, Some(4), false), Some(0));
+        assert_eq!(step_focus_index(5, Some(0), true), Some(4));
+
+        let viewport = rect(212.0, 66.0, 696.0, 448.0);
+        // Control below viewport scrolls down.
+        let below = rect(214.0, 500.0, 300.0, 524.0);
+        let scrolled_down = compute_scroll_for_rect(below, viewport, 0.0, 200.0);
+        assert!(scrolled_down > 0.0);
+        // Control above viewport scrolls up.
+        let above = rect(214.0, 10.0, 300.0, 34.0);
+        let scrolled_up = compute_scroll_for_rect(above, viewport, 120.0, 200.0);
+        assert!(scrolled_up < 120.0);
     }
 }
