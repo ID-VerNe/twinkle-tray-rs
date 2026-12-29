@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use tt_core::{
-    percent_to_sdr_nits, uses_gamma_slider, AppSettings, BackdropMode, MonitorInfo, MonitorType,
-    OverlayStyle, ThemeMode,
+    percent_to_sdr_nits, resolve_remap, uses_gamma_slider, AppSettings, BackdropMode, MonitorInfo,
+    MonitorType, OverlayStyle, ThemeMode,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -12,8 +12,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -72,6 +73,34 @@ pub struct PanelStrings {
     pub nav_hotkeys: Cow<'static, str>,
     pub nav_sensor: Cow<'static, str>,
     pub nav_about: Cow<'static, str>,
+    // Common & Settings labels
+    pub close_label: Cow<'static, str>,
+    pub brightness_label: Cow<'static, str>,
+    pub min_label: Cow<'static, str>,
+    pub max_label: Cow<'static, str>,
+    pub raw_label: Cow<'static, str>,
+    pub hide_label: Cow<'static, str>,
+    pub hidden_label: Cow<'static, str>,
+    pub ddc_on_label: Cow<'static, str>,
+    pub ddc_off_label: Cow<'static, str>,
+    pub hdr_sdr_label: Cow<'static, str>,
+    pub gamma_label: Cow<'static, str>,
+    pub extend_min_label: Cow<'static, str>,
+    pub add_rule_label: Cow<'static, str>,
+    pub enable_sensor_label: Cow<'static, str>,
+    pub sensor_source_label: Cow<'static, str>,
+    pub sensor_windows_label: Cow<'static, str>,
+    pub sensor_fake_label: Cow<'static, str>,
+    pub min_lux_label: Cow<'static, str>,
+    pub max_lux_label: Cow<'static, str>,
+    pub min_bright_label: Cow<'static, str>,
+    pub max_bright_label: Cow<'static, str>,
+    pub no_monitors_settings: Cow<'static, str>,
+    pub no_rules_hint: Cow<'static, str>,
+    pub about_subtitle: Cow<'static, str>,
+    pub memory_title: Cow<'static, str>,
+    pub current_reading_label: Cow<'static, str>,
+    pub unavailable_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -97,6 +126,39 @@ impl Default for PanelStrings {
             nav_hotkeys: Cow::Borrowed("Hotkeys"),
             nav_sensor: Cow::Borrowed("Light Sensor"),
             nav_about: Cow::Borrowed("About & Memory"),
+            close_label: Cow::Borrowed("Close"),
+            brightness_label: Cow::Borrowed("Brightness"),
+            min_label: Cow::Borrowed("Min"),
+            max_label: Cow::Borrowed("Max"),
+            raw_label: Cow::Borrowed("Raw"),
+            hide_label: Cow::Borrowed("Hide"),
+            hidden_label: Cow::Borrowed("Hidden"),
+            ddc_on_label: Cow::Borrowed("DDC On"),
+            ddc_off_label: Cow::Borrowed("DDC Off"),
+            hdr_sdr_label: Cow::Borrowed("HDR SDR"),
+            gamma_label: Cow::Borrowed("Gamma"),
+            extend_min_label: Cow::Borrowed("Extend Min"),
+            add_rule_label: Cow::Borrowed("+ Add Rule"),
+            enable_sensor_label: Cow::Borrowed("Enable Ambient Light Sensor"),
+            sensor_source_label: Cow::Borrowed("Sensor Source"),
+            sensor_windows_label: Cow::Borrowed("Windows"),
+            sensor_fake_label: Cow::Borrowed("Fake"),
+            min_lux_label: Cow::Borrowed("Min Lux"),
+            max_lux_label: Cow::Borrowed("Max Lux"),
+            min_bright_label: Cow::Borrowed("Min Bright"),
+            max_bright_label: Cow::Borrowed("Max Bright"),
+            no_monitors_settings: Cow::Borrowed(
+                "No monitors connected. Switch to mock mode or refresh from the tray panel.",
+            ),
+            no_rules_hint: Cow::Borrowed(
+                "No scheduled time rules configured yet. Add a rule for time-of-day or sunrise/sunset.",
+            ),
+            about_subtitle: Cow::Borrowed(
+                "Native Win32 + Direct2D + DirectWrite monitor brightness utility",
+            ),
+            memory_title: Cow::Borrowed("Live Memory Footprint"),
+            current_reading_label: Cow::Borrowed("Current Reading"),
+            unavailable_label: Cow::Borrowed("Unavailable"),
         }
     }
 }
@@ -185,16 +247,25 @@ pub enum SettingsHit {
     ScrollMinus,
     ScrollPlus,
     // Monitors
+    MonitorMinMinus(usize),
+    MonitorMinPlus(usize),
+    MonitorMaxMinus(usize),
+    MonitorMaxPlus(usize),
     MonitorToggleHide(usize),
     MonitorToggleDisableDdc(usize),
     MonitorToggleHdrSdr(usize),
     MonitorToggleGamma(usize),
+    MonitorToggleExtendMin(usize),
     // Features
     ToggleFeatureContrast,
     ToggleFeatureVolume,
     ToggleFeatureInput,
     ToggleFeaturePower,
     // Time Adjustments
+    TimeRuleTimeMinus(usize),
+    TimeRuleTimePlus(usize),
+    TimeRuleBrightMinus(usize),
+    TimeRuleBrightPlus(usize),
     TimeRuleToggle(usize),
     TimeRuleRemove(usize),
     TimeRuleAdd,
@@ -204,6 +275,14 @@ pub enum SettingsHit {
     ToggleLightSensor,
     SensorSourceWindows,
     SensorSourceFake,
+    SensorMinLuxMinus,
+    SensorMinLuxPlus,
+    SensorMaxLuxMinus,
+    SensorMaxLuxPlus,
+    SensorMinBrightMinus,
+    SensorMinBrightPlus,
+    SensorMaxBrightMinus,
+    SensorMaxBrightPlus,
     CloseButton,
 }
 
@@ -661,15 +740,28 @@ impl PanelLayout {
 #[derive(Debug, Clone)]
 pub struct MonitorCardLayout {
     pub card: D2D_RECT_F,
+    pub min_minus: D2D_RECT_F,
+    pub min_val: D2D_RECT_F,
+    pub min_plus: D2D_RECT_F,
+    pub max_minus: D2D_RECT_F,
+    pub max_val: D2D_RECT_F,
+    pub max_plus: D2D_RECT_F,
     pub toggle_hide: D2D_RECT_F,
     pub toggle_disable_ddc: D2D_RECT_F,
     pub toggle_hdr_sdr: D2D_RECT_F,
     pub toggle_gamma: D2D_RECT_F,
+    pub toggle_extend_min: D2D_RECT_F,
 }
 
 #[derive(Debug, Clone)]
 pub struct TimeRuleRowLayout {
     pub row: D2D_RECT_F,
+    pub time_minus: D2D_RECT_F,
+    pub time_val: D2D_RECT_F,
+    pub time_plus: D2D_RECT_F,
+    pub bright_minus: D2D_RECT_F,
+    pub bright_val: D2D_RECT_F,
+    pub bright_plus: D2D_RECT_F,
     pub toggle: D2D_RECT_F,
     pub remove_btn: D2D_RECT_F,
 }
@@ -690,6 +782,9 @@ pub struct SettingsLayout {
     pub tab_rects: [D2D_RECT_F; 7],
     pub content_left: f32,
     pub content_right: f32,
+    pub viewport: D2D_RECT_F,
+    pub scroll_y: f32,
+    pub max_scroll: f32,
     // General
     pub theme_btns: [D2D_RECT_F; 3],
     pub backdrop_btns: [D2D_RECT_F; 3],
@@ -717,6 +812,14 @@ pub struct SettingsLayout {
     // Light Sensor
     pub toggle_light_sensor: D2D_RECT_F,
     pub sensor_source_btns: [D2D_RECT_F; 2],
+    pub sensor_min_lux_minus: D2D_RECT_F,
+    pub sensor_min_lux_plus: D2D_RECT_F,
+    pub sensor_max_lux_minus: D2D_RECT_F,
+    pub sensor_max_lux_plus: D2D_RECT_F,
+    pub sensor_min_bright_minus: D2D_RECT_F,
+    pub sensor_min_bright_plus: D2D_RECT_F,
+    pub sensor_max_bright_minus: D2D_RECT_F,
+    pub sensor_max_bright_plus: D2D_RECT_F,
     pub close_btn: D2D_RECT_F,
 }
 
@@ -728,6 +831,7 @@ impl SettingsLayout {
         monitors_len: usize,
         rules_len: usize,
         hotkeys_len: usize,
+        scroll_y: f32,
     ) -> Self {
         let sb_w = SETTINGS_SIDEBAR_WIDTH_DIP;
         let sidebar_rect = rect(0.0, 0.0, sb_w, height);
@@ -782,24 +886,61 @@ impl SettingsLayout {
         let scroll_plus = rect(content_right - 26.0, 404.0, content_right, 404.0 + 24.0);
         let scroll_minus = rect(scroll_plus.left - 56.0, 404.0, scroll_plus.left - 30.0, 404.0 + 24.0);
 
-        // Monitors tab cards (fit up to 3 comfortably)
-        let mut monitor_cards = Vec::with_capacity(monitors_len.min(3));
-        let mut my = 72.0;
-        for _ in 0..monitors_len.min(3) {
-            let card = rect(content_left, my, content_right, my + 114.0);
-            let pill_w = 92.0;
+        // Viewport for scrollable content (keeps cards cleanly above Close button)
+        let viewport = rect(content_left - 2.0, 66.0, content_right + 2.0, height - 52.0);
+        let vp_h = (viewport.bottom - viewport.top).max(1.0);
+        let card_h = 136.0;
+        let card_gap = 10.0;
+        let total_mon_h = if monitors_len == 0 {
+            0.0
+        } else {
+            monitors_len as f32 * card_h + (monitors_len - 1) as f32 * card_gap + 8.0
+        };
+        let max_scroll = if active_tab == SettingsTab::Monitors {
+            (total_mon_h - vp_h).max(0.0)
+        } else {
+            0.0
+        };
+        let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
+
+        // Monitors tab cards (all monitors supported via vertical scroll)
+        let mut monitor_cards = Vec::with_capacity(monitors_len);
+        let mut my = viewport.top + 4.0 - clamped_scroll;
+        for _ in 0..monitors_len {
+            let card = rect(content_left, my, content_right, my + card_h);
+            let step_y = my + 60.0;
+            let step_h = 24.0;
+            let x_min_m = content_left + 72.0;
+            let min_minus = rect(x_min_m, step_y, x_min_m + 24.0, step_y + step_h);
+            let min_val = rect(min_minus.right, step_y, min_minus.right + 44.0, step_y + step_h);
+            let min_plus = rect(min_val.right, step_y, min_val.right + 24.0, step_y + step_h);
+
+            let x_max_m = min_plus.right + 72.0;
+            let max_minus = rect(x_max_m, step_y, x_max_m + 24.0, step_y + step_h);
+            let max_val = rect(max_minus.right, step_y, max_minus.right + 44.0, step_y + step_h);
+            let max_plus = rect(max_val.right, step_y, max_val.right + 24.0, step_y + step_h);
+
             let pill_h = 24.0;
-            let row_y = my + 78.0;
-            let gap = 8.0;
+            let row_y = my + 98.0;
+            let gap = 6.0;
+            let avail_w = (content_right - content_left) - 24.0 - gap * 4.0;
+            let pill_w = (avail_w / 5.0).max(74.0);
             let x0 = content_left + 12.0;
             monitor_cards.push(MonitorCardLayout {
                 card,
+                min_minus,
+                min_val,
+                min_plus,
+                max_minus,
+                max_val,
+                max_plus,
                 toggle_hide: rect(x0, row_y, x0 + pill_w, row_y + pill_h),
                 toggle_disable_ddc: rect(x0 + (pill_w + gap), row_y, x0 + pill_w * 2.0 + gap, row_y + pill_h),
                 toggle_hdr_sdr: rect(x0 + (pill_w + gap) * 2.0, row_y, x0 + pill_w * 3.0 + gap * 2.0, row_y + pill_h),
                 toggle_gamma: rect(x0 + (pill_w + gap) * 3.0, row_y, x0 + pill_w * 4.0 + gap * 3.0, row_y + pill_h),
+                toggle_extend_min: rect(x0 + (pill_w + gap) * 4.0, row_y, x0 + pill_w * 5.0 + gap * 4.0, row_y + pill_h),
             });
-            my += 126.0;
+            my += card_h + card_gap;
         }
 
         // Features tab toggles
@@ -810,19 +951,35 @@ impl SettingsLayout {
 
         // Time Adjustments tab
         let mut time_rows = Vec::with_capacity(rules_len.min(6));
-        let mut ty = 76.0;
+        let mut ty = 74.0;
         for _ in 0..rules_len.min(6) {
-            let row = rect(content_left, ty, content_right, ty + 42.0);
-            let remove_btn = rect(content_right - 36.0, ty + 9.0, content_right - 12.0, ty + 33.0);
-            let toggle = rect(remove_btn.left - 50.0, ty + 10.5, remove_btn.left - 8.0, ty + 31.5);
+            let row = rect(content_left, ty, content_right, ty + 44.0);
+            let sy = ty + 10.0;
+            let sh = 24.0;
+            let time_minus = rect(content_left + 10.0, sy, content_left + 34.0, sy + sh);
+            let time_val = rect(time_minus.right, sy, time_minus.right + 72.0, sy + sh);
+            let time_plus = rect(time_val.right, sy, time_val.right + 24.0, sy + sh);
+
+            let bright_minus = rect(time_plus.right + 18.0, sy, time_plus.right + 42.0, sy + sh);
+            let bright_val = rect(bright_minus.right, sy, bright_minus.right + 46.0, sy + sh);
+            let bright_plus = rect(bright_val.right, sy, bright_val.right + 24.0, sy + sh);
+
+            let remove_btn = rect(content_right - 34.0, sy, content_right - 10.0, sy + sh);
+            let toggle = rect(remove_btn.left - 50.0, ty + 11.5, remove_btn.left - 8.0, ty + 32.5);
             time_rows.push(TimeRuleRowLayout {
                 row,
+                time_minus,
+                time_val,
+                time_plus,
+                bright_minus,
+                bright_val,
+                bright_plus,
                 toggle,
                 remove_btn,
             });
-            ty += 50.0;
+            ty += 52.0;
         }
-        let time_add_btn = rect(content_left, (ty + 6.0).min(height - 96.0), content_left + 116.0, (ty + 36.0).min(height - 66.0));
+        let time_add_btn = rect(content_left, (ty + 6.0).min(height - 96.0), content_left + 124.0, (ty + 36.0).min(height - 66.0));
 
         // Hotkeys tab
         let mut hotkey_rows = Vec::with_capacity(hotkeys_len.min(6));
@@ -835,8 +992,22 @@ impl SettingsLayout {
         }
 
         // Light Sensor tab
-        let toggle_light_sensor = rect(toggle_left, 82.0, content_right, 82.0 + toggle_h);
-        let sensor_source_btns = make_segs2(124.0);
+        let toggle_light_sensor = rect(toggle_left, 80.0, content_right, 80.0 + toggle_h);
+        let sensor_source_btns = make_segs2(118.0);
+        let col2_right = content_right;
+        let col1_right = content_left + (content_right - content_left) * 0.48;
+        let sr1_y = 160.0;
+        let sr2_y = 194.0;
+        let sbtn_w = 24.0;
+        let sbtn_h = 24.0;
+        let sensor_min_lux_plus = rect(col1_right - sbtn_w, sr1_y, col1_right, sr1_y + sbtn_h);
+        let sensor_min_lux_minus = rect(sensor_min_lux_plus.left - 76.0, sr1_y, sensor_min_lux_plus.left - 52.0, sr1_y + sbtn_h);
+        let sensor_max_lux_plus = rect(col2_right - sbtn_w, sr1_y, col2_right, sr1_y + sbtn_h);
+        let sensor_max_lux_minus = rect(sensor_max_lux_plus.left - 76.0, sr1_y, sensor_max_lux_plus.left - 52.0, sr1_y + sbtn_h);
+        let sensor_min_bright_plus = rect(col1_right - sbtn_w, sr2_y, col1_right, sr2_y + sbtn_h);
+        let sensor_min_bright_minus = rect(sensor_min_bright_plus.left - 76.0, sr2_y, sensor_min_bright_plus.left - 52.0, sr2_y + sbtn_h);
+        let sensor_max_bright_plus = rect(col2_right - sbtn_w, sr2_y, col2_right, sr2_y + sbtn_h);
+        let sensor_max_bright_minus = rect(sensor_max_bright_plus.left - 76.0, sr2_y, sensor_max_bright_plus.left - 52.0, sr2_y + sbtn_h);
 
         let close_btn = rect(content_right - 82.0, height - 44.0, content_right, height - 14.0);
 
@@ -848,6 +1019,9 @@ impl SettingsLayout {
             tab_rects,
             content_left,
             content_right,
+            viewport,
+            scroll_y: clamped_scroll,
+            max_scroll,
             theme_btns,
             backdrop_btns,
             overlay_style_btns,
@@ -869,6 +1043,14 @@ impl SettingsLayout {
             hotkey_rows,
             toggle_light_sensor,
             sensor_source_btns,
+            sensor_min_lux_minus,
+            sensor_min_lux_plus,
+            sensor_max_lux_minus,
+            sensor_max_lux_plus,
+            sensor_min_bright_minus,
+            sensor_min_bright_plus,
+            sensor_max_bright_minus,
+            sensor_max_bright_plus,
             close_btn,
         }
     }
@@ -934,7 +1116,22 @@ impl SettingsLayout {
                 }
             }
             SettingsTab::Monitors => {
+                if !hit_rect(self.viewport, x, y) {
+                    return SettingsHit::None;
+                }
                 for (i, c) in self.monitor_cards.iter().enumerate() {
+                    if hit_rect(c.min_minus, x, y) {
+                        return SettingsHit::MonitorMinMinus(i);
+                    }
+                    if hit_rect(c.min_plus, x, y) {
+                        return SettingsHit::MonitorMinPlus(i);
+                    }
+                    if hit_rect(c.max_minus, x, y) {
+                        return SettingsHit::MonitorMaxMinus(i);
+                    }
+                    if hit_rect(c.max_plus, x, y) {
+                        return SettingsHit::MonitorMaxPlus(i);
+                    }
                     if hit_rect(c.toggle_hide, x, y) {
                         return SettingsHit::MonitorToggleHide(i);
                     }
@@ -946,6 +1143,9 @@ impl SettingsLayout {
                     }
                     if hit_rect(c.toggle_gamma, x, y) {
                         return SettingsHit::MonitorToggleGamma(i);
+                    }
+                    if hit_rect(c.toggle_extend_min, x, y) {
+                        return SettingsHit::MonitorToggleExtendMin(i);
                     }
                 }
             }
@@ -965,6 +1165,18 @@ impl SettingsLayout {
             }
             SettingsTab::TimeAdjustments => {
                 for (i, row) in self.time_rows.iter().enumerate() {
+                    if hit_rect(row.time_minus, x, y) {
+                        return SettingsHit::TimeRuleTimeMinus(i);
+                    }
+                    if hit_rect(row.time_plus, x, y) {
+                        return SettingsHit::TimeRuleTimePlus(i);
+                    }
+                    if hit_rect(row.bright_minus, x, y) {
+                        return SettingsHit::TimeRuleBrightMinus(i);
+                    }
+                    if hit_rect(row.bright_plus, x, y) {
+                        return SettingsHit::TimeRuleBrightPlus(i);
+                    }
                     if hit_rect(row.remove_btn, x, y) {
                         return SettingsHit::TimeRuleRemove(i);
                     }
@@ -992,6 +1204,30 @@ impl SettingsLayout {
                 }
                 if hit_rect(self.sensor_source_btns[1], x, y) {
                     return SettingsHit::SensorSourceFake;
+                }
+                if hit_rect(self.sensor_min_lux_minus, x, y) {
+                    return SettingsHit::SensorMinLuxMinus;
+                }
+                if hit_rect(self.sensor_min_lux_plus, x, y) {
+                    return SettingsHit::SensorMinLuxPlus;
+                }
+                if hit_rect(self.sensor_max_lux_minus, x, y) {
+                    return SettingsHit::SensorMaxLuxMinus;
+                }
+                if hit_rect(self.sensor_max_lux_plus, x, y) {
+                    return SettingsHit::SensorMaxLuxPlus;
+                }
+                if hit_rect(self.sensor_min_bright_minus, x, y) {
+                    return SettingsHit::SensorMinBrightMinus;
+                }
+                if hit_rect(self.sensor_min_bright_plus, x, y) {
+                    return SettingsHit::SensorMinBrightPlus;
+                }
+                if hit_rect(self.sensor_max_bright_minus, x, y) {
+                    return SettingsHit::SensorMaxBrightMinus;
+                }
+                if hit_rect(self.sensor_max_bright_plus, x, y) {
+                    return SettingsHit::SensorMaxBrightPlus;
                 }
             }
             SettingsTab::About => {}
@@ -1022,6 +1258,7 @@ pub struct SettingsRenderState<'a> {
     pub current_lux: Option<f64>,
     pub hovered: SettingsHit,
     pub backdrop_transparent: bool,
+    pub scroll_y: f32,
     pub strings: &'a PanelStrings,
 }
 
@@ -1950,6 +2187,7 @@ pub fn draw_settings_window(
             state.monitors.len(),
             state.settings.adjustment_times.len(),
             state.settings.hotkeys.len(),
+            state.scroll_y,
         );
 
         let bg_color = if state.backdrop_transparent {
@@ -2107,7 +2345,7 @@ pub fn draw_settings_window(
             res,
             palette,
             layout.close_btn,
-            "Close",
+            &state.strings.close_label,
             false,
             state.hovered == SettingsHit::CloseButton,
         );
@@ -2192,10 +2430,11 @@ unsafe fn draw_tab_monitors(
     sec_brush: &ID2D1SolidColorBrush,
     muted_brush: &ID2D1SolidColorBrush,
 ) {
+    let s = state.strings;
     if state.monitors.is_empty() {
         draw_text(
             rt,
-            "No monitors connected. Switch to mock mode or refresh from the tray panel.",
+            &s.no_monitors_settings,
             &res.fmt_body,
             &rect(layout.content_left, 80.0, layout.content_right, 120.0),
             muted_brush,
@@ -2203,8 +2442,13 @@ unsafe fn draw_tab_monitors(
         return;
     }
 
+    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+
     for (i, card_l) in layout.monitor_cards.iter().enumerate() {
         let Some(m) = state.monitors.get(i) else { break };
+        if card_l.card.bottom < layout.viewport.top || card_l.card.top > layout.viewport.bottom {
+            continue;
+        }
         draw_card_bg(rt, palette, card_l.card);
 
         let name = monitor_display_name(m, state.settings);
@@ -2213,28 +2457,23 @@ unsafe fn draw_tab_monitors(
             rt,
             name,
             &res.fmt_body_semibold,
-            &rect(card_l.card.left + 14.0, card_l.card.top + 10.0, card_l.card.right - 120.0, card_l.card.top + 34.0),
+            &rect(card_l.card.left + 14.0, card_l.card.top + 8.0, card_l.card.right - 120.0, card_l.card.top + 32.0),
             text_brush,
         );
-        let badge_r = rect(card_l.card.right - 110.0, card_l.card.top + 14.0, card_l.card.right - 14.0, card_l.card.top + 32.0);
+        let badge_r = rect(card_l.card.right - 110.0, card_l.card.top + 12.0, card_l.card.right - 14.0, card_l.card.top + 30.0);
         if let Ok(bg) = rt.CreateSolidColorBrush(&palette.badge_bg, None) {
             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 4.0, radiusY: 4.0 }, &bg);
         }
         draw_text(rt, &format!("{badge} · {}", m.connector), &res.fmt_badge, &badge_r, sec_brush);
 
-        let (min_r, max_r) = state
-            .settings
-            .remaps
-            .get(&m.id)
-            .or_else(|| state.settings.remaps.get(&m.key))
-            .copied()
-            .unwrap_or((0, 100));
+        let (min_r, max_r) = resolve_remap(state.settings, m);
         let info = format!(
-            "Brightness: {}%   ·   Contrast: {}%   ·   Range: {}–{}%   ·   Raw: {}/{}",
+            "{}: {}%   ·   {}: {}%   ·   {}: {}/{}",
+            s.brightness_label,
             m.brightness,
+            s.contrast_label,
             m.contrast,
-            min_r,
-            max_r,
+            s.raw_label,
             m.brightness_raw,
             m.effective_max()
         );
@@ -2242,19 +2481,58 @@ unsafe fn draw_tab_monitors(
             rt,
             &info,
             &res.fmt_caption,
-            &rect(card_l.card.left + 14.0, card_l.card.top + 40.0, card_l.card.right - 14.0, card_l.card.top + 64.0),
+            &rect(card_l.card.left + 14.0, card_l.card.top + 34.0, card_l.card.right - 14.0, card_l.card.top + 54.0),
             muted_brush,
         );
+
+        // Interactive Min / Max brightness steppers
+        draw_text(
+            rt,
+            &s.min_label,
+            &res.fmt_caption,
+            &rect(card_l.card.left + 14.0, card_l.min_minus.top, card_l.min_minus.left - 6.0, card_l.min_minus.bottom),
+            sec_brush,
+        );
+        draw_segment_button(rt, res, palette, card_l.min_minus, "−", false, state.hovered == SettingsHit::MonitorMinMinus(i));
+        draw_text(rt, &format!("{min_r}%"), &res.fmt_button, &card_l.min_val, text_brush);
+        draw_segment_button(rt, res, palette, card_l.min_plus, "+", false, state.hovered == SettingsHit::MonitorMinPlus(i));
+
+        draw_text(
+            rt,
+            &s.max_label,
+            &res.fmt_caption,
+            &rect(card_l.min_plus.right + 14.0, card_l.max_minus.top, card_l.max_minus.left - 6.0, card_l.max_minus.bottom),
+            sec_brush,
+        );
+        draw_segment_button(rt, res, palette, card_l.max_minus, "−", false, state.hovered == SettingsHit::MonitorMaxMinus(i));
+        draw_text(rt, &format!("{max_r}%"), &res.fmt_button, &card_l.max_val, text_brush);
+        draw_segment_button(rt, res, palette, card_l.max_plus, "+", false, state.hovered == SettingsHit::MonitorMaxPlus(i));
 
         let hidden = state.settings.hidden_displays.iter().any(|k| k == &m.key || k == &m.id);
         let ddc_off = state.settings.disabled_ddc_displays.iter().any(|k| k == &m.key || k == &m.id);
         let hdr_sdr = state.settings.sdr_as_main_slider.iter().any(|k| k == &m.key || k == &m.id);
         let gamma = state.settings.gamma_as_main_slider.iter().any(|k| k == &m.key || k == &m.id);
+        let extend_min = state.settings.extend_minimum_displays.iter().any(|k| k == &m.key || k == &m.id);
 
-        draw_segment_button(rt, res, palette, card_l.toggle_hide, if hidden { "Hidden" } else { "Hide" }, hidden, state.hovered == SettingsHit::MonitorToggleHide(i));
-        draw_segment_button(rt, res, palette, card_l.toggle_disable_ddc, if ddc_off { "DDC Off" } else { "DDC On" }, ddc_off, state.hovered == SettingsHit::MonitorToggleDisableDdc(i));
-        draw_segment_button(rt, res, palette, card_l.toggle_hdr_sdr, "HDR SDR", hdr_sdr, state.hovered == SettingsHit::MonitorToggleHdrSdr(i));
-        draw_segment_button(rt, res, palette, card_l.toggle_gamma, "Gamma", gamma, state.hovered == SettingsHit::MonitorToggleGamma(i));
+        draw_segment_button(rt, res, palette, card_l.toggle_hide, if hidden { &s.hidden_label } else { &s.hide_label }, hidden, state.hovered == SettingsHit::MonitorToggleHide(i));
+        draw_segment_button(rt, res, palette, card_l.toggle_disable_ddc, if ddc_off { &s.ddc_off_label } else { &s.ddc_on_label }, ddc_off, state.hovered == SettingsHit::MonitorToggleDisableDdc(i));
+        draw_segment_button(rt, res, palette, card_l.toggle_hdr_sdr, &s.hdr_sdr_label, hdr_sdr, state.hovered == SettingsHit::MonitorToggleHdrSdr(i));
+        draw_segment_button(rt, res, palette, card_l.toggle_gamma, &s.gamma_label, gamma, state.hovered == SettingsHit::MonitorToggleGamma(i));
+        draw_segment_button(rt, res, palette, card_l.toggle_extend_min, &s.extend_min_label, extend_min, state.hovered == SettingsHit::MonitorToggleExtendMin(i));
+    }
+
+    rt.PopAxisAlignedClip();
+
+    // Subtle scrollbar thumb when monitor cards overflow viewport
+    if layout.max_scroll > 0.0 {
+        let vp_h = (layout.viewport.bottom - layout.viewport.top).max(1.0);
+        let total_h = vp_h + layout.max_scroll;
+        let thumb_h = (vp_h * (vp_h / total_h)).max(28.0);
+        let track_y = layout.viewport.top + (layout.scroll_y / layout.max_scroll) * (vp_h - thumb_h);
+        let bar_r = rect(layout.content_right + 8.0, track_y, layout.content_right + 12.0, track_y + thumb_h);
+        if let Ok(sb_b) = rt.CreateSolidColorBrush(&palette.text_muted, None) {
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_r, radiusX: 2.0, radiusY: 2.0 }, &sb_b);
+        }
     }
 }
 
@@ -2292,10 +2570,11 @@ unsafe fn draw_tab_time(
     sec_brush: &ID2D1SolidColorBrush,
     muted_brush: &ID2D1SolidColorBrush,
 ) {
+    let s = state.strings;
     if state.settings.adjustment_times.is_empty() {
         draw_text(
             rt,
-            "No scheduled time rules configured yet. Add a rule for time-of-day or sunrise/sunset.",
+            &s.no_rules_hint,
             &res.fmt_body,
             &rect(layout.content_left, 80.0, layout.content_right, 118.0),
             muted_brush,
@@ -2304,20 +2583,14 @@ unsafe fn draw_tab_time(
         for (i, row_l) in layout.time_rows.iter().enumerate() {
             let Some(rule) = state.settings.adjustment_times.get(i) else { break };
             draw_card_bg(rt, palette, row_l.row);
-            draw_text(
-                rt,
-                &rule.time,
-                &res.fmt_body_semibold,
-                &rect(row_l.row.left + 14.0, row_l.row.top, row_l.row.left + 130.0, row_l.row.bottom),
-                text_brush,
-            );
-            draw_text(
-                rt,
-                &format!("→  {}%", rule.brightness),
-                &res.fmt_body,
-                &rect(row_l.row.left + 130.0, row_l.row.top, row_l.toggle.left - 12.0, row_l.row.bottom),
-                sec_brush,
-            );
+            draw_segment_button(rt, res, palette, row_l.time_minus, "−", false, state.hovered == SettingsHit::TimeRuleTimeMinus(i));
+            draw_text(rt, &rule.time, &res.fmt_button, &row_l.time_val, text_brush);
+            draw_segment_button(rt, res, palette, row_l.time_plus, "+", false, state.hovered == SettingsHit::TimeRuleTimePlus(i));
+
+            draw_segment_button(rt, res, palette, row_l.bright_minus, "−", false, state.hovered == SettingsHit::TimeRuleBrightMinus(i));
+            draw_text(rt, &format!("{}%", rule.brightness), &res.fmt_button, &row_l.bright_val, sec_brush);
+            draw_segment_button(rt, res, palette, row_l.bright_plus, "+", false, state.hovered == SettingsHit::TimeRuleBrightPlus(i));
+
             draw_toggle(rt, palette, row_l.toggle, rule.enabled, state.hovered == SettingsHit::TimeRuleToggle(i));
             draw_segment_button(rt, res, palette, row_l.remove_btn, "×", false, state.hovered == SettingsHit::TimeRuleRemove(i));
         }
@@ -2327,7 +2600,7 @@ unsafe fn draw_tab_time(
         res,
         palette,
         layout.time_add_btn,
-        "+ Add Rule",
+        &s.add_rule_label,
         false,
         state.hovered == SettingsHit::TimeRuleAdd,
     );
@@ -2401,26 +2674,40 @@ unsafe fn draw_tab_sensor(
     let cl = layout.content_left;
     let cr = layout.content_right;
     let cfg = &state.settings.light_sensor;
+    let s = state.strings;
 
-    draw_text(rt, "Enable Ambient Light Sensor", &res.fmt_body, &rect(cl, 78.0, layout.toggle_light_sensor.left - 12.0, 108.0), text_brush);
+    draw_text(rt, &s.enable_sensor_label, &res.fmt_body, &rect(cl, 76.0, layout.toggle_light_sensor.left - 12.0, 104.0), text_brush);
     draw_toggle(rt, palette, layout.toggle_light_sensor, cfg.enabled, state.hovered == SettingsHit::ToggleLightSensor);
 
-    draw_text(rt, "Sensor Source", &res.fmt_body, &rect(cl, 124.0, cl + 180.0, 152.0), text_brush);
+    draw_text(rt, &s.sensor_source_label, &res.fmt_body, &rect(cl, 118.0, cl + 180.0, 146.0), text_brush);
     let is_fake = cfg.source.eq_ignore_ascii_case("fake");
-    draw_segment_button(rt, res, palette, layout.sensor_source_btns[0], "Windows", !is_fake, state.hovered == SettingsHit::SensorSourceWindows);
-    draw_segment_button(rt, res, palette, layout.sensor_source_btns[1], "Fake", is_fake, state.hovered == SettingsHit::SensorSourceFake);
+    draw_segment_button(rt, res, palette, layout.sensor_source_btns[0], &s.sensor_windows_label, !is_fake, state.hovered == SettingsHit::SensorSourceWindows);
+    draw_segment_button(rt, res, palette, layout.sensor_source_btns[1], &s.sensor_fake_label, is_fake, state.hovered == SettingsHit::SensorSourceFake);
 
-    let card = rect(cl, 174.0, cr, 344.0);
+    // Interactive 2x2 stepper grid for Lux / Brightness range
+    let draw_stepper = |label: &str, m_r: D2D_RECT_F, p_r: D2D_RECT_F, val: String, mh: SettingsHit, ph: SettingsHit, lx: f32| {
+        draw_text(rt, label, &res.fmt_caption, &rect(lx, m_r.top, m_r.left - 6.0, m_r.bottom), sec_brush);
+        draw_segment_button(rt, res, palette, m_r, "−", false, state.hovered == mh);
+        draw_text(rt, &val, &res.fmt_button, &rect(m_r.right, m_r.top, p_r.left, p_r.bottom), text_brush);
+        draw_segment_button(rt, res, palette, p_r, "+", false, state.hovered == ph);
+    };
+    let col2_x = cl + (cr - cl) * 0.52;
+    draw_stepper(&s.min_lux_label, layout.sensor_min_lux_minus, layout.sensor_min_lux_plus, format!("{:.0}", cfg.min_lux), SettingsHit::SensorMinLuxMinus, SettingsHit::SensorMinLuxPlus, cl);
+    draw_stepper(&s.max_lux_label, layout.sensor_max_lux_minus, layout.sensor_max_lux_plus, format!("{:.0}", cfg.max_lux), SettingsHit::SensorMaxLuxMinus, SettingsHit::SensorMaxLuxPlus, col2_x);
+    draw_stepper(&s.min_bright_label, layout.sensor_min_bright_minus, layout.sensor_min_bright_plus, format!("{}%", cfg.min_brightness), SettingsHit::SensorMinBrightMinus, SettingsHit::SensorMinBrightPlus, cl);
+    draw_stepper(&s.max_bright_label, layout.sensor_max_bright_minus, layout.sensor_max_bright_plus, format!("{}%", cfg.max_brightness), SettingsHit::SensorMaxBrightMinus, SettingsHit::SensorMaxBrightPlus, col2_x);
+
+    let card = rect(cl, 232.0, cr, 396.0);
     draw_card_bg(rt, palette, card);
     let lux_str = state
         .current_lux
         .map(|l| format!("{l:.1} lux"))
-        .unwrap_or_else(|| "Unavailable".to_string());
-    draw_text(rt, &format!("Current Reading: {lux_str}"), &res.fmt_body_semibold, &rect(card.left + 14.0, card.top + 10.0, card.right - 14.0, card.top + 34.0), text_brush);
+        .unwrap_or_else(|| s.unavailable_label.to_string());
+    draw_text(rt, &format!("{}: {lux_str}", s.current_reading_label), &res.fmt_body_semibold, &rect(card.left + 14.0, card.top + 10.0, card.right - 14.0, card.top + 34.0), text_brush);
     draw_text(
         rt,
         &format!(
-            "Poll: {} ms   ·   Lux range: {:.0}–{:.0}   ·   Brightness: {}–{}%",
+            "Poll: {} ms   ·   {:.0}–{:.0} lux   ·   {}–{}%",
             cfg.polling_ms, cfg.min_lux, cfg.max_lux, cfg.min_brightness, cfg.max_brightness
         ),
         &res.fmt_caption,
@@ -2430,9 +2717,9 @@ unsafe fn draw_tab_sensor(
 
     // Mini curve sparkline
     let gx = card.left + 20.0;
-    let gy = card.top + 66.0;
+    let gy = card.top + 64.0;
     let gw = (card.right - card.left) - 40.0;
-    let gh = 80.0;
+    let gh = 74.0;
     if let Ok(axis) = rt.CreateSolidColorBrush(&palette.divider, None) {
         rt.DrawLine(D2D_POINT_2F { x: gx, y: gy + gh }, D2D_POINT_2F { x: gx + gw, y: gy + gh }, &axis, 1.0, None);
         rt.DrawLine(D2D_POINT_2F { x: gx, y: gy }, D2D_POINT_2F { x: gx, y: gy + gh }, &axis, 1.0, None);
@@ -2475,13 +2762,14 @@ unsafe fn draw_tab_about(
 ) {
     let cl = layout.content_left;
     let cr = layout.content_right;
+    let s = state.strings;
 
     let about_card = rect(cl, 74.0, cr, 152.0);
     draw_card_bg(rt, palette, about_card);
     draw_text(rt, "Twinkle Tray RS  v0.1.0", &res.fmt_body_semibold, &rect(cl + 14.0, 86.0, cr - 14.0, 110.0), text_brush);
     draw_text(
         rt,
-        "Native Win32 + Direct2D + DirectWrite monitor brightness utility",
+        &s.about_subtitle,
         &res.fmt_caption,
         &rect(cl + 14.0, 108.0, cr - 14.0, 128.0),
         sec_brush,
@@ -2497,7 +2785,7 @@ unsafe fn draw_tab_about(
     // Live memory card
     let mem_card = rect(cl, 168.0, cr, 304.0);
     draw_card_bg(rt, palette, mem_card);
-    draw_text(rt, "Live Memory Footprint", &res.fmt_body_semibold, &rect(cl + 14.0, 180.0, cr - 14.0, 204.0), text_brush);
+    draw_text(rt, &s.memory_title, &res.fmt_body_semibold, &rect(cl + 14.0, 180.0, cr - 14.0, 204.0), text_brush);
 
     let worker_ws = state.worker_mem.map(|m| m.working_set_mb).unwrap_or(0.0);
     let worker_priv = state.worker_mem.map(|m| m.private_mb).unwrap_or(0.0);

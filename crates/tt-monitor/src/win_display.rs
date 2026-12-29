@@ -963,6 +963,30 @@ fn connector_label(tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> &'static str 
     }
 }
 
+/// Builds a 256-entry RGB gamma ramp scaled by `percent` (clamped to `20..=100%`).
+/// At `100%` produces the exact linear identity ramp `i * 257`.
+pub(crate) fn build_gamma_ramp(percent: u8) -> [[u16; 256]; 3] {
+    let clamped = clamp_software_brightness(i32::from(percent));
+    let mut ramp = [[0u16; 256]; 3];
+    if clamped == 100 {
+        for i in 0..256 {
+            let val = (i as u16) * 257;
+            ramp[0][i] = val;
+            ramp[1][i] = val;
+            ramp[2][i] = val;
+        }
+    } else {
+        let scale = f32::from(clamped) / 100.0;
+        for i in 0..256 {
+            let val = ((i as f32) * 257.0 * scale).round().clamp(0.0, 65535.0) as u16;
+            ramp[0][i] = val;
+            ramp[1][i] = val;
+            ramp[2][i] = val;
+        }
+    }
+    ramp
+}
+
 fn apply_gamma_ramp(gdi_name: &str, percent: u8) -> Result<(), BackendError> {
     if gdi_name.is_empty() {
         return Err(BackendError::unsupported("missing GDI device name for gamma ramp"));
@@ -974,16 +998,7 @@ fn apply_gamma_ramp(gdi_name: &str, percent: u8) -> Result<(), BackendError> {
         return Err(BackendError::io(format!("CreateDCW failed for {gdi_name}")));
     }
 
-    let scale = f32::from(percent) / 100.0;
-    let mut ramp = [[0u16; 256]; 3];
-    for i in 0..256 {
-        let base = (i as f32) * 257.0 * scale;
-        let val = base.round().clamp(0.0, 65535.0) as u16;
-        ramp[0][i] = val;
-        ramp[1][i] = val;
-        ramp[2][i] = val;
-    }
-
+    let ramp = build_gamma_ramp(percent);
     let ok = unsafe { SetDeviceGammaRamp(hdc, ramp.as_ptr() as *const c_void) != 0 };
     unsafe {
         let _ = DeleteDC(hdc);

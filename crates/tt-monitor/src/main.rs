@@ -474,4 +474,29 @@ mod tests {
         assert_eq!(key, "DELA1C2_4&1a2b3c4d&0&UID12345");
         assert_eq!(hwid, vec!["DISPLAY", "DELA1C2", "4&1a2b3c4d&0&UID12345"]);
     }
+
+    #[test]
+    fn identical_model_monitors_have_distinct_ids_and_keys() {
+        let p1 = r"\\?\DISPLAY#DMS2380#4&141c4825&e&UID8517#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let p2 = r"\\?\DISPLAY#DMS2380#4&141c4825&e&UID4165#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let (id1, key1, _) = parse_device_path(p1, 0);
+        let (id2, key2, _) = parse_device_path(p2, 1);
+        assert_ne!(id1, id2);
+        assert_ne!(key1, key2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gamma_ramp_identity_and_floor_clamp() {
+        let identity = win_display::build_gamma_ramp(100);
+        for ch in 0..3 {
+            for i in 0..256 {
+                assert_eq!(identity[ch][i], (i as u16) * 257);
+            }
+        }
+        let floored = win_display::build_gamma_ramp(0);
+        let min20 = win_display::build_gamma_ramp(20);
+        assert_eq!(floored, min20);
+        assert_eq!(min20[0][255], (255.0f32 * 257.0 * 0.2).round() as u16);
+    }
 }

@@ -48,7 +48,23 @@ pub fn render_settings_preview(
 ) -> windows::core::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let result = render_settings_inner(output_path, theme_override, tab);
+        let result = render_settings_inner(output_path, theme_override, tab, PanelStrings::default(), false);
+        CoUninitialize();
+        result
+    }
+}
+
+#[allow(dead_code)]
+pub fn render_settings_preview_with_strings(
+    output_path: &Path,
+    theme_override: Option<ThemeMode>,
+    tab: SettingsTab,
+    strings: PanelStrings,
+    extra_monitor: bool,
+) -> windows::core::Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = render_settings_inner(output_path, theme_override, tab, strings, extra_monitor);
         CoUninitialize();
         result
     }
@@ -169,6 +185,8 @@ unsafe fn render_settings_inner(
     output_path: &Path,
     theme_override: Option<ThemeMode>,
     tab: SettingsTab,
+    strings: PanelStrings,
+    extra_monitor: bool,
 ) -> windows::core::Result<()> {
     let res = RenderResources::new()?;
     let settings = demo_settings(theme_override);
@@ -177,8 +195,15 @@ unsafe fn render_settings_inner(
         is_windows_11(),
         read_windows_accent_color(),
     );
-    let monitors = MonitorInfo::mock_monitors();
-    let strings = PanelStrings::default();
+    let mut monitors = MonitorInfo::mock_monitors();
+    if extra_monitor {
+        let mut m3 = monitors[0].clone();
+        m3.id = "DISPLAY\\PHL0999\\3".to_string();
+        m3.key = "PHL0999_3".to_string();
+        m3.name = "242B1 (Secondary)".to_string();
+        m3.brightness = 40;
+        monitors.push(m3);
+    }
     let self_mem = current_process_memory();
     let worker_mem = Some(MemoryStats {
         working_set_mb: 6.42,
@@ -196,6 +221,7 @@ unsafe fn render_settings_inner(
             current_lux: Some(285.0),
             hovered: SettingsHit::None,
             backdrop_transparent: false,
+            scroll_y: 0.0,
             strings: &strings,
         };
         draw_settings_window(

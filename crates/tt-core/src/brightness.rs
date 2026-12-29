@@ -4,6 +4,12 @@ use crate::settings::AppSettings;
 /// Minimum software/gamma brightness percentage (`SOFTWARE_BRIGHTNESS_MIN`).
 pub const SOFTWARE_BRIGHTNESS_MIN: u8 = 20;
 
+/// Default breakpoint for extended minimum brightness (`EXTENDED_MINIMUM_BREAKPOINT_DEFAULT`).
+pub const EXTENDED_MINIMUM_BREAKPOINT_DEFAULT: u8 = 20;
+
+/// Maximum allowed breakpoint for extended minimum brightness (`EXTENDED_MINIMUM_BREAKPOINT_MAX`).
+pub const EXTENDED_MINIMUM_BREAKPOINT_MAX: u8 = 90;
+
 /// Clamps a signed integer brightness value to `0..=100`.
 pub fn clamp_percent(value: i32) -> u8 {
     value.clamp(0, 100) as u8
@@ -168,5 +174,147 @@ pub fn lerp_step(current: f32, target: f32, alpha: f32) -> f32 {
         target
     } else {
         next
+    }
+}
+
+/// Resolves the configured `(min, max)` brightness remap for a monitor.
+///
+/// Lookup order: `monitor.id`, then `monitor.key`, then `monitor.name`.
+/// Clamps `min <= max` within `0..=100`, defaulting to `(0, 100)`.
+pub fn resolve_remap(settings: &AppSettings, monitor: &MonitorInfo) -> (u8, u8) {
+    let raw = settings
+        .remaps
+        .get(&monitor.id)
+        .or_else(|| settings.remaps.get(&monitor.key))
+        .or_else(|| settings.remaps.get(&monitor.name));
+    match raw {
+        Some(&(min, max)) => {
+            let min_c = min.min(100);
+            let max_c = max.min(100).max(min_c);
+            (min_c, max_c)
+        }
+        None => (0, 100),
+    }
+}
+
+/// Sets or clears a monitor's `(min, max)` brightness remap in `settings`.
+///
+/// Clamps `min <= max <= 100`. Removes the entry if the normalized range is `(0, 100)`.
+pub fn set_monitor_remap(settings: &mut AppSettings, monitor_key: &str, min: u8, max: u8) {
+    let min_c = min.min(100);
+    let max_c = max.min(100).max(min_c);
+    if min_c == 0 && max_c == 100 {
+        settings.remaps.remove(monitor_key);
+    } else {
+        settings
+            .remaps
+            .insert(monitor_key.to_string(), (min_c, max_c));
+    }
+}
+
+/// Maps a UI brightness percentage (`0..=100`) to a hardware percentage within `[min, max]`.
+pub fn remap_to_hardware(ui_percent: u8, min: u8, max: u8) -> u8 {
+    let min_c = min.min(100) as f64;
+    let max_c = max.min(100).max(min.min(100)) as f64;
+    let ui = ui_percent.min(100) as f64;
+    (min_c + (ui / 100.0) * (max_c - min_c))
+        .round()
+        .clamp(min_c, max_c) as u8
+}
+
+/// Maps a hardware brightness percentage within `[min, max]` back to UI percentage (`0..=100`).
+///
+/// If `max <= min`, returns `0` when `hw_percent < min` and `100` otherwise.
+pub fn remap_from_hardware(hw_percent: u8, min: u8, max: u8) -> u8 {
+    let min_c = min.min(100);
+    let max_c = max.min(100);
+    if max_c <= min_c {
+        return if hw_percent < min_c { 0 } else { 100 };
+    }
+    let hw = hw_percent.clamp(min_c, max_c) as f64;
+    (((hw - min_c as f64) / (max_c as f64 - min_c as f64)) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8
+}
+
+/// Applies piecewise-linear calibration curve interpolation matching Twinkle Tray's `Utils.getCalibratedValue`.
+///
+/// - Clamps `val` to `[0.0, 100.0]`.
+/// - Inserts `(0.0, 0.0)` and `(100.0, 100.0)` if absent.
+/// - Sorts control points by input (`p.0`).
+/// - When `reverse` is `false`, maps input -> output; when `true`, maps output -> input
+///   (returning the midpoint input if a segment has equal outputs).
+pub fn get_calibrated_value(val: f64, points: &[(f64, f64)], reverse: bool) -> f64 {
+    let target = val.clamp(0.0, 100.0);
+    let mut curve: Vec<(f64, f64)> = points
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .map(|(x, y)| (x.clamp(0.0, 100.0), y.clamp(0.0, 100.0)))
+        .collect();
+
+    if !curve.iter().any(|(x, _)| *x == 0.0) {
+        curve.push((0.0, 0.0));
+    }
+    if !curve.iter().any(|(x, _)| *x == 100.0) {
+        curve.push((100.0, 100.0));
+    }
+    curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    if reverse {
+        for w in curve.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if (y1 - y0).abs() < f64::EPSILON && (target - y0).abs() < f64::EPSILON {
+                return ((x0 + x1) * 0.5).clamp(0.0, 100.0);
+            }
+        }
+        for w in curve.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            let lo = y0.min(y1);
+            let hi = y0.max(y1);
+            if target >= lo && target <= hi && (y1 - y0).abs() >= f64::EPSILON {
+                let t = (target - y0) / (y1 - y0);
+                return (x0 + t * (x1 - x0)).clamp(0.0, 100.0);
+            }
+        }
+    } else {
+        for w in curve.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if target >= x0 && target <= x1 {
+                if (x1 - x0).abs() < f64::EPSILON {
+                    return y1;
+                }
+                let t = (target - x0) / (x1 - x0);
+                return (y0 + t * (y1 - y0)).clamp(0.0, 100.0);
+            }
+        }
+    }
+
+    target
+}
+
+/// Splits a UI brightness percentage across hardware brightness and software gamma
+/// for extended minimum brightness mode.
+///
+/// Returns `(hw_brightness_pct, gamma_pct)`:
+/// - Above or at `breakpoint`: scales `hw` from `breakpoint..=100` to `0..=100`, `gamma = 100`.
+/// - Below `breakpoint`: `hw = 0`, scales `gamma` from `0..=breakpoint` to `20..=100`.
+pub fn split_extended_minimum(ui_percent: u8, breakpoint: u8) -> (u8, u8) {
+    let ui = ui_percent.min(100) as f64;
+    let bp = breakpoint.clamp(1, EXTENDED_MINIMUM_BREAKPOINT_MAX) as f64;
+    if ui >= bp {
+        let hw = (((ui - bp) / (100.0 - bp)) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        (hw, 100)
+    } else {
+        let min_g = SOFTWARE_BRIGHTNESS_MIN as f64;
+        let gamma = (min_g + (ui / bp) * (100.0 - min_g))
+            .round()
+            .clamp(min_g, 100.0) as u8;
+        (0, gamma)
     }
 }

@@ -4,12 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tt_core::{
     apply_linked_delta, apply_linked_delta_with_settings, apply_set_all, average_tray_brightness,
     clamp_percent, clamp_software_brightness, decode_json_line, encode_json_line,
-    format_tray_tooltip, get_feature_maximum, get_feature_raw_range, get_volume_maximum,
-    lerp_step, load_settings, percent_to_raw, percent_to_sdr_nits, raw_to_percent,
-    raw_to_percent_range, save_settings, scale_feature, scale_volume, sdr_nits_to_percent,
-    unscale_feature, unscale_volume, uses_gamma_slider, AdjustmentTimeRule, AppSettings,
-    BackdropMode, DdcSentinel, Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType,
-    OverlayStyle, Request, Response, ThemeMode,
+    format_tray_tooltip, get_calibrated_value, get_feature_maximum, get_feature_raw_range,
+    get_volume_maximum, lerp_step, load_settings, percent_to_raw, percent_to_sdr_nits,
+    raw_to_percent, raw_to_percent_range, remap_from_hardware, remap_to_hardware, resolve_remap,
+    save_settings, scale_feature, scale_volume, sdr_nits_to_percent, set_monitor_remap,
+    split_extended_minimum, unscale_feature, unscale_volume, uses_gamma_slider,
+    AdjustmentTimeRule, AppSettings, BackdropMode, DdcSentinel, Event, HotkeyBinding, InputSource,
+    MonitorInfo, MonitorType, OverlayStyle, Request, Response, ThemeMode,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -435,4 +436,69 @@ fn sentinel_tracks_begin_end_and_guard() {
         assert!(sentinel.was_previous_run_unstable().is_some());
     }
     assert!(sentinel.was_previous_run_unstable().is_none());
+}
+
+#[test]
+fn remap_helpers_resolve_set_and_convert() {
+    let mut settings = AppSettings::default();
+    let monitor = MonitorInfo {
+        id: "DISPLAY\\ID\\1".to_string(),
+        key: "KEY_1".to_string(),
+        name: "Dell U2723QE".to_string(),
+        ..Default::default()
+    };
+
+    assert_eq!(resolve_remap(&settings, &monitor), (0, 100));
+
+    // Precedence: name < key < id
+    set_monitor_remap(&mut settings, "Dell U2723QE", 10, 90);
+    assert_eq!(resolve_remap(&settings, &monitor), (10, 90));
+
+    set_monitor_remap(&mut settings, "KEY_1", 15, 85);
+    assert_eq!(resolve_remap(&settings, &monitor), (15, 85));
+
+    set_monitor_remap(&mut settings, "DISPLAY\\ID\\1", 20, 80);
+    assert_eq!(resolve_remap(&settings, &monitor), (20, 80));
+
+    // Setting back to full range removes the entry.
+    set_monitor_remap(&mut settings, "DISPLAY\\ID\\1", 0, 100);
+    assert!(!settings.remaps.contains_key("DISPLAY\\ID\\1"));
+
+    // Linear mapping roundtrip.
+    assert_eq!(remap_to_hardware(0, 20, 80), 20);
+    assert_eq!(remap_to_hardware(50, 20, 80), 50);
+    assert_eq!(remap_to_hardware(100, 20, 80), 80);
+    assert_eq!(remap_from_hardware(20, 20, 80), 0);
+    assert_eq!(remap_from_hardware(50, 20, 80), 50);
+    assert_eq!(remap_from_hardware(80, 20, 80), 100);
+    assert_eq!(remap_from_hardware(10, 50, 50), 0);
+    assert_eq!(remap_from_hardware(50, 50, 50), 100);
+}
+
+#[test]
+fn calibration_curve_forward_and_reverse() {
+    // Empty curve acts as identity.
+    assert!((get_calibrated_value(42.0, &[], false) - 42.0).abs() < 1e-6);
+    assert!((get_calibrated_value(42.0, &[], true) - 42.0).abs() < 1e-6);
+
+    // Non-linear curve: (50, 25)
+    let curve = [(50.0, 25.0)];
+    assert!((get_calibrated_value(25.0, &curve, false) - 12.5).abs() < 1e-6);
+    assert!((get_calibrated_value(50.0, &curve, false) - 25.0).abs() < 1e-6);
+    assert!((get_calibrated_value(75.0, &curve, false) - 62.5).abs() < 1e-6);
+    assert!((get_calibrated_value(25.0, &curve, true) - 50.0).abs() < 1e-6);
+    assert!((get_calibrated_value(62.5, &curve, true) - 75.0).abs() < 1e-6);
+
+    // Flat segment returns midpoint input on reverse.
+    let flat = [(20.0, 50.0), (60.0, 50.0)];
+    assert!((get_calibrated_value(50.0, &flat, true) - 40.0).abs() < 1e-6);
+}
+
+#[test]
+fn extended_minimum_splits_hw_and_gamma() {
+    assert_eq!(split_extended_minimum(0, 20), (0, 20));
+    assert_eq!(split_extended_minimum(10, 20), (0, 60));
+    assert_eq!(split_extended_minimum(20, 20), (0, 100));
+    assert_eq!(split_extended_minimum(60, 20), (50, 100));
+    assert_eq!(split_extended_minimum(100, 20), (100, 100));
 }

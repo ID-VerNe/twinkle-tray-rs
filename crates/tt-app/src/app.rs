@@ -10,8 +10,10 @@ use tt_automation::light_sensor::{
 use tt_automation::scheduler::{AdjustmentEvent, SchedulerConfig, TimeScheduler};
 use tt_core::{
     apply_linked_delta_with_settings, default_settings_path, format_tray_tooltip,
-    load_settings_or_default, save_settings, AdjustmentTimeRule, AppSettings, BackdropMode,
-    HotkeyBinding, MonitorInfo, OverlayStyle, ThemeMode,
+    load_settings_or_default, remap_from_hardware, remap_to_hardware, resolve_remap,
+    save_settings, set_monitor_remap, split_extended_minimum, AdjustmentTimeRule, AppSettings,
+    BackdropMode, HotkeyBinding, MonitorInfo, OverlayStyle, ThemeMode,
+    EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -147,6 +149,7 @@ struct AppState {
     last_feature_target: HashMap<(String, u8), (Instant, u8)>,
 
     settings_tab: SettingsTab,
+    settings_scroll_y: f32,
     settings_hover: SettingsHit,
     settings_tracking_mouse: bool,
     self_mem: MemoryStats,
@@ -213,10 +216,74 @@ impl AppState {
         }
     }
 
+    fn monitor_hw_target(&self, m: &MonitorInfo, ui_percent: u8) -> (u8, Option<u8>) {
+        let (min, max) = resolve_remap(&self.settings, m);
+        let extend_on = self
+            .settings
+            .extend_minimum_displays
+            .iter()
+            .any(|k| k == &m.key || k == &m.id);
+        if extend_on {
+            let bp = self
+                .settings
+                .extend_minimum_breakpoints
+                .get(&m.key)
+                .or_else(|| self.settings.extend_minimum_breakpoints.get(&m.id))
+                .copied()
+                .unwrap_or(EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
+            let (hw_pct, gamma_pct) = split_extended_minimum(ui_percent, bp);
+            (remap_to_hardware(hw_pct, min, max), Some(gamma_pct))
+        } else {
+            (remap_to_hardware(ui_percent, min, max), None)
+        }
+    }
+
+    fn send_monitor_brightness(&mut self, index: usize, ui_percent: u8) {
+        let Some(m) = self.monitors.get(index) else {
+            return;
+        };
+        if m.disabled {
+            return;
+        }
+        let id = m.id.clone();
+        let (hw, gamma_opt) = self.monitor_hw_target(m, ui_percent);
+        self.last_brightness_target
+            .insert(id.clone(), (Instant::now(), hw));
+        if let Some(ipc) = self.ipc.as_ref() {
+            ipc.set_brightness(id.clone(), hw);
+            if let Some(g) = gamma_opt {
+                ipc.set_gamma_brightness(id, g);
+            }
+        }
+    }
+
+    fn panel_visible_indices(&self) -> Vec<usize> {
+        self.monitors
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                !self
+                    .settings
+                    .hidden_displays
+                    .iter()
+                    .any(|h| h == &m.key || h == &m.id)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn panel_visible_monitors(&self) -> Vec<MonitorInfo> {
+        self.panel_visible_indices()
+            .into_iter()
+            .filter_map(|i| self.monitors.get(i).cloned())
+            .collect()
+    }
+
     fn panel_layout(&self) -> PanelLayout {
+        let vis = self.panel_visible_monitors();
         PanelLayout::compute_with_settings(
             PANEL_WIDTH_DIP,
-            &self.monitors,
+            &vis,
             &self.expanded_features,
             &self.settings,
         )
@@ -236,7 +303,13 @@ impl AppState {
         let Some(res) = self.res.as_ref() else {
             return;
         };
-        let layout = self.panel_layout();
+        let vis_monitors = self.panel_visible_monitors();
+        let layout = PanelLayout::compute_with_settings(
+            PANEL_WIDTH_DIP,
+            &vis_monitors,
+            &self.expanded_features,
+            &self.settings,
+        );
         let dpi = window_dpi(self.panel_hwnd);
         let backdrop_transparent = self.is_win11 && self.settings.backdrop != BackdropMode::Solid;
 
@@ -247,7 +320,7 @@ impl AppState {
         unsafe {
             rt.BeginDraw();
             let state = PanelRenderState {
-                monitors: &self.monitors,
+                monitors: &vis_monitors,
                 settings: &self.settings,
                 worker_status: self.worker_status,
                 expanded_features: &self.expanded_features,
@@ -337,6 +410,7 @@ impl AppState {
                 worker_mem: self.worker_mem,
                 worker_status: self.worker_status,
                 current_lux: self.current_lux,
+                scroll_y: self.settings_scroll_y,
                 hovered: self.settings_hover,
                 backdrop_transparent,
                 strings: &self.panel_strings,
@@ -471,7 +545,13 @@ impl AppState {
                     self.worker_status = s;
                     need_panel_repaint = true;
                 }
-                IpcMessage::Monitors(list) => {
+                IpcMessage::Monitors(mut list) => {
+                    for m in &mut list {
+                        let (min, max) = resolve_remap(&self.settings, m);
+                        if (min, max) != (0, 100) {
+                            m.brightness = remap_from_hardware(m.brightness, min, max);
+                        }
+                    }
                     let count_changed = list.len() != self.monitors.len();
                     self.monitors = list;
                     got_monitors = true;
@@ -485,6 +565,7 @@ impl AppState {
                     let is_dragging = self
                         .panel_active_slider
                         .and_then(|(idx, kind)| (kind == SliderKind::Brightness).then_some(idx))
+                        .and_then(|vis_idx| self.panel_visible_indices().get(vis_idx).copied())
                         .and_then(|idx| self.monitors.get(idx))
                         .map(|dm| dm.id == id)
                         .unwrap_or(false);
@@ -500,9 +581,16 @@ impl AppState {
                         }
                         None => false,
                     };
+                    let remap = self
+                        .monitors
+                        .iter()
+                        .find(|m| m.id == id)
+                        .map(|m| resolve_remap(&self.settings, m))
+                        .unwrap_or((0, 100));
+                    let ui_val = remap_from_hardware(value, remap.0, remap.1);
                     if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
                         if !is_dragging && !suppress {
-                            m.brightness = value;
+                            m.brightness = ui_val;
                             m.brightness_raw = raw;
                             need_panel_repaint = true;
                             need_tooltip = true;
@@ -690,18 +778,24 @@ impl AppState {
         };
 
         let now = Instant::now();
+        let mut hw_updates: Vec<(String, u8, Option<u8>)> = Vec::with_capacity(updates.len());
         for (id, val) in &updates {
-            if let Some(m) = self.monitors.iter_mut().find(|m| &m.id == id) {
-                m.brightness = *val;
-                self.last_brightness_target.insert(id.clone(), (now, *val));
+            if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
+                self.monitors[idx].brightness = *val;
+                let (hw, gamma_opt) = self.monitor_hw_target(&self.monitors[idx], *val);
+                self.last_brightness_target.insert(id.clone(), (now, hw));
+                hw_updates.push((id.clone(), hw, gamma_opt));
             }
         }
 
         let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(55);
         if should_send {
             if let Some(ipc) = self.ipc.as_ref() {
-                for (id, val) in updates {
-                    ipc.set_brightness(id, val);
+                for (id, hw, gamma_opt) in hw_updates {
+                    ipc.set_brightness(id.clone(), hw);
+                    if let Some(g) = gamma_opt {
+                        ipc.set_gamma_brightness(id, g);
+                    }
                 }
             }
             self.last_ipc_send = now;
@@ -810,15 +904,21 @@ impl AppState {
             return Vec::new();
         }
         let now = Instant::now();
+        let mut hw_updates: Vec<(String, u8, Option<u8>)> = Vec::with_capacity(updates.len());
         for (id, val) in &updates {
-            if let Some(m) = self.monitors.iter_mut().find(|m| &m.id == id) {
-                m.brightness = *val;
-                self.last_brightness_target.insert(id.clone(), (now, *val));
+            if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
+                self.monitors[idx].brightness = *val;
+                let (hw, gamma_opt) = self.monitor_hw_target(&self.monitors[idx], *val);
+                self.last_brightness_target.insert(id.clone(), (now, hw));
+                hw_updates.push((id.clone(), hw, gamma_opt));
             }
         }
         if let Some(ipc) = self.ipc.as_ref() {
-            for (id, val) in updates {
-                ipc.set_brightness(id, val);
+            for (id, hw, gamma_opt) in hw_updates {
+                ipc.set_brightness(id.clone(), hw);
+                if let Some(g) = gamma_opt {
+                    ipc.set_gamma_brightness(id, g);
+                }
             }
         }
         self.update_tray_tooltip();
@@ -928,35 +1028,72 @@ impl AppState {
 }
 
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
-    let pick = |key: &str, fallback: &'static str| -> Cow<'static, str> {
+    let is_zh = catalog.code().starts_with("zh");
+    let pick = |key: &str, en: &'static str, zh: &'static str| -> Cow<'static, str> {
         let s = catalog.t(key);
-        if s.is_empty() {
-            Cow::Borrowed(fallback)
-        } else {
+        if !s.is_empty() {
             Cow::Owned(s.to_string())
+        } else if is_zh {
+            Cow::Borrowed(zh)
+        } else {
+            Cow::Borrowed(en)
+        }
+    };
+    let fixed = |en: &'static str, zh: &'static str| -> Cow<'static, str> {
+        if is_zh {
+            Cow::Borrowed(zh)
+        } else {
+            Cow::Borrowed(en)
         }
     };
     PanelStrings {
-        title: pick("PANEL_TITLE", "Twinkle Tray"),
-        no_monitors: pick("PANEL_LABEL_NO_MONITORS", "No monitors detected"),
-        retry: pick("GENERIC_REFRESH", "Retry"),
-        mock_suffix: Cow::Borrowed("Mock"),
-        offline_suffix: Cow::Borrowed("Offline"),
-        contrast_label: pick("GENERIC_CONTRAST", "Contrast"),
-        volume_label: pick("GENERIC_VOLUME", "Volume"),
-        sdr_label: Cow::Borrowed("SDR White"),
-        inputs_label: pick("GENERIC_INPUT", "Inputs"),
-        sleep_tooltip: pick("GENERIC_TURN_OFF_DISPLAYS", "Sleep displays"),
-        link_tooltip: pick("PANEL_BUTTON_LINK_LEVELS", "Link brightness"),
-        refresh_tooltip: pick("GENERIC_REFRESH", "Refresh monitors"),
-        settings_tooltip: pick("SETTINGS_TITLE", "Settings"),
-        nav_general: pick("SETTINGS_SIDEBAR_GENERAL", "General"),
-        nav_monitors: pick("SETTINGS_SIDEBAR_MONITORS", "Monitors"),
-        nav_features: pick("SETTINGS_SIDEBAR_FEATURES", "Features"),
-        nav_time: pick("SETTINGS_SIDEBAR_TIME", "Time Adjustments"),
-        nav_hotkeys: pick("SETTINGS_SIDEBAR_HOTKEYS", "Hotkeys"),
-        nav_sensor: Cow::Borrowed("Light Sensor"),
-        nav_about: pick("SETTINGS_SIDEBAR_UPDATES", "About & Memory"),
+        title: pick("PANEL_TITLE", "Twinkle Tray", "Twinkle Tray"),
+        no_monitors: pick("PANEL_LABEL_NO_MONITORS", "No monitors detected", "未检测到显示器"),
+        retry: pick("GENERIC_REFRESH", "Retry", "重试"),
+        mock_suffix: fixed("Mock", "模拟"),
+        offline_suffix: fixed("Offline", "离线"),
+        contrast_label: pick("PANEL_LABEL_CONTRAST", "Contrast", "对比度"),
+        volume_label: pick("GENERIC_VOLUME", "Volume", "音量"),
+        sdr_label: pick("SETTINGS_FEATURES_SDR_BRIGHTNESS", "SDR White", "SDR 亮度"),
+        inputs_label: pick("GENERIC_INPUT", "Inputs", "输入源"),
+        sleep_tooltip: pick("GENERIC_TURN_OFF_DISPLAYS", "Sleep displays", "关闭显示器"),
+        link_tooltip: pick("PANEL_BUTTON_LINK_LEVELS", "Link brightness", "联动亮度"),
+        refresh_tooltip: pick("GENERIC_REFRESH", "Refresh monitors", "刷新显示器"),
+        settings_tooltip: pick("SETTINGS_TITLE", "Settings", "设置"),
+        nav_general: pick("SETTINGS_SIDEBAR_GENERAL", "General", "通用"),
+        nav_monitors: pick("SETTINGS_SIDEBAR_MONITORS", "Monitors", "显示器设置"),
+        nav_features: pick("SETTINGS_SIDEBAR_FEATURES", "Features", "DDC/CI 功能"),
+        nav_time: pick("SETTINGS_SIDEBAR_TIME", "Time Adjustments", "定时调整"),
+        nav_hotkeys: pick("SETTINGS_SIDEBAR_HOTKEYS", "Hotkeys", "快捷键"),
+        nav_sensor: pick("SETTINGS_SIDEBAR_LIGHT_SENSOR", "Light Sensor", "光照传感器"),
+        nav_about: fixed("About & Memory", "关于与内存"),
+        close_label: pick("GENERIC_CLOSE", "Close", "关闭"),
+        brightness_label: pick("PANEL_LABEL_BRIGHTNESS", "Brightness", "亮度"),
+        min_label: pick("GENERIC_MINIMUM", "Min", "最小值"),
+        max_label: pick("GENERIC_MAXIMUM", "Max", "最大值"),
+        raw_label: fixed("Raw", "原始值"),
+        hide_label: fixed("Hide", "隐藏"),
+        hidden_label: fixed("Hidden", "已隐藏"),
+        ddc_on_label: fixed("DDC On", "DDC 开"),
+        ddc_off_label: fixed("DDC Off", "DDC 关"),
+        hdr_sdr_label: fixed("HDR SDR", "HDR SDR"),
+        gamma_label: fixed("Gamma", "Gamma"),
+        extend_min_label: pick("SETTINGS_MONITORS_EXTEND_MINIMUM_TITLE", "Extend Min", "扩展最低亮度"),
+        add_rule_label: pick("SETTINGS_TIME_ADD", "Add Rule", "添加时间点"),
+        enable_sensor_label: pick("SETTINGS_LIGHT_SENSOR_ENABLE", "Enable sensor", "启用传感器"),
+        sensor_source_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_TITLE", "Sensor source", "传感器来源"),
+        sensor_windows_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_WINDOWS", "Windows", "Windows"),
+        sensor_fake_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_FAKE", "Fake", "模拟"),
+        min_lux_label: fixed("Min Lux", "最低照度"),
+        max_lux_label: fixed("Max Lux", "最高照度"),
+        min_bright_label: fixed("Min Bright", "最低亮度"),
+        max_bright_label: fixed("Max Bright", "最高亮度"),
+        no_monitors_settings: pick("PANEL_LABEL_NO_MONITORS", "No monitors detected", "未检测到显示器"),
+        no_rules_hint: fixed("No time rules configured.", "尚未配置定时规则。"),
+        about_subtitle: fixed("Native Rust Win32 + Direct2D prototype", "原生 Rust Win32 + Direct2D 轻量实现"),
+        memory_title: fixed("Memory Footprint (Live)", "实时内存占用"),
+        current_reading_label: fixed("Current lux", "当前照度"),
+        unavailable_label: fixed("unavailable", "不可用"),
     }
 }
 
@@ -1302,6 +1439,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             last_brightness_target: HashMap::new(),
             last_feature_target: HashMap::new(),
             settings_tab: SettingsTab::General,
+            settings_scroll_y: 0.0,
             settings_hover: SettingsHit::None,
             settings_tracking_mouse: false,
             self_mem: current_process_memory(),
@@ -1986,6 +2124,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     s.monitors.len(),
                     s.settings.adjustment_times.len(),
                     s.settings.hotkeys.len(),
+                    s.settings_scroll_y,
                 )
                 .hit_test(x, y);
                 if hit != s.settings_hover {
@@ -2005,6 +2144,29 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            if let Ok(mut s) = state.try_borrow_mut() {
+                let layout = SettingsLayout::compute(
+                    SETTINGS_WIDTH_DIP,
+                    SETTINGS_HEIGHT_DIP,
+                    s.settings_tab,
+                    s.monitors.len(),
+                    s.settings.adjustment_times.len(),
+                    s.settings.hotkeys.len(),
+                    s.settings_scroll_y,
+                );
+                if layout.max_scroll > 0.0 {
+                    let step = if delta > 0 { -36.0 } else { 36.0 };
+                    let next = (s.settings_scroll_y + step).clamp(0.0, layout.max_scroll);
+                    if (next - s.settings_scroll_y).abs() > 0.5 {
+                        s.settings_scroll_y = next;
+                        s.render_settings();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_dip(hwnd, lparam);
             let acts = if let Ok(mut s) = state.try_borrow_mut() {
@@ -2015,6 +2177,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     s.monitors.len(),
                     s.settings.adjustment_times.len(),
                     s.settings.hotkeys.len(),
+                    s.settings_scroll_y,
                 )
                 .hit_test(x, y);
                 let mut acts = Vec::new();
@@ -2022,6 +2185,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 match hit {
                     SettingsHit::Tab(tab) => {
                         s.settings_tab = tab;
+                        s.settings_scroll_y = 0.0;
                         s.settings_hover = SettingsHit::None;
                         acts.push(DeferredAction::RenderSettings);
                     }
@@ -2131,6 +2295,49 @@ unsafe extern "system" fn settings_wnd_proc(
                             changed = true;
                         }
                     }
+                    SettingsHit::MonitorToggleExtendMin(i) => {
+                        if let Some((key, ui_b)) = s.monitors.get(i).map(|m| (m.key.clone(), m.brightness)) {
+                            AppState::toggle_in_vec(&mut s.settings.extend_minimum_displays, &key);
+                            s.send_monitor_brightness(i, ui_b);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorMinMinus(i) => {
+                        if let Some(m) = s.monitors.get(i).cloned() {
+                            let (min, max) = resolve_remap(&s.settings, &m);
+                            let next_min = min.saturating_sub(5);
+                            set_monitor_remap(&mut s.settings, &m.key, next_min, max);
+                            s.send_monitor_brightness(i, m.brightness);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorMinPlus(i) => {
+                        if let Some(m) = s.monitors.get(i).cloned() {
+                            let (min, max) = resolve_remap(&s.settings, &m);
+                            let next_min = (min + 5).min(max);
+                            set_monitor_remap(&mut s.settings, &m.key, next_min, max);
+                            s.send_monitor_brightness(i, m.brightness);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorMaxMinus(i) => {
+                        if let Some(m) = s.monitors.get(i).cloned() {
+                            let (min, max) = resolve_remap(&s.settings, &m);
+                            let next_max = max.saturating_sub(5).max(min);
+                            set_monitor_remap(&mut s.settings, &m.key, min, next_max);
+                            s.send_monitor_brightness(i, m.brightness);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorMaxPlus(i) => {
+                        if let Some(m) = s.monitors.get(i).cloned() {
+                            let (min, max) = resolve_remap(&s.settings, &m);
+                            let next_max = (max + 5).min(100);
+                            set_monitor_remap(&mut s.settings, &m.key, min, next_max);
+                            s.send_monitor_brightness(i, m.brightness);
+                            changed = true;
+                        }
+                    }
                     SettingsHit::ToggleFeatureContrast => {
                         s.settings.enable_contrast = !s.settings.enable_contrast;
                         acts.push(DeferredAction::ResizePanelIfVisible);
@@ -2155,6 +2362,34 @@ unsafe extern "system" fn settings_wnd_proc(
                         if let Some(r) = s.settings.adjustment_times.get_mut(i) {
                             r.enabled = !r.enabled;
                             acts.push(DeferredAction::SyncAutomationTimer);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::TimeRuleTimeMinus(i) => {
+                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                            let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
+                            let next = (mins + 1440 - 30) % 1440;
+                            r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::TimeRuleTimePlus(i) => {
+                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                            let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
+                            let next = (mins + 30) % 1440;
+                            r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::TimeRuleBrightMinus(i) => {
+                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                            r.brightness = r.brightness.saturating_sub(5);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::TimeRuleBrightPlus(i) => {
+                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                            r.brightness = (r.brightness + 5).min(100);
                             changed = true;
                         }
                     }
@@ -2201,6 +2436,51 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     SettingsHit::SensorSourceFake => {
                         s.settings.light_sensor.source = "fake".into();
+                        changed = true;
+                    }
+                    SettingsHit::SensorMinLuxMinus => {
+                        let max_lux = s.settings.light_sensor.max_lux;
+                        s.settings.light_sensor.min_lux =
+                            (s.settings.light_sensor.min_lux - 25.0).max(0.0).min(max_lux);
+                        changed = true;
+                    }
+                    SettingsHit::SensorMinLuxPlus => {
+                        let max_lux = s.settings.light_sensor.max_lux;
+                        s.settings.light_sensor.min_lux =
+                            (s.settings.light_sensor.min_lux + 25.0).min(max_lux);
+                        changed = true;
+                    }
+                    SettingsHit::SensorMaxLuxMinus => {
+                        let min_lux = s.settings.light_sensor.min_lux;
+                        s.settings.light_sensor.max_lux =
+                            (s.settings.light_sensor.max_lux - 50.0).max(min_lux);
+                        changed = true;
+                    }
+                    SettingsHit::SensorMaxLuxPlus => {
+                        s.settings.light_sensor.max_lux =
+                            (s.settings.light_sensor.max_lux + 50.0).min(10_000.0);
+                        changed = true;
+                    }
+                    SettingsHit::SensorMinBrightMinus => {
+                        s.settings.light_sensor.min_brightness =
+                            s.settings.light_sensor.min_brightness.saturating_sub(5);
+                        changed = true;
+                    }
+                    SettingsHit::SensorMinBrightPlus => {
+                        let max_b = s.settings.light_sensor.max_brightness;
+                        s.settings.light_sensor.min_brightness =
+                            (s.settings.light_sensor.min_brightness + 5).min(max_b);
+                        changed = true;
+                    }
+                    SettingsHit::SensorMaxBrightMinus => {
+                        let min_b = s.settings.light_sensor.min_brightness;
+                        s.settings.light_sensor.max_brightness =
+                            s.settings.light_sensor.max_brightness.saturating_sub(5).max(min_b);
+                        changed = true;
+                    }
+                    SettingsHit::SensorMaxBrightPlus => {
+                        s.settings.light_sensor.max_brightness =
+                            (s.settings.light_sensor.max_brightness + 5).min(100);
                         changed = true;
                     }
                     SettingsHit::CloseButton => {
