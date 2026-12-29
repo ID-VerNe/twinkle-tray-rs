@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=TWINKLE_TRAY_RELEASE_VERSION");
+    println!("cargo::rerun-if-env-changed=TWINKLE_TRAY_RELEASE_VERSION");
 
     let version = env::var("TWINKLE_TRAY_RELEASE_VERSION")
         .ok()
@@ -12,14 +12,14 @@ fn main() {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string()));
 
-    println!("cargo:rustc-env=TWINKLE_TRAY_VERSION={version}");
+    println!("cargo::rustc-env=TWINKLE_TRAY_VERSION={version}");
 
     embed_windows_icon();
 }
 
 fn embed_windows_icon() {
-    println!("cargo:rerun-if-changed=app.rc");
-    println!("cargo:rerun-if-changed=../../assets/app.ico");
+    println!("cargo::rerun-if-changed=app.rc");
+    println!("cargo::rerun-if-changed=../../assets/app.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
         return;
@@ -36,12 +36,12 @@ fn embed_windows_icon() {
         .join("assets")
         .join("app.ico");
     if !rc_file.is_file() || !ico_file.is_file() {
-        println!("cargo:warning=skipping icon embedding (missing app.rc or ../../assets/app.ico)");
+        println!("cargo::warning=skipping icon embedding (missing app.rc or ../../assets/app.ico)");
         return;
     }
 
     let Some(rc_exe) = find_rc_exe() else {
-        println!("cargo:warning=rc.exe not found; building without embedded app icon");
+        println!("cargo::warning=rc.exe not found; building without embedded app icon");
         return;
     };
 
@@ -60,16 +60,16 @@ fn embed_windows_icon() {
 
     match status {
         Ok(s) if s.success() && res_file.is_file() => {
-            println!("cargo:rustc-link-arg-bins={}", res_file.display());
+            println!("cargo::rustc-link-arg-bins={}", res_file.display());
         }
         Ok(s) => {
             println!(
-                "cargo:warning=rc.exe exited with status {s}; building without embedded app icon"
+                "cargo::warning=rc.exe exited with status {s}; building without embedded app icon"
             );
         }
         Err(err) => {
             println!(
-                "cargo:warning=failed to run {}: {err}; building without embedded app icon",
+                "cargo::warning=failed to run {}: {err}; building without embedded app icon",
                 rc_exe.display()
             );
         }

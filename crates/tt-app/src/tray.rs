@@ -207,11 +207,12 @@ impl TrayIcon {
     }
 
     fn base_data(&self) -> NOTIFYICONDATAW {
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd;
-        nid.uID = TRAY_ICON_ID;
-        nid
+        NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        }
     }
 }
 
@@ -329,7 +330,7 @@ fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
         format!("{percent}")
     };
     let digits: Vec<char> = text.chars().collect();
-    let scale: i32 = if digits.len() == 1 { 3 } else { 3 };
+    let scale: i32 = 3;
     let glyph_w = 4 * scale;
     let glyph_h = 7 * scale;
     let gap = if digits.len() == 2 { 2 } else { 0 };
@@ -340,8 +341,7 @@ fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
     for (di, ch) in digits.iter().enumerate() {
         let bits = glyph_4x7(*ch);
         let gx = start_x + (di as i32) * (glyph_w + gap);
-        for row in 0..7 {
-            let mask = bits[row];
+        for (row, &mask) in bits.iter().enumerate() {
             for col in 0..4 {
                 if (mask & (1 << (3 - col))) != 0 {
                     for sy in 0..scale {

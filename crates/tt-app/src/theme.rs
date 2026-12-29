@@ -161,7 +161,7 @@ pub fn read_windows_accent_color() -> (u8, u8, u8) {
 pub fn compute_accent_variants(r: u8, g: u8, b: u8) -> AccentVariants {
     let (h, s, _l) = rgb_to_hsl(r, g, b);
     // Keep muted system colors legible on Win11 Fluent sliders without losing the user's hue.
-    let s_vivid = s.max(0.55).min(0.92);
+    let s_vivid = s.clamp(0.55, 0.92);
     AccentVariants {
         base: rgb(r, g, b),
         light: hsl_to_color(h, s_vivid, 0.56),
@@ -175,7 +175,7 @@ pub fn compute_accent_variants(r: u8, g: u8, b: u8) -> AccentVariants {
 pub fn build_palette(is_dark: bool, _is_win11: bool, accent_rgb: (u8, u8, u8)) -> Palette {
     let accent = compute_accent_variants(accent_rgb.0, accent_rgb.1, accent_rgb.2);
     let (h, s, _) = rgb_to_hsl(accent_rgb.0, accent_rgb.1, accent_rgb.2);
-    let s_vivid = s.max(0.55).min(0.92);
+    let s_vivid = s.clamp(0.55, 0.92);
     if is_dark {
         Palette {
             is_dark: true,
@@ -366,7 +366,7 @@ fn read_reg_string(
             let _ = RegCloseKey(hkey);
             return None;
         }
-        let mut buf = vec![0u16; (size as usize + 1) / 2];
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
         let res = RegQueryValueExW(
             hkey,
             value_name,

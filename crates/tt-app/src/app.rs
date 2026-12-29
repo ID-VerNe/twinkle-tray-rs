@@ -2202,7 +2202,8 @@ unsafe fn register_class(
     name: PCWSTR,
     wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
 ) -> windows::core::Result<()> {
-    let app_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
+    let app_icon =
+        LoadIconW(hinstance, PCWSTR(std::ptr::without_provenance::<u16>(1))).unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,

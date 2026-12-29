@@ -153,6 +153,15 @@ pub struct TransitionStep {
     pub interval_ms: u64,
 }
 
+/// Options controlling a single [`TimeScheduler::evaluate_tick_with`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TickOptions {
+    pub force: bool,
+    pub instant: bool,
+    pub paused: bool,
+    pub user_idle_dimmed: bool,
+}
+
 /// Action returned by [`TimeScheduler::evaluate_tick`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledAction {
@@ -335,13 +344,11 @@ impl TimeScheduler {
             else {
                 continue;
             };
-            if event_value <= now_value {
-                if found.as_ref().is_none_or(|f| f.minutes <= event_value) {
-                    found = Some(ResolvedEvent {
-                        event: event.clone(),
-                        minutes: event_value,
-                    });
-                }
+            if event_value <= now_value && found.as_ref().is_none_or(|f| f.minutes <= event_value) {
+                found = Some(ResolvedEvent {
+                    event: event.clone(),
+                    minutes: event_value,
+                });
             }
         }
         found
@@ -444,19 +451,16 @@ impl TimeScheduler {
         snapshot: &LocalTimeSnapshot,
         sun_times: &SunTimes,
         offset_for_utc_ms: F,
-        force: bool,
-        instant: bool,
-        paused: bool,
-        user_idle_dimmed: bool,
+        options: TickOptions,
     ) -> Option<ScheduledAction>
     where
         F: Fn(i64) -> i32,
     {
-        if paused || user_idle_dimmed || self.config.adjustment_times.is_empty() {
+        if options.paused || options.user_idle_dimmed || self.config.adjustment_times.is_empty() {
             return None;
         }
 
-        if force
+        if options.force
             || self
                 .last_time_event
                 .is_some_and(|last| last.day != snapshot.day)
@@ -489,7 +493,8 @@ impl TimeScheduler {
             Some(ScheduledAction {
                 event: resolved,
                 lerp,
-                instant: instant || self.config.adjustment_time_speed == AdjustmentSpeed::Instant,
+                instant: options.instant
+                    || self.config.adjustment_time_speed == AdjustmentSpeed::Instant,
                 speed: self.config.adjustment_time_speed,
             })
         } else {
@@ -515,10 +520,12 @@ impl TimeScheduler {
             snapshot,
             &sun_times,
             |_| snapshot.utc_offset_minutes,
-            force,
-            instant,
-            paused,
-            user_idle_dimmed,
+            TickOptions {
+                force,
+                instant,
+                paused,
+                user_idle_dimmed,
+            },
         )
     }
 
@@ -599,21 +606,30 @@ mod tests {
         assert!(writes.is_empty());
 
         // At 12:01, the new scheduled event fires once
-        if let Some(a) =
-            sched.evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, false, true, false, false)
-        {
+        let instant_opts = TickOptions {
+            instant: true,
+            ..Default::default()
+        };
+        if let Some(a) = sched.evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, instant_opts) {
             writes.push(a.event.event.brightness);
         }
         // Repeated tick at 12:01 does not re-fire
         assert!(sched
-            .evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, false, true, false, false)
+            .evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, instant_opts)
             .is_none());
         assert_eq!(writes, vec![80]);
 
         // Forced tick re-applies
-        if let Some(a) =
-            sched.evaluate_tick_with(&snap(1, 12, 1), &st, |_| 0, true, true, false, false)
-        {
+        if let Some(a) = sched.evaluate_tick_with(
+            &snap(1, 12, 1),
+            &st,
+            |_| 0,
+            TickOptions {
+                force: true,
+                instant: true,
+                ..Default::default()
+            },
+        ) {
             writes.push(a.event.event.brightness);
         }
         assert_eq!(writes, vec![80, 80]);

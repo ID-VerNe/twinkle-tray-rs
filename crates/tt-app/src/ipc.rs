@@ -451,8 +451,8 @@ impl IpcClient {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    match decode_json_line::<Response>(trimmed) {
-                        Ok(resp) => match resp {
+                    if let Ok(resp) = decode_json_line::<Response>(trimmed) {
+                        match resp {
                             Response::Ready => {
                                 let new_status = if use_mock {
                                     WorkerStatus::Mock
@@ -512,8 +512,7 @@ impl IpcClient {
                                 let _ = tx_msg.send(IpcMessage::Error(message));
                                 post_ipc_wakeup(notify_hwnd_val);
                             }
-                        },
-                        Err(_) => {}
+                        }
                     }
                 }
                 outbox_reader.ack_in_flight();

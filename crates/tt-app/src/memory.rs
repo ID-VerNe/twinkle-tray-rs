@@ -33,8 +33,10 @@ pub fn process_memory_by_pid(pid: u32) -> Option<MemoryStats> {
 }
 
 unsafe fn query_handle(handle: windows::Win32::Foundation::HANDLE) -> Option<MemoryStats> {
-    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
-    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
     let ok = K32GetProcessMemoryInfo(
         handle,
         (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),

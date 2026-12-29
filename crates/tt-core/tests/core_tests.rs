@@ -121,7 +121,7 @@ fn protocol_json_lines_roundtrip() {
 
     let events = vec![
         Event::DisplayChanged,
-        Event::MonitorUpdated(monitors[0].clone()),
+        Event::MonitorUpdated(Box::new(monitors[0].clone())),
         Event::WorkerWarning {
             message: "fallback".to_string(),
         },

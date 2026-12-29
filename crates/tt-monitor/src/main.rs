@@ -551,9 +551,9 @@ mod tests {
     #[test]
     fn gamma_ramp_identity_and_floor_clamp() {
         let identity = win_display::build_gamma_ramp(100);
-        for ch in 0..3 {
-            for i in 0..256 {
-                assert_eq!(identity[ch][i], (i as u16) * 257);
+        for channel in &identity {
+            for (i, &val) in channel.iter().enumerate() {
+                assert_eq!(val, (i as u16) * 257);
             }
         }
         let floored = win_display::build_gamma_ramp(0);

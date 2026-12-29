@@ -107,8 +107,8 @@ pub fn download_and_verify(
             } else {
                 asset.size
             };
-            if total > 0 {
-                let pct = ((downloaded.saturating_mul(100)) / total).min(100) as u8;
+            if let Some(raw_pct) = downloaded.saturating_mul(100).checked_div(total) {
+                let pct = raw_pct.min(100) as u8;
                 if last_percent != Some(pct) {
                     last_percent = Some(pct);
                     on_progress(pct);
