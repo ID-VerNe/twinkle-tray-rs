@@ -76,6 +76,10 @@ impl StoragePaths {
         self.base_dir.join("ddc-unstable.json")
     }
 
+    pub fn quarantine_file(&self) -> PathBuf {
+        self.base_dir.join("ddc-quarantine.json")
+    }
+
     pub fn updates_dir(&self) -> PathBuf {
         self.base_dir.join("updates")
     }

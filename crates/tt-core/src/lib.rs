@@ -1,5 +1,6 @@
 pub mod brightness;
 pub mod feature_values;
+pub mod logging;
 pub mod monitor;
 pub mod protocol;
 pub mod sentinel;
@@ -19,9 +20,15 @@ pub use brightness::{
 pub use feature_values::{
     get_feature_maximum, get_feature_raw_range, scale_feature, unscale_feature,
 };
+pub use logging::{default_logger, format_utc_timestamp, RotatingLogger, DEFAULT_MAX_LOG_BYTES};
 pub use monitor::{InputSource, MonitorInfo, MonitorType};
-pub use protocol::{decode_json_line, encode_json_line, Event, Request, Response};
-pub use sentinel::{default_sentinel_path, DdcSentinel, SentinelGuard, SentinelState};
+pub use protocol::{
+    decode_json_line, encode_json_line, Event, Request, Response, WorkerConfig, WorkerMessage,
+};
+pub use sentinel::{
+    default_quarantine_path, default_sentinel_path, DdcQuarantine, DdcSentinel, QuarantineEntry,
+    SentinelGuard, SentinelState,
+};
 pub use settings::{
     default_settings_path, is_vcp_code_allowed, load_settings, load_settings_or_default,
     save_settings, AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode,

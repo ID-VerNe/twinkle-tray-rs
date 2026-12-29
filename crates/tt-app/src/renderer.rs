@@ -175,6 +175,9 @@ pub struct PanelStrings {
     pub mem_private_unit: Cow<'static, str>,
     pub worker_mock_label: Cow<'static, str>,
     pub worker_connecting_label: Cow<'static, str>,
+    pub generate_report_label: Cow<'static, str>,
+    pub reenable_ddc_label: Cow<'static, str>,
+    pub dismiss_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -302,6 +305,9 @@ impl Default for PanelStrings {
             mem_private_unit: Cow::Borrowed("MB Private"),
             worker_mock_label: Cow::Borrowed("fallback mock"),
             worker_connecting_label: Cow::Borrowed("starting…"),
+            generate_report_label: Cow::Borrowed("Generate Report"),
+            reenable_ddc_label: Cow::Borrowed("Re-enable DDC/CI"),
+            dismiss_label: Cow::Borrowed("Dismiss"),
         }
     }
 }
@@ -315,8 +321,25 @@ pub enum SliderKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerSeverity {
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelBanner {
+    pub severity: BannerSeverity,
+    pub message: String,
+    pub show_retry: bool,
+    pub quarantined_monitor_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelHit {
     None,
+    BannerRetry,
+    BannerReenableDdc,
+    BannerDismiss,
     BrightnessSlider(usize),
     ContrastSlider(usize),
     VolumeSlider(usize),
@@ -398,6 +421,7 @@ pub enum SettingsHit {
     TrayStylePercent,
     OpenSettingsFile,
     ResetSettings,
+    GenerateReport,
     // Monitors
     MonitorMoveUp(usize),
     MonitorMoveDown(usize),
@@ -509,6 +533,10 @@ pub struct PanelLayout {
     pub width: f32,
     pub height: f32,
     pub compact: bool,
+    pub banner_rect: Option<D2D_RECT_F>,
+    pub banner_retry_rect: Option<D2D_RECT_F>,
+    pub banner_reenable_rect: Option<D2D_RECT_F>,
+    pub banner_dismiss_rect: Option<D2D_RECT_F>,
     pub rows: Vec<MonitorRowLayout>,
     pub empty_retry_rect: Option<D2D_RECT_F>,
     pub footer_rect: D2D_RECT_F,
@@ -527,7 +555,7 @@ impl PanelLayout {
         expanded_features: &HashSet<String>,
         show_percentage: bool,
     ) -> Self {
-        Self::compute_with_settings(
+        Self::compute_with_banner(
             width,
             monitors,
             expanded_features,
@@ -535,6 +563,7 @@ impl PanelLayout {
                 show_percentage,
                 ..AppSettings::default()
             },
+            None,
         )
     }
 
@@ -544,12 +573,47 @@ impl PanelLayout {
         expanded_features: &HashSet<String>,
         settings: &AppSettings,
     ) -> Self {
+        Self::compute_with_banner(width, monitors, expanded_features, settings, None)
+    }
+
+    pub fn compute_with_banner(
+        width: f32,
+        monitors: &[MonitorInfo],
+        expanded_features: &HashSet<String>,
+        settings: &AppSettings,
+        banner: Option<&PanelBanner>,
+    ) -> Self {
         let compact = settings.compact_panel;
         let show_percentage = settings.show_percentage;
         let mut y = if compact { 12.0 } else { PANEL_PAD_TOP };
         let mut rows = Vec::with_capacity(monitors.len());
         let content_left = PANEL_PAD_X;
         let content_right = width - PANEL_PAD_X;
+
+        let mut banner_rect = None;
+        let mut banner_retry_rect = None;
+        let mut banner_reenable_rect = None;
+        let mut banner_dismiss_rect = None;
+
+        if let Some(b) = banner {
+            let banner_h = 74.0;
+            let br = rect(content_left, y, content_right, y + banner_h);
+            let btn_top = br.bottom - 26.0;
+            let btn_bottom = br.bottom - 6.0;
+            let mut bx = br.left + 8.0;
+            if b.show_retry {
+                let r = rect(bx, btn_top, bx + 58.0, btn_bottom);
+                banner_retry_rect = Some(r);
+                bx = r.right + 6.0;
+            }
+            if b.quarantined_monitor_id.is_some() {
+                let r = rect(bx, btn_top, bx + 118.0, btn_bottom);
+                banner_reenable_rect = Some(r);
+            }
+            banner_dismiss_rect = Some(rect(br.right - 66.0, btn_top, br.right - 8.0, btn_bottom));
+            banner_rect = Some(br);
+            y = br.bottom + 10.0;
+        }
         let base_row_h = if compact {
             MONITOR_ROW_HEIGHT_COMPACT
         } else {
@@ -818,11 +882,14 @@ impl PanelLayout {
         }
 
         let empty_retry_rect = if monitors.is_empty() {
+            let empty_base = banner_rect
+                .map(|b| b.bottom + 10.0)
+                .unwrap_or(PANEL_PAD_TOP);
             Some(rect(
                 width * 0.5 - 48.0,
-                PANEL_PAD_TOP + 58.0,
+                empty_base + 58.0,
                 width * 0.5 + 48.0,
-                PANEL_PAD_TOP + 88.0,
+                empty_base + 88.0,
             ))
         } else {
             None
@@ -864,6 +931,10 @@ impl PanelLayout {
             width,
             height: total_height,
             compact,
+            banner_rect,
+            banner_retry_rect,
+            banner_reenable_rect,
+            banner_dismiss_rect,
             rows,
             empty_retry_rect,
             footer_rect,
@@ -875,6 +946,21 @@ impl PanelLayout {
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> PanelHit {
+        if let Some(r) = self.banner_retry_rect {
+            if hit_rect(r, x, y) {
+                return PanelHit::BannerRetry;
+            }
+        }
+        if let Some(r) = self.banner_reenable_rect {
+            if hit_rect(r, x, y) {
+                return PanelHit::BannerReenableDdc;
+            }
+        }
+        if let Some(r) = self.banner_dismiss_rect {
+            if hit_rect(r, x, y) {
+                return PanelHit::BannerDismiss;
+            }
+        }
         if hit_rect(self.power_btn, x, y) {
             return PanelHit::FooterPowerButton;
         }
@@ -1010,6 +1096,7 @@ pub struct SettingsLayout {
     pub sleep_action_btns: [D2D_RECT_F; 2],
     pub open_settings_btn: D2D_RECT_F,
     pub reset_settings_btn: D2D_RECT_F,
+    pub generate_report_btn: D2D_RECT_F,
     // Monitors
     pub monitor_cards: Vec<MonitorCardLayout>,
     // Features
@@ -1140,13 +1227,19 @@ impl SettingsLayout {
         let open_settings_btn = rect(
             content_left,
             height - 44.0,
-            content_left + 144.0,
+            content_left + 132.0,
             height - 14.0,
         );
         let reset_settings_btn = rect(
             open_settings_btn.right + 8.0,
             height - 44.0,
-            open_settings_btn.right + 122.0,
+            open_settings_btn.right + 120.0,
+            height - 14.0,
+        );
+        let generate_report_btn = rect(
+            reset_settings_btn.right + 8.0,
+            height - 44.0,
+            reset_settings_btn.right + 134.0,
             height - 14.0,
         );
 
@@ -1498,6 +1591,7 @@ impl SettingsLayout {
             sleep_action_btns,
             open_settings_btn,
             reset_settings_btn,
+            generate_report_btn,
             monitor_cards,
             toggle_feat_contrast,
             toggle_feat_volume,
@@ -1618,6 +1712,9 @@ impl SettingsLayout {
                 }
                 if hit_rect(self.reset_settings_btn, x, y) {
                     return SettingsHit::ResetSettings;
+                }
+                if hit_rect(self.generate_report_btn, x, y) {
+                    return SettingsHit::GenerateReport;
                 }
             }
             SettingsTab::Monitors => {
@@ -1811,6 +1908,7 @@ pub struct PanelRenderState<'a> {
     pub active_slider: Option<(usize, SliderKind)>,
     pub backdrop_transparent: bool,
     pub rounded_clip: bool,
+    pub banner: Option<&'a PanelBanner>,
     pub strings: &'a PanelStrings,
 }
 
@@ -1849,6 +1947,7 @@ pub struct SettingsRenderState<'a> {
     pub backdrop_transparent: bool,
     pub scroll_y: f32,
     pub update: UpdateViewState<'a>,
+    pub report_status: Option<&'a str>,
     pub strings: &'a PanelStrings,
 }
 
@@ -2048,6 +2147,17 @@ fn monitor_badge_text(m: &MonitorInfo, settings: &AppSettings) -> &'static str {
 }
 
 fn is_monitor_locked(m: &MonitorInfo, settings: &AppSettings) -> bool {
+    let routed_to_sdr = settings
+        .sdr_as_main_slider
+        .iter()
+        .any(|k| k == &m.key || k == &m.id);
+    let routed_to_gamma = settings
+        .gamma_as_main_slider
+        .iter()
+        .any(|k| k == &m.key || k == &m.id);
+    if routed_to_sdr || routed_to_gamma {
+        return false;
+    }
     m.disabled
         || settings
             .disabled_ddc_displays
@@ -2144,6 +2254,10 @@ pub fn draw_brightness_panel(
                 1.0,
                 None,
             );
+        }
+
+        if let (Some(banner), Some(br)) = (state.banner, layout.banner_rect) {
+            draw_panel_banner(rt, res, palette, state, layout, banner, br);
         }
 
         if state.monitors.is_empty() {
@@ -2298,6 +2412,94 @@ fn draw_tooltip(
     }
 }
 
+fn draw_panel_banner(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    palette: &Palette,
+    state: &PanelRenderState<'_>,
+    layout: &PanelLayout,
+    banner: &PanelBanner,
+    br: D2D_RECT_F,
+) {
+    unsafe {
+        let accent = match banner.severity {
+            BannerSeverity::Warning => palette.status_warn,
+            BannerSeverity::Error => palette.status_err,
+        };
+        let fill = D2D1_COLOR_F {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.14,
+        };
+        let border = D2D1_COLOR_F {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.45,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: br,
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        if let Ok(bg_brush) = rt.CreateSolidColorBrush(&fill, None) {
+            rt.FillRoundedRectangle(&rr, &bg_brush);
+        }
+        if let Ok(border_brush) = rt.CreateSolidColorBrush(&border, None) {
+            rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+        }
+        if let Ok(text_brush) = rt.CreateSolidColorBrush(&palette.text_primary, None) {
+            let msg_rect = rect(
+                br.left + 8.0,
+                br.top + 6.0,
+                br.right - 8.0,
+                br.bottom - 30.0,
+            );
+            draw_text(
+                rt,
+                &banner.message,
+                &res.fmt_caption,
+                &msg_rect,
+                &text_brush,
+            );
+        }
+        if let Some(r) = layout.banner_retry_rect {
+            draw_segment_button(
+                rt,
+                res,
+                palette,
+                r,
+                &state.strings.retry,
+                false,
+                state.hovered == PanelHit::BannerRetry,
+            );
+        }
+        if let Some(r) = layout.banner_reenable_rect {
+            draw_segment_button(
+                rt,
+                res,
+                palette,
+                r,
+                &state.strings.reenable_ddc_label,
+                true,
+                state.hovered == PanelHit::BannerReenableDdc,
+            );
+        }
+        if let Some(r) = layout.banner_dismiss_rect {
+            draw_segment_button(
+                rt,
+                res,
+                palette,
+                r,
+                &state.strings.dismiss_label,
+                false,
+                state.hovered == PanelHit::BannerDismiss,
+            );
+        }
+    }
+}
+
 fn draw_empty_state(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
@@ -2306,6 +2508,10 @@ fn draw_empty_state(
     strings: &PanelStrings,
     layout: &PanelLayout,
 ) {
+    let empty_base = layout
+        .banner_rect
+        .map(|b| b.bottom + 10.0)
+        .unwrap_or(PANEL_PAD_TOP);
     unsafe {
         if let Ok(muted_brush) = rt.CreateSolidColorBrush(&palette.text_muted, None) {
             draw_vector_icon(
@@ -2313,7 +2519,7 @@ fn draw_empty_state(
                 res,
                 D2D_POINT_2F {
                     x: layout.width * 0.5,
-                    y: PANEL_PAD_TOP + 16.0,
+                    y: empty_base + 16.0,
                 },
                 10.0,
                 IconKind::Monitor,
@@ -2323,9 +2529,9 @@ fn draw_empty_state(
         if let Ok(text_brush) = rt.CreateSolidColorBrush(&palette.text_secondary, None) {
             let msg_rect = rect(
                 20.0,
-                PANEL_PAD_TOP + 30.0,
+                empty_base + 30.0,
                 layout.width - 20.0,
-                PANEL_PAD_TOP + 54.0,
+                empty_base + 54.0,
             );
             let _ = res.fmt_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             draw_text(
@@ -3191,7 +3397,7 @@ unsafe fn draw_tab_general(
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
     text_brush: &ID2D1SolidColorBrush,
-    _muted_brush: &ID2D1SolidColorBrush,
+    muted_brush: &ID2D1SolidColorBrush,
 ) {
     let cl = layout.content_left;
     let s = state.strings;
@@ -3527,6 +3733,29 @@ unsafe fn draw_tab_general(
         false,
         state.hovered == SettingsHit::ResetSettings,
     );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.generate_report_btn,
+        &s.generate_report_label,
+        false,
+        state.hovered == SettingsHit::GenerateReport,
+    );
+    if let Some(status) = state.report_status {
+        draw_text(
+            rt,
+            status,
+            &res.fmt_caption,
+            &rect(
+                layout.content_left,
+                layout.open_settings_btn.top - 18.0,
+                layout.content_right,
+                layout.open_settings_btn.top - 2.0,
+            ),
+            muted_brush,
+        );
+    }
 }
 
 #[derive(Clone, Copy)]

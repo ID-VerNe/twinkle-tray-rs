@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tt_automation::light_sensor::{
     get_brightness_from_lux_bounds, FakeLightSensor, LightSensorBackend, WindowsAmbientLightSensor,
 };
-use tt_automation::power::{decode_power_broadcast, PowerEvent, PowerNotificationGuard};
+use tt_automation::power::{decode_power_broadcast, LidState, PowerEvent, PowerNotificationGuard};
 use tt_automation::scheduler::{
     arbitrate_automation_target, compute_transition_step, AdjustmentEvent, AdjustmentSpeed,
     ArbitrationMode, LerpResult, LocalTimeSnapshot, ScheduledAction, SchedulerConfig, TickOptions,
@@ -17,12 +17,13 @@ use tt_automation::scheduler::{
 };
 use tt_automation::suncalc::{date_to_unix_ms, unix_ms_to_date};
 use tt_core::{
-    apply_linked_delta_with_settings, average_tray_brightness, default_settings_path,
-    format_tray_tooltip, get_calibrated_value, is_vcp_code_allowed, load_settings_or_default,
-    remap_from_hardware, remap_to_hardware, resolve_calibration_points, resolve_remap,
-    save_settings, set_monitor_remap, split_extended_minimum, AdjustmentTimeRule, AppSettings,
-    AutomationPriority, BackdropMode, HotkeyBinding, MonitorInfo, OverlayStyle,
-    ScheduleTransitionSpeed, StoragePaths, ThemeMode, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+    apply_linked_delta_with_settings, average_tray_brightness, default_logger,
+    default_settings_path, format_tray_tooltip, format_utc_timestamp, get_calibrated_value,
+    is_vcp_code_allowed, load_settings_or_default, remap_from_hardware, remap_to_hardware,
+    resolve_calibration_points, resolve_remap, save_settings, set_monitor_remap,
+    split_extended_minimum, AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode,
+    DdcQuarantine, DdcSentinel, HotkeyBinding, MonitorInfo, OverlayStyle, ScheduleTransitionSpeed,
+    StoragePaths, ThemeMode, WorkerConfig, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -78,13 +79,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_VISIBLE,
 };
 
-use crate::ipc::{IpcClient, IpcMessage, WorkerStatus, WM_APP_IPC};
+use crate::ipc::{find_worker_exe, IpcClient, IpcMessage, WorkerStatus, WM_APP_IPC};
 use crate::memory::{current_process_memory, process_memory_by_pid, MemoryStats};
 use crate::renderer::{
-    draw_brightness_panel, draw_overlay, draw_settings_window, PanelHit, PanelLayout,
-    PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsLayout,
-    SettingsRenderState, SettingsTab, SliderKind, UpdateViewState, OVERLAY_WIDTH_DIP,
-    PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    draw_brightness_panel, draw_overlay, draw_settings_window, BannerSeverity, PanelBanner,
+    PanelHit, PanelLayout, PanelRenderState, PanelStrings, RenderResources, SettingsHit,
+    SettingsLayout, SettingsRenderState, SettingsTab, SliderKind, UpdateViewState,
+    OVERLAY_WIDTH_DIP, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{
     apply_dwm_styling, build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark,
@@ -99,6 +100,7 @@ const WM_APP_UPDATE: u32 = 0x8000 + 3; // WM_APP + 3
 const WM_APP_PIPE: u32 = 0x8000 + 4; // WM_APP + 4
 const WM_APP_UDP: u32 = 0x8000 + 5; // WM_APP + 5
 const WM_APP_TASKBAR_WHEEL: u32 = 0x8000 + 6; // WM_APP + 6
+const WM_APP_REPORT: u32 = 0x8000 + 7; // WM_APP + 7
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static TASKBAR_WHEEL_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -235,6 +237,115 @@ struct AppState {
     udp_server: Option<UdpCommandServer>,
     udp_rx: Option<Receiver<PipeRequest>>,
     _power_guard: Option<PowerNotificationGuard>,
+    lid_closed: bool,
+    panel_banner: Option<PanelBanner>,
+    report_status: Option<String>,
+    report_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrightnessRoute {
+    Sdr(u8),
+    Gamma(u8),
+    Hardware { hw: u8, gamma: Option<u8> },
+    Blocked,
+}
+
+fn matches_monitor_list(list: &[String], m: &MonitorInfo) -> bool {
+    list.iter().any(|k| k == &m.key || k == &m.id)
+}
+
+fn compute_monitor_hw_target(
+    settings: &AppSettings,
+    m: &MonitorInfo,
+    ui_percent: u8,
+) -> (u8, Option<u8>) {
+    let calibrated = if let Some(pts) = resolve_calibration_points(settings, m) {
+        get_calibrated_value(ui_percent as f64, pts, false)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    } else {
+        ui_percent
+    };
+    let (min, max) = resolve_remap(settings, m);
+    let extend_on = matches_monitor_list(&settings.extend_minimum_displays, m);
+    if extend_on {
+        let bp = settings
+            .extend_minimum_breakpoints
+            .get(&m.key)
+            .or_else(|| settings.extend_minimum_breakpoints.get(&m.id))
+            .copied()
+            .unwrap_or(EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
+        let (hw_pct, gamma_pct) = split_extended_minimum(calibrated, bp);
+        (remap_to_hardware(hw_pct, min, max), Some(gamma_pct))
+    } else {
+        (remap_to_hardware(calibrated, min, max), None)
+    }
+}
+
+fn resolve_brightness_route(
+    m: &MonitorInfo,
+    settings: &AppSettings,
+    ui_percent: u8,
+) -> BrightnessRoute {
+    let clamped = ui_percent.min(100);
+    if matches_monitor_list(&settings.sdr_as_main_slider, m) {
+        return BrightnessRoute::Sdr(clamped);
+    }
+    if matches_monitor_list(&settings.gamma_as_main_slider, m) {
+        return BrightnessRoute::Gamma(clamped);
+    }
+    if m.disabled || matches_monitor_list(&settings.disabled_ddc_displays, m) {
+        return BrightnessRoute::Blocked;
+    }
+    let (hw, gamma) = compute_monitor_hw_target(settings, m, clamped);
+    BrightnessRoute::Hardware { hw, gamma }
+}
+
+fn filter_visible_monitor_indices(
+    monitors: &[MonitorInfo],
+    settings: &AppSettings,
+    lid_closed: bool,
+) -> Vec<usize> {
+    monitors
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            if matches_monitor_list(&settings.hidden_displays, m) {
+                return false;
+            }
+            if settings.hide_closed_lid && lid_closed && m.is_internal {
+                return false;
+            }
+            true
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn sanitize_user_error(code: &str, message: &str) -> String {
+    match code {
+        "worker_spawn_failed" => {
+            "Monitor helper could not start. Click Retry to reconnect.".to_string()
+        }
+        "worker_disconnected" | "worker_exited" => {
+            "Monitor helper disconnected. Click Retry to reconnect.".to_string()
+        }
+        "ddc_quarantined" => {
+            "DDC/CI was paused for an unstable display to prevent crashes.".to_string()
+        }
+        "ddc_disabled" => "DDC/CI control is disabled for this display in Settings.".to_string(),
+        _ => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("0x") || lower.contains("hresult") || lower.contains("os error") {
+                "Unable to communicate with a display. Click Retry to refresh.".to_string()
+            } else if message.trim().is_empty() {
+                "Monitor helper reported an error. Click Retry to refresh.".to_string()
+            } else {
+                message.trim().to_string()
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -285,76 +396,100 @@ impl AppState {
         vec![DeferredAction::RefreshDwmOnVisible]
     }
 
-    fn update_tray_tooltip(&mut self) {
-        if let Some(tray) = self.tray.as_mut() {
-            let tip = format_tray_tooltip(&self.monitors, &self.settings, false);
-            tray.update_tooltip(&tip);
-            let avg = average_tray_brightness(&self.monitors, &self.settings);
-            tray.update_style_and_percent(&self.settings.tray_icon_style, avg);
-        }
+    fn worker_config(&self) -> WorkerConfig {
+        WorkerConfig::from_settings(&self.settings, self.lid_closed)
     }
 
-    fn monitor_hw_target(&self, m: &MonitorInfo, ui_percent: u8) -> (u8, Option<u8>) {
-        let calibrated = if let Some(pts) = resolve_calibration_points(&self.settings, m) {
-            get_calibrated_value(ui_percent as f64, pts, false)
-                .round()
-                .clamp(0.0, 100.0) as u8
-        } else {
-            ui_percent
-        };
-        let (min, max) = resolve_remap(&self.settings, m);
-        let extend_on = self
-            .settings
-            .extend_minimum_displays
-            .iter()
-            .any(|k| k == &m.key || k == &m.id);
-        if extend_on {
-            let bp = self
-                .settings
-                .extend_minimum_breakpoints
-                .get(&m.key)
-                .or_else(|| self.settings.extend_minimum_breakpoints.get(&m.id))
-                .copied()
-                .unwrap_or(EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
-            let (hw_pct, gamma_pct) = split_extended_minimum(calibrated, bp);
-            (remap_to_hardware(hw_pct, min, max), Some(gamma_pct))
-        } else {
-            (remap_to_hardware(calibrated, min, max), None)
-        }
-    }
-
-    fn send_monitor_brightness(&mut self, index: usize, ui_percent: u8) {
-        let Some(m) = self.monitors.get(index) else {
-            return;
-        };
-        if m.disabled {
-            return;
-        }
-        let id = m.id.clone();
-        let (hw, gamma_opt) = self.monitor_hw_target(m, ui_percent);
-        self.last_brightness_target
-            .insert(id.clone(), (Instant::now(), hw));
+    fn sync_worker_config(&self) {
         if let Some(ipc) = self.ipc.as_ref() {
-            ipc.set_brightness(id.clone(), hw);
-            if let Some(g) = gamma_opt {
-                ipc.set_gamma_brightness(id, g);
+            ipc.apply_worker_config(self.worker_config());
+        }
+    }
+
+    fn refresh_or_reconnect(&self, full: bool) {
+        if let Some(ipc) = self.ipc.as_ref() {
+            if !ipc.restart_if_disconnected() {
+                if full {
+                    ipc.refresh_all();
+                } else {
+                    ipc.refresh();
+                }
             }
         }
     }
 
+    fn update_tray_tooltip(&mut self) {
+        let vis = self.panel_visible_monitors();
+        if let Some(tray) = self.tray.as_mut() {
+            let tip = format_tray_tooltip(&vis, &self.settings, false);
+            tray.update_tooltip(&tip);
+            let avg = average_tray_brightness(&vis, &self.settings);
+            tray.update_style_and_percent(&self.settings.tray_icon_style, avg);
+        }
+    }
+
+    fn dispatch_brightness_route(&mut self, index: usize, ui_percent: u8, send_ipc: bool) -> bool {
+        let Some(m) = self.monitors.get(index) else {
+            return false;
+        };
+        let route = resolve_brightness_route(m, &self.settings, ui_percent);
+        let id = m.id.clone();
+        match route {
+            BrightnessRoute::Blocked => false,
+            BrightnessRoute::Sdr(pct) => {
+                if let Some(m) = self.monitors.get_mut(index) {
+                    m.brightness = pct;
+                    m.sdr_white_level_nits = Some(tt_core::percent_to_sdr_nits(pct));
+                }
+                if send_ipc {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_sdr_white_level(id, pct);
+                    }
+                }
+                true
+            }
+            BrightnessRoute::Gamma(pct) => {
+                if let Some(m) = self.monitors.get_mut(index) {
+                    m.brightness = pct;
+                    m.gamma_brightness = Some(pct);
+                }
+                if send_ipc {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_gamma_brightness(id, pct);
+                    }
+                }
+                true
+            }
+            BrightnessRoute::Hardware { hw, gamma } => {
+                let clamped = ui_percent.min(100);
+                if let Some(m) = self.monitors.get_mut(index) {
+                    m.brightness = clamped;
+                }
+                self.last_brightness_target
+                    .insert(id.clone(), (Instant::now(), hw));
+                if send_ipc {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_brightness(id.clone(), hw);
+                        if let Some(g) = gamma {
+                            ipc.set_gamma_brightness(id, g);
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn send_monitor_brightness(&mut self, index: usize, ui_percent: u8) {
+        let _ = self.dispatch_brightness_route(index, ui_percent, true);
+    }
+
     fn panel_visible_indices(&self) -> Vec<usize> {
-        self.monitors
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| {
-                !self
-                    .settings
-                    .hidden_displays
-                    .iter()
-                    .any(|h| h == &m.key || h == &m.id)
-            })
-            .map(|(i, _)| i)
-            .collect()
+        filter_visible_monitor_indices(&self.monitors, &self.settings, self.lid_closed)
+    }
+
+    fn visible_to_monitor_index(&self, vis_idx: usize) -> Option<usize> {
+        self.panel_visible_indices().get(vis_idx).copied()
     }
 
     fn panel_visible_monitors(&self) -> Vec<MonitorInfo> {
@@ -366,11 +501,12 @@ impl AppState {
 
     fn panel_layout(&self) -> PanelLayout {
         let vis = self.panel_visible_monitors();
-        PanelLayout::compute_with_settings(
+        PanelLayout::compute_with_banner(
             PANEL_WIDTH_DIP,
             &vis,
             &self.expanded_features,
             &self.settings,
+            self.panel_banner.as_ref(),
         )
     }
 
@@ -389,11 +525,12 @@ impl AppState {
             return;
         };
         let vis_monitors = self.panel_visible_monitors();
-        let layout = PanelLayout::compute_with_settings(
+        let layout = PanelLayout::compute_with_banner(
             PANEL_WIDTH_DIP,
             &vis_monitors,
             &self.expanded_features,
             &self.settings,
+            self.panel_banner.as_ref(),
         );
         let dpi = window_dpi(self.panel_hwnd);
         let backdrop_transparent = self.is_win11 && self.settings.backdrop != BackdropMode::Solid;
@@ -413,6 +550,7 @@ impl AppState {
                 active_slider: self.panel_active_slider,
                 backdrop_transparent,
                 rounded_clip: self.is_win11 && !backdrop_transparent,
+                banner: self.panel_banner.as_ref(),
                 strings: &self.panel_strings,
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
@@ -554,6 +692,7 @@ impl AppState {
                     progress: u_prog,
                     action_enabled: u_enabled,
                 },
+                report_status: self.report_status.as_deref(),
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
                 draw_settings_window(
@@ -687,7 +826,8 @@ impl AppState {
         } else {
             WorkerStatus::Connecting
         };
-        let client = IpcClient::start(self.panel_hwnd, self.settings.use_mock_monitors);
+        let cfg = self.worker_config();
+        let client = IpcClient::start(self.panel_hwnd, self.settings.use_mock_monitors, cfg);
         self.ipc = Some(client);
     }
 
@@ -707,6 +847,24 @@ impl AppState {
             match msg {
                 IpcMessage::StatusChanged(s) => {
                     self.worker_status = s;
+                    if s == WorkerStatus::Disconnected && self.panel_banner.is_none() {
+                        self.panel_banner = Some(PanelBanner {
+                            severity: BannerSeverity::Error,
+                            message: sanitize_user_error("worker_disconnected", ""),
+                            show_retry: true,
+                            quarantined_monitor_id: None,
+                        });
+                        need_resize = true;
+                    } else if s == WorkerStatus::Live {
+                        if let Some(ref b) = self.panel_banner {
+                            if b.quarantined_monitor_id.is_none()
+                                && b.severity == BannerSeverity::Error
+                            {
+                                self.panel_banner = None;
+                                need_resize = true;
+                            }
+                        }
+                    }
                     need_panel_repaint = true;
                 }
                 IpcMessage::Monitors(mut list) => {
@@ -838,7 +996,42 @@ impl AppState {
                         need_resize = true;
                     }
                 }
-                IpcMessage::Error(_) => {}
+                IpcMessage::Error {
+                    code,
+                    message,
+                    monitor_id,
+                } => {
+                    default_logger().error(
+                        "tt-app",
+                        &format!("ipc error [{code}] (monitor={monitor_id:?}): {message}"),
+                    );
+                    let q_ids =
+                        DdcQuarantine::new(self.storage_paths.quarantine_file()).monitor_ids();
+                    let quarantined_monitor_id = monitor_id
+                        .filter(|id| q_ids.contains(id))
+                        .or_else(|| q_ids.into_iter().next());
+                    self.panel_banner = Some(PanelBanner {
+                        severity: BannerSeverity::Error,
+                        message: sanitize_user_error(&code, &message),
+                        show_retry: true,
+                        quarantined_monitor_id,
+                    });
+                    need_panel_repaint = true;
+                    need_resize = true;
+                }
+                IpcMessage::WorkerWarning { message } => {
+                    default_logger().warn("tt-app", &format!("worker warning: {message}"));
+                    let q_ids =
+                        DdcQuarantine::new(self.storage_paths.quarantine_file()).monitor_ids();
+                    self.panel_banner = Some(PanelBanner {
+                        severity: BannerSeverity::Warning,
+                        message: sanitize_user_error("worker_warning", &message),
+                        show_retry: true,
+                        quarantined_monitor_id: q_ids.into_iter().next(),
+                    });
+                    need_panel_repaint = true;
+                    need_resize = true;
+                }
             }
         }
 
@@ -909,24 +1102,19 @@ impl AppState {
             let mut changed = false;
             let mut cancelled_ids = Vec::with_capacity(targets.len());
             for &idx in &targets {
-                let Some((id, current_b, disabled)) = self
-                    .monitors
-                    .get(idx)
-                    .map(|m| (m.id.clone(), m.brightness, m.disabled))
+                let Some((id, current_b)) =
+                    self.monitors.get(idx).map(|m| (m.id.clone(), m.brightness))
                 else {
                     continue;
                 };
-                if disabled {
-                    continue;
-                }
                 let next = match op {
                     BrightnessOp::Set(v) => v.clamp(0, 100) as u8,
                     BrightnessOp::Offset(d) => (current_b as i32 + d).clamp(0, 100) as u8,
                 };
-                self.monitors[idx].brightness = next;
-                self.send_monitor_brightness(idx, next);
-                cancelled_ids.push(id);
-                changed = true;
+                if self.dispatch_brightness_route(idx, next, true) {
+                    cancelled_ids.push(id);
+                    changed = true;
+                }
             }
             if self.cancel_transitions_for(&cancelled_ids) {
                 actions.push(DeferredAction::SyncTransitionTimer);
@@ -963,7 +1151,7 @@ impl AppState {
         let Some(current) = self.monitors.get(index) else {
             return;
         };
-        if current.disabled {
+        if resolve_brightness_route(current, &self.settings, clamped) == BrightnessRoute::Blocked {
             return;
         }
         let delta = clamped as i32 - current.brightness as i32;
@@ -978,31 +1166,20 @@ impl AppState {
         };
 
         let now = Instant::now();
-        let mut hw_updates: Vec<(String, u8, Option<u8>)> = Vec::with_capacity(updates.len());
+        let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(55);
         let mut cancelled_ids: Vec<String> = Vec::with_capacity(updates.len());
         for (id, val) in &updates {
             if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
-                self.monitors[idx].brightness = *val;
-                let (hw, gamma_opt) = self.monitor_hw_target(&self.monitors[idx], *val);
-                self.last_brightness_target.insert(id.clone(), (now, hw));
-                hw_updates.push((id.clone(), hw, gamma_opt));
-                cancelled_ids.push(id.clone());
+                if self.dispatch_brightness_route(idx, *val, should_send) {
+                    cancelled_ids.push(id.clone());
+                }
             }
         }
         if self.cancel_transitions_for(&cancelled_ids) && self.active_transitions.is_empty() {
             self.stop_transition_timer_now();
         }
 
-        let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(55);
         if should_send {
-            if let Some(ipc) = self.ipc.as_ref() {
-                for (id, hw, gamma_opt) in hw_updates {
-                    ipc.set_brightness(id.clone(), hw);
-                    if let Some(g) = gamma_opt {
-                        ipc.set_gamma_brightness(id, g);
-                    }
-                }
-            }
             self.last_ipc_send = now;
             self.update_tray_tooltip();
         }
@@ -1179,6 +1356,8 @@ impl AppState {
         self.pending_wake_catchup = None;
         let cancelled = self.cancel_all_transitions();
         self.save_settings();
+        self.sync_worker_config();
+        self.refresh_or_reconnect(true);
         let mut acts = self.refresh_palette();
         self.update_tray_tooltip();
         acts.push(DeferredAction::SyncAutomationTimer);
@@ -1195,26 +1374,19 @@ impl AppState {
         if updates.is_empty() {
             return Vec::new();
         }
-        let now = Instant::now();
-        let mut hw_updates: Vec<(String, u8, Option<u8>)> = Vec::with_capacity(updates.len());
+        let mut changed = false;
         let mut cancelled_ids: Vec<String> = Vec::with_capacity(updates.len());
         for (id, val) in &updates {
             if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
-                self.monitors[idx].brightness = *val;
-                let (hw, gamma_opt) = self.monitor_hw_target(&self.monitors[idx], *val);
-                self.last_brightness_target.insert(id.clone(), (now, hw));
-                hw_updates.push((id.clone(), hw, gamma_opt));
-                cancelled_ids.push(id.clone());
+                if self.dispatch_brightness_route(idx, *val, true) {
+                    cancelled_ids.push(id.clone());
+                    changed = true;
+                }
             }
         }
         let cancelled = self.cancel_transitions_for(&cancelled_ids);
-        if let Some(ipc) = self.ipc.as_ref() {
-            for (id, hw, gamma_opt) in hw_updates {
-                ipc.set_brightness(id.clone(), hw);
-                if let Some(g) = gamma_opt {
-                    ipc.set_gamma_brightness(id, g);
-                }
-            }
+        if !changed {
+            return Vec::new();
         }
         self.update_tray_tooltip();
         let mut acts = vec![DeferredAction::ShowOverlay, DeferredAction::RenderPanel];
@@ -1316,20 +1488,22 @@ impl AppState {
                 if self.active_transitions.remove(&id).is_some() {
                     need_timer_sync = true;
                 }
-                self.monitors[idx].brightness = target;
-                self.send_monitor_brightness(idx, target);
-                changed = true;
+                if self.dispatch_brightness_route(idx, target, true) {
+                    changed = true;
+                }
             } else {
                 let step = compute_transition_step(cur_b, target, action.speed);
-                self.monitors[idx].brightness = step.next_brightness;
-                self.send_monitor_brightness(idx, step.next_brightness);
-                changed = true;
-                if step.done {
-                    if self.active_transitions.remove(&id).is_some() {
+                if self.dispatch_brightness_route(idx, step.next_brightness, true) {
+                    changed = true;
+                    if step.done {
+                        if self.active_transitions.remove(&id).is_some() {
+                            need_timer_sync = true;
+                        }
+                    } else {
+                        self.active_transitions.insert(id, (target, action.speed));
                         need_timer_sync = true;
                     }
-                } else {
-                    self.active_transitions.insert(id, (target, action.speed));
+                } else if self.active_transitions.remove(&id).is_some() {
                     need_timer_sync = true;
                 }
             }
@@ -1373,9 +1547,13 @@ impl AppState {
             let cur = self.monitors[idx].brightness;
             let step = compute_transition_step(cur, target, speed);
             if step.next_brightness != cur {
-                self.monitors[idx].brightness = step.next_brightness;
-                self.send_monitor_brightness(idx, step.next_brightness);
-                changed = true;
+                if self.dispatch_brightness_route(idx, step.next_brightness, true) {
+                    changed = true;
+                } else {
+                    self.active_transitions.remove(&id);
+                    completed_any = true;
+                    continue;
+                }
             }
             if step.done {
                 self.active_transitions.remove(&id);
@@ -1491,9 +1669,9 @@ impl AppState {
                     }
                     let mut changed = false;
                     for idx in 0..self.monitors.len() {
-                        if !self.monitors[idx].disabled && self.monitors[idx].brightness != target {
-                            self.monitors[idx].brightness = target;
-                            self.send_monitor_brightness(idx, target);
+                        if self.monitors[idx].brightness != target
+                            && self.dispatch_brightness_route(idx, target, true)
+                        {
                             changed = true;
                         }
                     }
@@ -1531,9 +1709,9 @@ impl AppState {
                 } else if let Some(target) = sensor_target {
                     let mut changed = false;
                     for idx in 0..self.monitors.len() {
-                        if !self.monitors[idx].disabled && self.monitors[idx].brightness != target {
-                            self.monitors[idx].brightness = target;
-                            self.send_monitor_brightness(idx, target);
+                        if self.monitors[idx].brightness != target
+                            && self.dispatch_brightness_route(idx, target, true)
+                        {
                             changed = true;
                         }
                     }
@@ -1570,9 +1748,9 @@ impl AppState {
                         if let Some(target) =
                             arbitrate_automation_target(mode, Some(s_target), sched_cap)
                         {
-                            if self.monitors[idx].brightness != target {
-                                self.monitors[idx].brightness = target;
-                                self.send_monitor_brightness(idx, target);
+                            if self.monitors[idx].brightness != target
+                                && self.dispatch_brightness_route(idx, target, true)
+                            {
                                 changed = true;
                             }
                         }
@@ -1741,6 +1919,72 @@ impl AppState {
         quit
     }
 
+    fn start_diagnostic_report(&mut self) {
+        if self.report_rx.is_some() {
+            return;
+        }
+        self.report_status = Some("Generating report...".to_string());
+        let (tx, rx) = mpsc::channel::<Result<std::path::PathBuf, String>>();
+        self.report_rx = Some(rx);
+        let hwnd_val = self.panel_hwnd.0 as isize;
+        let storage_paths = self.storage_paths.clone();
+        let worker_status = self.worker_status;
+        let recent_stderr = self
+            .ipc
+            .as_ref()
+            .map(|ipc| ipc.recent_stderr())
+            .unwrap_or_default();
+        let mut settings_redacted = self.settings.clone();
+        if settings_redacted.udp_auth_token.is_some() {
+            settings_redacted.udp_auth_token = Some("<redacted>".to_string());
+        }
+        let settings_json = serde_json::to_string_pretty(&settings_redacted)
+            .unwrap_or_else(|e| format!("<failed to serialize settings: {e}>"));
+
+        std::thread::Builder::new()
+            .name("tt-diag-report".into())
+            .spawn(move || {
+                let result = generate_diagnostic_report_file(
+                    &storage_paths,
+                    worker_status,
+                    &recent_stderr,
+                    &settings_json,
+                );
+                let _ = tx.send(result);
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_val as *mut _),
+                        WM_APP_REPORT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            })
+            .ok();
+    }
+
+    fn drain_report_events(&mut self) {
+        let mut last = None;
+        if let Some(rx) = self.report_rx.as_ref() {
+            while let Ok(res) = rx.try_recv() {
+                last = Some(res);
+            }
+        }
+        if let Some(res) = last {
+            self.report_rx = None;
+            self.report_status = Some(match res {
+                Ok(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("diagnostic-report.txt");
+                    format!("Saved: {name}")
+                }
+                Err(err) => format!("Report failed: {err}"),
+            });
+        }
+    }
+
     fn toggle_in_vec(vec: &mut Vec<String>, id: &str) {
         if let Some(pos) = vec.iter().position(|x| x == id) {
             vec.remove(pos);
@@ -1748,6 +1992,107 @@ impl AppState {
             vec.push(id.to_string());
         }
     }
+}
+
+fn generate_diagnostic_report_file(
+    storage_paths: &StoragePaths,
+    worker_status: WorkerStatus,
+    recent_stderr: &[String],
+    settings_json: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::fmt::Write as _;
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let logs_dir = storage_paths.logs_dir();
+    std::fs::create_dir_all(&logs_dir).map_err(|e| format!("create logs dir: {e}"))?;
+
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let report_path = logs_dir.join(format!("diagnostic-report-{epoch}.txt"));
+
+    let mut out = String::new();
+    let _ = writeln!(out, "=== Twinkle Tray Rust Diagnostic Report ===");
+    let _ = writeln!(
+        out,
+        "Timestamp (UTC): {}",
+        format_utc_timestamp(std::time::SystemTime::now())
+    );
+    let _ = writeln!(out, "App Version: {APP_VERSION}");
+    let _ = writeln!(out, "Worker Status: {worker_status:?}");
+    let _ = writeln!(out, "Storage Dir: {}", storage_paths.base_dir.display());
+    let _ = writeln!(out);
+
+    let sentinel = DdcSentinel::new(storage_paths.sentinel_file()).was_previous_run_unstable();
+    let quarantine = DdcQuarantine::new(storage_paths.quarantine_file()).load();
+    let _ = writeln!(out, "--- DDC/CI Sentinel & Quarantine ---");
+    let _ = writeln!(out, "Sentinel: {sentinel:?}");
+    let _ = writeln!(out, "Quarantined monitors ({}):", quarantine.len());
+    for entry in &quarantine {
+        let _ = writeln!(
+            out,
+            "  - {} (epoch_ms={}, operation={})",
+            entry.monitor_id, entry.timestamp_epoch_ms, entry.operation
+        );
+    }
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "--- tt-monitor --probe ---");
+    if let Some(exe) = find_worker_exe() {
+        match std::process::Command::new(&exe)
+            .arg("--probe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(output) => {
+                let _ = writeln!(out, "Exit Status: {}", output.status);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stdout.trim().is_empty() {
+                    let _ = writeln!(out, "[stdout]\n{}", stdout.trim_end());
+                }
+                if !stderr.trim().is_empty() {
+                    let _ = writeln!(out, "[stderr]\n{}", stderr.trim_end());
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(out, "Failed to run {}: {err}", exe.display());
+            }
+        }
+    } else {
+        let _ = writeln!(out, "tt-monitor.exe not found.");
+    }
+    let _ = writeln!(out);
+
+    let _ = writeln!(
+        out,
+        "--- Recent Worker Stderr ({}) ---",
+        recent_stderr.len()
+    );
+    for line in recent_stderr {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out);
+
+    let recent_logs = default_logger().read_recent_lines(100);
+    let _ = writeln!(out, "--- Recent App/Worker Log ({}) ---", recent_logs.len());
+    for line in &recent_logs {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "--- Settings (Redacted) ---");
+    let _ = writeln!(out, "{settings_json}");
+
+    std::fs::write(&report_path, out).map_err(|e| format!("write report: {e}"))?;
+    default_logger().info(
+        "tt-app",
+        &format!("diagnostic report written to {}", report_path.display()),
+    );
+    Ok(report_path)
 }
 
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
@@ -1971,6 +2316,13 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         mem_private_unit: fixed("priv", "专用", "專用"),
         worker_mock_label: fixed("fallback", "模拟回退", "模擬回退"),
         worker_connecting_label: fixed("offline", "离线", "離線"),
+        generate_report_label: pick(
+            "SETTINGS_GENERAL_REPORT_TITLE",
+            "Generate Report",
+            "生成诊断报告",
+        ),
+        reenable_ddc_label: fixed("Re-enable DDC/CI", "重新启用 DDC/CI", "重新啟用 DDC/CI"),
+        dismiss_label: fixed("Dismiss", "忽略", "忽略"),
     }
 }
 
@@ -2338,9 +2690,7 @@ fn toggle_panel_action(state: &RefCell<AppState>) -> Vec<DeferredAction> {
         vec![DeferredAction::HidePanel]
     } else {
         if let Ok(s) = state.try_borrow() {
-            if let Some(ipc) = s.ipc.as_ref() {
-                ipc.refresh();
-            }
+            s.refresh_or_reconnect(false);
         }
         vec![DeferredAction::ShowPanel { activate: true }]
     }
@@ -2437,6 +2787,10 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             udp_server: None,
             udp_rx: None,
             _power_guard: None,
+            lid_closed: false,
+            panel_banner: None,
+            report_status: None,
+            report_rx: None,
         }));
 
         let state_ptr_panel = Rc::into_raw(state.clone());
@@ -2510,7 +2864,12 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             s.overlay_hwnd = overlay_hwnd;
             s.settings_hwnd = settings_hwnd;
             s.tray = Some(TrayIcon::new(panel_hwnd, taskbar_uses_dark_theme()));
-            s.ipc = Some(IpcClient::start(panel_hwnd, s.settings.use_mock_monitors));
+            let initial_cfg = s.worker_config();
+            s.ipc = Some(IpcClient::start(
+                panel_hwnd,
+                s.settings.use_mock_monitors,
+                initial_cfg,
+            ));
             s.registered_hotkeys = register_configured_hotkeys(panel_hwnd, &s.settings.hotkeys);
             if let Ok((srv, rx)) =
                 NamedPipeServer::start_default(panel_hwnd.0 as isize, WM_APP_PIPE)
@@ -2691,9 +3050,9 @@ unsafe extern "system" fn panel_wnd_proc(
                     let _ = TrackMouseEvent(&mut tme);
                     s.panel_tracking_mouse = true;
                 }
-                if let Some((idx, kind)) = s.panel_active_slider {
+                if let Some((vis_idx, kind)) = s.panel_active_slider {
                     let layout = s.panel_layout();
-                    if let Some(row) = layout.rows.get(idx) {
+                    if let Some(row) = layout.rows.get(vis_idx) {
                         let rect_opt = match kind {
                             SliderKind::Brightness => Some(row.brightness_slider),
                             SliderKind::Contrast => row.contrast_slider,
@@ -2702,7 +3061,9 @@ unsafe extern "system" fn panel_wnd_proc(
                         };
                         if let Some(sr) = rect_opt {
                             let val = sr.value_from_x(x);
-                            s.apply_slider_change(idx, kind, val, false);
+                            if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                                s.apply_slider_change(mon_idx, kind, val, false);
+                            }
                         }
                     }
                 } else {
@@ -2733,49 +3094,81 @@ unsafe extern "system" fn panel_wnd_proc(
                 let hit = layout.hit_test(x, y);
                 let mut acts = Vec::new();
                 match hit {
-                    PanelHit::BrightnessSlider(idx) => {
-                        s.panel_active_slider = Some((idx, SliderKind::Brightness));
+                    PanelHit::BannerRetry => {
+                        s.refresh_or_reconnect(true);
+                    }
+                    PanelHit::BannerReenableDdc => {
+                        let q_id = s
+                            .panel_banner
+                            .as_ref()
+                            .and_then(|b| b.quarantined_monitor_id.clone());
+                        if let Some(id) = q_id {
+                            if let Some(ipc) = s.ipc.as_ref() {
+                                let _ = ipc.restart_if_disconnected();
+                                ipc.clear_quarantine(id);
+                            }
+                        }
+                        s.panel_banner = None;
+                        acts.push(DeferredAction::ResizePanelIfVisible);
+                    }
+                    PanelHit::BannerDismiss => {
+                        s.panel_banner = None;
+                        acts.push(DeferredAction::ResizePanelIfVisible);
+                    }
+                    PanelHit::BrightnessSlider(vis_idx) => {
+                        s.panel_active_slider = Some((vis_idx, SliderKind::Brightness));
                         let _ = SetCapture(hwnd);
-                        if let Some(row) = layout.rows.get(idx) {
+                        if let Some(row) = layout.rows.get(vis_idx) {
                             let val = row.brightness_slider.value_from_x(x);
-                            s.apply_slider_change(idx, SliderKind::Brightness, val, true);
+                            if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                                s.apply_slider_change(mon_idx, SliderKind::Brightness, val, true);
+                            }
                         }
                     }
-                    PanelHit::ContrastSlider(idx) => {
-                        s.panel_active_slider = Some((idx, SliderKind::Contrast));
+                    PanelHit::ContrastSlider(vis_idx) => {
+                        s.panel_active_slider = Some((vis_idx, SliderKind::Contrast));
                         let _ = SetCapture(hwnd);
-                        if let Some(row) = layout.rows.get(idx) {
+                        if let Some(row) = layout.rows.get(vis_idx) {
                             if let Some(cs) = row.contrast_slider {
                                 let val = cs.value_from_x(x);
-                                s.apply_slider_change(idx, SliderKind::Contrast, val, true);
+                                if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                                    s.apply_slider_change(mon_idx, SliderKind::Contrast, val, true);
+                                }
                             }
                         }
                     }
-                    PanelHit::VolumeSlider(idx) => {
-                        s.panel_active_slider = Some((idx, SliderKind::Volume));
+                    PanelHit::VolumeSlider(vis_idx) => {
+                        s.panel_active_slider = Some((vis_idx, SliderKind::Volume));
                         let _ = SetCapture(hwnd);
-                        if let Some(row) = layout.rows.get(idx) {
+                        if let Some(row) = layout.rows.get(vis_idx) {
                             if let Some(vs) = row.volume_slider {
                                 let val = vs.value_from_x(x);
-                                s.apply_slider_change(idx, SliderKind::Volume, val, true);
+                                if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                                    s.apply_slider_change(mon_idx, SliderKind::Volume, val, true);
+                                }
                             }
                         }
                     }
-                    PanelHit::SdrSlider(idx) => {
-                        s.panel_active_slider = Some((idx, SliderKind::Sdr));
+                    PanelHit::SdrSlider(vis_idx) => {
+                        s.panel_active_slider = Some((vis_idx, SliderKind::Sdr));
                         let _ = SetCapture(hwnd);
-                        if let Some(row) = layout.rows.get(idx) {
+                        if let Some(row) = layout.rows.get(vis_idx) {
                             if let Some(ss) = row.sdr_slider {
                                 let val = ss.value_from_x(x);
-                                s.apply_slider_change(idx, SliderKind::Sdr, val, true);
+                                if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                                    s.apply_slider_change(mon_idx, SliderKind::Sdr, val, true);
+                                }
                             }
                         }
                     }
-                    PanelHit::MuteToggle(idx) => {
-                        let toggle = s.monitors.get_mut(idx).map(|m| {
-                            m.muted = !m.muted;
-                            (m.id.clone(), m.muted)
-                        });
+                    PanelHit::MuteToggle(vis_idx) => {
+                        let toggle = s
+                            .visible_to_monitor_index(vis_idx)
+                            .and_then(|idx| s.monitors.get_mut(idx))
+                            .map(|m| {
+                                m.muted = !m.muted;
+                                (m.id.clone(), m.muted)
+                            });
                         if let Some((id, muted)) = toggle {
                             if let Some(ipc) = s.ipc.as_ref() {
                                 ipc.set_mute(id, muted);
@@ -2783,11 +3176,14 @@ unsafe extern "system" fn panel_wnd_proc(
                             acts.push(DeferredAction::RenderPanel);
                         }
                     }
-                    PanelHit::InputButton(idx, code) => {
-                        let change = s.monitors.get_mut(idx).map(|m| {
-                            m.current_input = Some(code);
-                            m.id.clone()
-                        });
+                    PanelHit::InputButton(vis_idx, code) => {
+                        let change = s
+                            .visible_to_monitor_index(vis_idx)
+                            .and_then(|idx| s.monitors.get_mut(idx))
+                            .map(|m| {
+                                m.current_input = Some(code);
+                                m.id.clone()
+                            });
                         if let Some(id) = change {
                             if let Some(ipc) = s.ipc.as_ref() {
                                 ipc.set_input(id, code);
@@ -2795,11 +3191,14 @@ unsafe extern "system" fn panel_wnd_proc(
                             acts.push(DeferredAction::RenderPanel);
                         }
                     }
-                    PanelHit::PowerButton(idx) => {
-                        let toggle = s.monitors.get_mut(idx).map(|m| {
-                            m.power_on = !m.power_on;
-                            (m.id.clone(), m.power_on)
-                        });
+                    PanelHit::PowerButton(vis_idx) => {
+                        let toggle = s
+                            .visible_to_monitor_index(vis_idx)
+                            .and_then(|idx| s.monitors.get_mut(idx))
+                            .map(|m| {
+                                m.power_on = !m.power_on;
+                                (m.id.clone(), m.power_on)
+                            });
                         if let Some((id, on)) = toggle {
                             if let Some(ipc) = s.ipc.as_ref() {
                                 ipc.set_power(id, on);
@@ -2807,11 +3206,11 @@ unsafe extern "system" fn panel_wnd_proc(
                             acts.push(DeferredAction::RenderPanel);
                         }
                     }
-                    PanelHit::FeaturesToggle(idx) => {
+                    PanelHit::FeaturesToggle(vis_idx) => {
                         let mut need_caps = false;
                         if let Some((id, missing)) = s
-                            .monitors
-                            .get(idx)
+                            .visible_to_monitor_index(vis_idx)
+                            .and_then(|idx| s.monitors.get(idx))
                             .map(|m| (m.id.clone(), !m.supports_input && !m.supports_volume))
                         {
                             if !s.expanded_features.remove(&id) {
@@ -2835,9 +3234,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         acts.push(DeferredAction::RenderPanel);
                     }
                     PanelHit::RefreshButton | PanelHit::RetryButton => {
-                        if let Some(ipc) = s.ipc.as_ref() {
-                            ipc.refresh();
-                        }
+                        s.refresh_or_reconnect(true);
                     }
                     PanelHit::SettingsButton => {
                         acts.push(DeferredAction::HidePanel);
@@ -2854,19 +3251,21 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_LBUTTONUP => {
             if let Ok(mut s) = state.try_borrow_mut() {
-                if let Some((idx, kind)) = s.panel_active_slider.take() {
+                if let Some((vis_idx, kind)) = s.panel_active_slider.take() {
                     let _ = ReleaseCapture();
-                    let current_val = s.monitors.get(idx).map(|m| match kind {
-                        SliderKind::Brightness => m.brightness,
-                        SliderKind::Contrast => m.contrast,
-                        SliderKind::Volume => m.volume,
-                        SliderKind::Sdr => m
-                            .sdr_white_level_nits
-                            .map(tt_core::sdr_nits_to_percent)
-                            .unwrap_or(50),
-                    });
-                    if let Some(v) = current_val {
-                        s.apply_slider_change(idx, kind, v, true);
+                    if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                        let current_val = s.monitors.get(mon_idx).map(|m| match kind {
+                            SliderKind::Brightness => m.brightness,
+                            SliderKind::Contrast => m.contrast,
+                            SliderKind::Volume => m.volume,
+                            SliderKind::Sdr => m
+                                .sdr_white_level_nits
+                                .map(tt_core::sdr_nits_to_percent)
+                                .unwrap_or(50),
+                        });
+                        if let Some(v) = current_val {
+                            s.apply_slider_change(mon_idx, kind, v, true);
+                        }
                     }
                 }
             }
@@ -2877,32 +3276,41 @@ unsafe extern "system" fn panel_wnd_proc(
             if let Ok(mut s) = state.try_borrow_mut() {
                 let step = if delta > 0 { 1 } else { -1 } * s.settings.scroll_amount.max(1) as i32;
                 match s.panel_hover {
-                    PanelHit::BrightnessSlider(idx) => {
-                        if let Some(cur) = s.monitors.get(idx).map(|m| m.brightness as i32) {
-                            let next = (cur + step).clamp(0, 100) as u8;
-                            s.apply_brightness_change(idx, next, true);
+                    PanelHit::BrightnessSlider(vis_idx) => {
+                        if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                            if let Some(cur) = s.monitors.get(mon_idx).map(|m| m.brightness as i32)
+                            {
+                                let next = (cur + step).clamp(0, 100) as u8;
+                                s.apply_brightness_change(mon_idx, next, true);
+                            }
                         }
                     }
-                    PanelHit::ContrastSlider(idx) => {
-                        if let Some(cur) = s.monitors.get(idx).map(|m| m.contrast as i32) {
-                            let next = (cur + step).clamp(0, 100) as u8;
-                            s.apply_contrast_change(idx, next, true);
+                    PanelHit::ContrastSlider(vis_idx) => {
+                        if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                            if let Some(cur) = s.monitors.get(mon_idx).map(|m| m.contrast as i32) {
+                                let next = (cur + step).clamp(0, 100) as u8;
+                                s.apply_contrast_change(mon_idx, next, true);
+                            }
                         }
                     }
-                    PanelHit::VolumeSlider(idx) => {
-                        if let Some(cur) = s.monitors.get(idx).map(|m| m.volume as i32) {
-                            let next = (cur + step).clamp(0, 100) as u8;
-                            s.apply_volume_change(idx, next, true);
+                    PanelHit::VolumeSlider(vis_idx) => {
+                        if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                            if let Some(cur) = s.monitors.get(mon_idx).map(|m| m.volume as i32) {
+                                let next = (cur + step).clamp(0, 100) as u8;
+                                s.apply_volume_change(mon_idx, next, true);
+                            }
                         }
                     }
-                    PanelHit::SdrSlider(idx) => {
-                        if let Some(cur) = s.monitors.get(idx).map(|m| {
-                            m.sdr_white_level_nits
-                                .map(tt_core::sdr_nits_to_percent)
-                                .unwrap_or(50) as i32
-                        }) {
-                            let next = (cur + step).clamp(0, 100) as u8;
-                            s.apply_sdr_change(idx, next, true);
+                    PanelHit::SdrSlider(vis_idx) => {
+                        if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                            if let Some(cur) = s.monitors.get(mon_idx).map(|m| {
+                                m.sdr_white_level_nits
+                                    .map(tt_core::sdr_nits_to_percent)
+                                    .unwrap_or(50) as i32
+                            }) {
+                                let next = (cur + step).clamp(0, 100) as u8;
+                                s.apply_sdr_change(mon_idx, next, true);
+                            }
                         }
                     }
                     _ => {}
@@ -2939,9 +3347,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 }
                 MENU_REFRESH => {
                     if let Ok(s) = state.try_borrow() {
-                        if let Some(ipc) = s.ipc.as_ref() {
-                            ipc.refresh();
-                        }
+                        s.refresh_or_reconnect(true);
                     }
                 }
                 MENU_SLEEP_MONITORS => {
@@ -2979,6 +3385,13 @@ unsafe extern "system" fn panel_wnd_proc(
             } else {
                 execute_actions(state, vec![DeferredAction::RenderSettings]);
             }
+            LRESULT(0)
+        }
+        WM_APP_REPORT => {
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.drain_report_events();
+            }
+            execute_actions(state, vec![DeferredAction::RenderSettings]);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -3074,23 +3487,43 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_DISPLAYCHANGE => {
             if let Ok(s) = state.try_borrow() {
-                if let Some(ipc) = s.ipc.as_ref() {
-                    ipc.refresh();
-                }
+                s.refresh_or_reconnect(false);
             }
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
             if let Some(ev) = decode_power_broadcast(wparam.0, lparam.0) {
-                if matches!(ev, PowerEvent::ResumeAutomatic | PowerEvent::ResumeSuspend) {
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        if let Some(ipc) = s.ipc.as_ref() {
-                            ipc.refresh();
-                        }
-                        if s.settings.check_time_at_startup_after_sleep {
-                            s.pending_wake_catchup = Some(Instant::now());
+                match ev {
+                    PowerEvent::ResumeAutomatic | PowerEvent::ResumeSuspend => {
+                        if let Ok(mut s) = state.try_borrow_mut() {
+                            s.refresh_or_reconnect(false);
+                            if s.settings.check_time_at_startup_after_sleep {
+                                s.pending_wake_catchup = Some(Instant::now());
+                            }
                         }
                     }
+                    PowerEvent::LidStateChanged(lid_state) => {
+                        let acts = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| {
+                                let closed = lid_state == LidState::Closed;
+                                if s.lid_closed != closed {
+                                    s.lid_closed = closed;
+                                    s.sync_worker_config();
+                                    s.update_tray_tooltip();
+                                    if s.settings.hide_closed_lid {
+                                        s.refresh_or_reconnect(false);
+                                    }
+                                    vec![DeferredAction::ResizePanelIfVisible]
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                            .unwrap_or_default();
+                        execute_actions(state, acts);
+                    }
+                    _ => {}
                 }
             }
             LRESULT(1)
@@ -3359,6 +3792,10 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     SettingsHit::ToggleHideClosedLid => {
                         s.settings.hide_closed_lid = !s.settings.hide_closed_lid;
+                        s.sync_worker_config();
+                        s.update_tray_tooltip();
+                        s.refresh_or_reconnect(false);
+                        acts.push(DeferredAction::ResizePanelIfVisible);
                         changed = true;
                     }
                     SettingsHit::ToggleMock => {
@@ -3386,6 +3823,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     SettingsHit::MonitorToggleDisableDdc(i) => {
                         if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
                             AppState::toggle_in_vec(&mut s.settings.disabled_ddc_displays, &key);
+                            s.sync_worker_config();
+                            s.refresh_or_reconnect(true);
                             changed = true;
                         }
                     }
@@ -3554,6 +3993,10 @@ unsafe extern "system" fn settings_wnd_proc(
                     SettingsHit::OpenSettingsFile => {
                         s.open_settings_file();
                     }
+                    SettingsHit::GenerateReport => {
+                        s.start_diagnostic_report();
+                        acts.push(DeferredAction::RenderSettings);
+                    }
                     SettingsHit::ResetSettings => {
                         acts.extend(s.reset_settings());
                         changed = false;
@@ -3596,6 +4039,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             } else {
                                 s.settings.user_vcp_overrides.remove(&key);
                             }
+                            s.sync_worker_config();
+                            s.refresh_or_reconnect(true);
                             changed = true;
                         }
                     }
@@ -4200,4 +4645,88 @@ fn mouse_dip(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
     let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
     let scale = window_dpi(hwnd) / 96.0;
     (x_px / scale, y_px / scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_monitors() -> Vec<MonitorInfo> {
+        MonitorInfo::mock_monitors()
+    }
+
+    #[test]
+    fn resolve_brightness_route_prefers_sdr_and_gamma_over_disabled_ddc() {
+        let mut m = sample_monitors()[1].clone();
+        m.disabled = true;
+        let mut settings = AppSettings::default();
+        settings.disabled_ddc_displays.push(m.key.clone());
+
+        assert_eq!(
+            resolve_brightness_route(&m, &settings, 60),
+            BrightnessRoute::Blocked
+        );
+
+        settings.gamma_as_main_slider.push(m.key.clone());
+        assert_eq!(
+            resolve_brightness_route(&m, &settings, 60),
+            BrightnessRoute::Gamma(60)
+        );
+
+        settings.sdr_as_main_slider.push(m.key.clone());
+        assert_eq!(
+            resolve_brightness_route(&m, &settings, 60),
+            BrightnessRoute::Sdr(60)
+        );
+    }
+
+    #[test]
+    fn resolve_brightness_route_normal_and_extended_minimum() {
+        let m = sample_monitors()[0].clone();
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            resolve_brightness_route(&m, &settings, 75),
+            BrightnessRoute::Hardware {
+                hw: 75,
+                gamma: None
+            }
+        );
+
+        settings.extend_minimum_displays.push(m.key.clone());
+        let route = resolve_brightness_route(&m, &settings, 20);
+        assert!(matches!(
+            route,
+            BrightnessRoute::Hardware { gamma: Some(_), .. }
+        ));
+    }
+
+    #[test]
+    fn filter_visible_monitor_indices_hides_internal_when_lid_closed() {
+        let monitors = sample_monitors();
+        let mut settings = AppSettings {
+            hide_closed_lid: true,
+            ..Default::default()
+        };
+        let open = filter_visible_monitor_indices(&monitors, &settings, false);
+        assert_eq!(open.len(), monitors.len());
+
+        let closed = filter_visible_monitor_indices(&monitors, &settings, true);
+        assert_eq!(closed.len(), monitors.len() - 1);
+        for idx in closed {
+            assert!(!monitors[idx].is_internal);
+        }
+
+        settings.hide_closed_lid = false;
+        assert_eq!(
+            filter_visible_monitor_indices(&monitors, &settings, true).len(),
+            monitors.len()
+        );
+    }
+
+    #[test]
+    fn sanitize_user_error_hides_raw_hresults() {
+        let msg = sanitize_user_error("ddc_error", "HRESULT 0x80070005 access denied");
+        assert!(!msg.contains("0x80070005"));
+        assert!(msg.contains("Retry"));
+    }
 }
