@@ -30,6 +30,27 @@ pub enum OverlayStyle {
     Classic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ScheduleTransitionSpeed {
+    Instant,
+    Slow,
+    #[default]
+    Medium,
+    Fast,
+    #[serde(alias = "very_fast")]
+    VeryFast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationPriority {
+    #[default]
+    LightSensorWithScheduleFallback,
+    ScheduleOverridesLightSensor,
+    ScheduleCapsLightSensor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeyBinding {
@@ -121,6 +142,10 @@ pub struct AppSettings {
     pub linked_levels: bool,
     pub check_time_at_startup: bool,
     pub check_time_at_startup_after_sleep: bool,
+    pub adjustment_time_speed: ScheduleTransitionSpeed,
+    pub adjustment_time_animate: bool,
+    pub wake_catchup_window_minutes: u32,
+    pub automation_priority: AutomationPriority,
     pub hotkeys_break_linked_levels: bool,
     pub panel_width: u32,
     pub use_acrylic: bool,
@@ -174,6 +199,10 @@ impl Default for AppSettings {
             linked_levels: false,
             check_time_at_startup: true,
             check_time_at_startup_after_sleep: false,
+            adjustment_time_speed: ScheduleTransitionSpeed::Medium,
+            adjustment_time_animate: false,
+            wake_catchup_window_minutes: 120,
+            automation_priority: AutomationPriority::LightSensorWithScheduleFallback,
             hotkeys_break_linked_levels: true,
             panel_width: 356,
             use_acrylic: false,

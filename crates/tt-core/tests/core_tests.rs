@@ -710,3 +710,95 @@ fn transactional_file_saver_atomic_roundtrip() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn calibration_fast_path_and_fallback_parity() {
+    let sorted_bounded = [
+        (0.0, 0.0),
+        (10.0, 4.0),
+        (25.0, 12.0),
+        (40.0, 26.0),
+        (55.0, 44.0),
+        (70.0, 65.0),
+        (85.0, 84.0),
+        (100.0, 100.0),
+    ];
+    let unsorted_same = [
+        (70.0, 65.0),
+        (0.0, 0.0),
+        (40.0, 26.0),
+        (100.0, 100.0),
+        (10.0, 4.0),
+        (85.0, 84.0),
+        (25.0, 12.0),
+        (55.0, 44.0),
+    ];
+    let missing_endpoints = [
+        (10.0, 4.0),
+        (25.0, 12.0),
+        (40.0, 26.0),
+        (55.0, 44.0),
+        (70.0, 65.0),
+        (85.0, 84.0),
+    ];
+
+    for raw in [-10.0, 0.0, 5.0, 10.0, 33.5, 50.0, 77.25, 100.0, 120.0] {
+        for reverse in [false, true] {
+            let fast = get_calibrated_value(raw, &sorted_bounded, reverse);
+            let from_unsorted = get_calibrated_value(raw, &unsorted_same, reverse);
+            let from_missing = get_calibrated_value(raw, &missing_endpoints, reverse);
+            assert!((fast - from_unsorted).abs() < 1e-9);
+            assert!((fast - from_missing).abs() < 1e-9);
+        }
+    }
+
+    // Empty slice identity curve (zero-allocation fast path)
+    assert!((get_calibrated_value(42.5, &[], false) - 42.5).abs() < 1e-9);
+    assert!((get_calibrated_value(42.5, &[], true) - 42.5).abs() < 1e-9);
+    assert!((get_calibrated_value(-5.0, &[], false) - 0.0).abs() < 1e-9);
+    assert!((get_calibrated_value(150.0, &[], true) - 100.0).abs() < 1e-9);
+    assert!(get_calibrated_value(f64::NAN, &[], false).is_nan());
+    assert!(get_calibrated_value(f64::NAN, &sorted_bounded, false).is_nan());
+
+    // Out-of-range and non-finite control points use fallback normalization
+    let dirty = [
+        (f64::NAN, 10.0),
+        (50.0, f64::INFINITY),
+        (-20.0, -5.0),
+        (50.0, 25.0),
+        (120.0, 110.0),
+    ];
+    assert!((get_calibrated_value(50.0, &dirty, false) - 25.0).abs() < 1e-9);
+    assert!((get_calibrated_value(25.0, &dirty, true) - 50.0).abs() < 1e-9);
+
+    // Duplicate x (vertical segment) and equal y (flat segment in reverse mode)
+    let vertical_and_flat = [
+        (0.0, 0.0),
+        (30.0, 20.0),
+        (30.0, 60.0),
+        (70.0, 60.0),
+        (100.0, 100.0),
+    ];
+    // At x = 30.0, first matching segment is (0,0)-(30,20) -> 20.0
+    assert!((get_calibrated_value(30.0, &vertical_and_flat, false) - 20.0).abs() < 1e-9);
+    // Flat y = 60.0 segment from x=30..70 returns midpoint 50.0 in reverse mode
+    assert!((get_calibrated_value(60.0, &vertical_and_flat, true) - 50.0).abs() < 1e-9);
+}
+
+#[test]
+fn settings_new_scheduling_fields_default_on_legacy_json() {
+    let legacy_json = r#"{"panel_width": 360, "check_time_at_startup": false}"#;
+    let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.panel_width, 360);
+    assert!(!parsed.check_time_at_startup);
+    assert_eq!(
+        parsed.adjustment_time_speed,
+        tt_core::ScheduleTransitionSpeed::Medium
+    );
+    assert!(!parsed.adjustment_time_animate);
+    assert_eq!(parsed.wake_catchup_window_minutes, 120);
+    assert_eq!(
+        parsed.automation_priority,
+        tt_core::AutomationPriority::LightSensorWithScheduleFallback
+    );
+}

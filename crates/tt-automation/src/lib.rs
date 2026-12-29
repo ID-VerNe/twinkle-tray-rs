@@ -13,10 +13,10 @@ pub mod scheduler;
 pub mod suncalc;
 
 pub use light_sensor::{
-    apply_monitor_brightness_from_lux, get_brightness_from_curve, get_brightness_from_lux,
-    FakeLightSensor, LightSensorBackend, LightSensorConfig, LightSensorController, LuxCurve,
-    LuxCurvePoint, LuxSmoother, MonitorSensorSettings, SensorError, SensorKind,
-    WindowsAmbientLightSensor,
+    apply_monitor_brightness_from_lux, build_lux_preview_points, get_brightness_from_curve,
+    get_brightness_from_lux, get_brightness_from_lux_bounds, FakeLightSensor, LightSensorBackend,
+    LightSensorConfig, LightSensorController, LuxCurve, LuxCurvePoint, LuxSmoother,
+    MonitorSensorSettings, SensorError, SensorKind, WindowsAmbientLightSensor,
 };
 #[cfg(windows)]
 pub use power::{
@@ -26,9 +26,9 @@ pub use power::{
     DisplayState, IdleTracker, IdleTransition, LidState, PowerEvent, PowerSource, PowerStatus,
 };
 pub use scheduler::{
-    compute_transition_step, parse_time, AdjustmentEvent, AdjustmentSpeed, LerpResult,
-    LocalTimeSnapshot, ResolvedEvent, ScheduledAction, SchedulerConfig, TickOptions, TimeScheduler,
-    TransitionStep,
+    arbitrate_automation_target, compute_transition_step, parse_time, AdjustmentEvent,
+    AdjustmentSpeed, ArbitrationMode, LerpResult, LocalTimeSnapshot, ResolvedEvent,
+    ScheduledAction, SchedulerConfig, TickOptions, TimeScheduler, TransitionStep,
 };
 pub use suncalc::{
     date_to_unix_ms, get_position, get_times, get_times_at_surface, unix_ms_to_date, SunPosition,

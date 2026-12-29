@@ -24,8 +24,9 @@ pub use protocol::{decode_json_line, encode_json_line, Event, Request, Response}
 pub use sentinel::{default_sentinel_path, DdcSentinel, SentinelGuard, SentinelState};
 pub use settings::{
     default_settings_path, is_vcp_code_allowed, load_settings, load_settings_or_default,
-    save_settings, AdjustmentTimeRule, AppSettings, BackdropMode, HotkeyBinding, LightSensorConfig,
-    OverlayStyle, ThemeMode, DEFAULT_ALLOWED_VCP_CODES,
+    save_settings, AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode,
+    HotkeyBinding, LightSensorConfig, OverlayStyle, ScheduleTransitionSpeed, ThemeMode,
+    DEFAULT_ALLOWED_VCP_CODES,
 };
 pub use storage::{StoragePaths, TransactionalFileSaver};
 pub use tray_percentage::{

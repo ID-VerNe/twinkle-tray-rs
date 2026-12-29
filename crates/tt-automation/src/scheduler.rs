@@ -6,7 +6,7 @@
 //!   `getCurrentAdjustmentEventLERP`, `applyCurrentAdjustmentEvent`)
 //! - `tests/adjustment-times.test.cjs`
 
-use crate::suncalc::{get_times_at_surface, unix_ms_to_date, SunTimes};
+use crate::suncalc::{get_times_at_surface, julian_cycle_for_unix_ms, unix_ms_to_date, SunTimes};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -171,10 +171,54 @@ pub struct ScheduledAction {
     pub speed: AdjustmentSpeed,
 }
 
+/// Arbitration policy when both ambient light sensor and time-of-day schedules are enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArbitrationMode {
+    /// Use the light sensor when a reading is available; fall back to time schedules otherwise.
+    LightSensorWithScheduleFallback,
+    /// Time schedules take precedence over the light sensor whenever rules are active.
+    ScheduleOverridesLightSensor,
+    /// Light sensor controls brightness up to the currently active scheduled brightness cap.
+    ScheduleCapsLightSensor,
+}
+
+/// Arbitrate between an optional ambient light sensor target and an optional scheduled target.
+pub fn arbitrate_automation_target(
+    mode: ArbitrationMode,
+    sensor_target: Option<u8>,
+    schedule_target: Option<u8>,
+) -> Option<u8> {
+    match mode {
+        ArbitrationMode::LightSensorWithScheduleFallback => sensor_target.or(schedule_target),
+        ArbitrationMode::ScheduleOverridesLightSensor => schedule_target.or(sensor_target),
+        ArbitrationMode::ScheduleCapsLightSensor => match (sensor_target, schedule_target) {
+            (Some(s), Some(t)) => Some(s.min(t)),
+            (Some(s), None) => Some(s),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        },
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LastEventRecord {
     day: u32,
     minutes: i32,
+    wrapped: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedSunTimes {
+    julian_cycle_bits: u64,
+    lat_bits: u64,
+    lon_bits: u64,
+    times: SunTimes,
+}
+
+struct BorrowedEventScan<'a> {
+    current: Option<(&'a AdjustmentEvent, i32)>,
+    next: Option<(&'a AdjustmentEvent, i32)>,
+    wrapped: bool,
 }
 
 /// Parse `"HH:MM"` into minutes since midnight (`0..=1439`), matching `Utils.parseTime`.
@@ -227,6 +271,7 @@ pub fn compute_transition_step(current: u8, target: u8, speed: AdjustmentSpeed) 
 pub struct TimeScheduler {
     pub config: SchedulerConfig,
     last_time_event: Option<LastEventRecord>,
+    sun_times_cache: Option<CachedSunTimes>,
 }
 
 impl TimeScheduler {
@@ -234,6 +279,41 @@ impl TimeScheduler {
         Self {
             config,
             last_time_event: None,
+            sun_times_cache: None,
+        }
+    }
+
+    /// Resolve or fetch cached `SunTimes` for the current `config` coordinates and `unix_ms`.
+    /// Skips solar computation entirely when no rule has `use_sun_calc == true`.
+    fn resolve_sun_times(&mut self, unix_ms: i64) -> SunTimes {
+        if !self.config.adjustment_times.iter().any(|e| e.use_sun_calc) {
+            return SunTimes::default();
+        }
+        let lat = self.config.adjustment_time_latitude;
+        let lon = self.config.adjustment_time_longitude;
+        let cycle = julian_cycle_for_unix_ms(unix_ms, lon);
+        if cycle.is_finite() && lat.is_finite() && lon.is_finite() {
+            let cycle_bits = cycle.to_bits();
+            let lat_bits = lat.to_bits();
+            let lon_bits = lon.to_bits();
+            if let Some(cached) = self.sun_times_cache {
+                if cached.julian_cycle_bits == cycle_bits
+                    && cached.lat_bits == lat_bits
+                    && cached.lon_bits == lon_bits
+                {
+                    return cached.times;
+                }
+            }
+            let times = get_times_at_surface(unix_ms, lat, lon);
+            self.sun_times_cache = Some(CachedSunTimes {
+                julian_cycle_bits: cycle_bits,
+                lat_bits,
+                lon_bits,
+                times,
+            });
+            times
+        } else {
+            get_times_at_surface(unix_ms, lat, lon)
         }
     }
 
@@ -282,11 +362,15 @@ impl TimeScheduler {
         event: &AdjustmentEvent,
         snapshot: &LocalTimeSnapshot,
     ) -> Option<i32> {
-        let sun_times = get_times_at_surface(
-            snapshot.unix_ms,
-            self.config.adjustment_time_latitude,
-            self.config.adjustment_time_longitude,
-        );
+        let sun_times = if event.use_sun_calc {
+            get_times_at_surface(
+                snapshot.unix_ms,
+                self.config.adjustment_time_latitude,
+                self.config.adjustment_time_longitude,
+            )
+        } else {
+            SunTimes::default()
+        };
         Self::get_adjustment_minutes_with_times(event, &sun_times, |_| snapshot.utc_offset_minutes)
     }
 
@@ -317,15 +401,120 @@ impl TimeScheduler {
 
     /// Sort `config.adjustment_times` using the snapshot's date and coordinates.
     pub fn sort_adjustment_times(&mut self, snapshot: &LocalTimeSnapshot) {
-        let sun_times = get_times_at_surface(
-            snapshot.unix_ms,
-            self.config.adjustment_time_latitude,
-            self.config.adjustment_time_longitude,
-        );
+        let sun_times = self.resolve_sun_times(snapshot.unix_ms);
         self.sort_adjustment_times_with(&sun_times, |_| snapshot.utc_offset_minutes);
     }
 
+    /// Scan `events` once without cloning, resolving `current` (with overnight wraparound to
+    /// the latest rule of the day between `00:00` and the first morning rule) and `next`
+    /// (wrapping to the earliest rule of the day).
+    fn scan_events_with<'a, F>(
+        events: &'a [AdjustmentEvent],
+        snapshot: &LocalTimeSnapshot,
+        sun_times: &SunTimes,
+        offset_for_utc_ms: &F,
+    ) -> BorrowedEventScan<'a>
+    where
+        F: Fn(i64) -> i32,
+    {
+        let now_value = snapshot.minutes_of_day();
+        let mut cur_le: Option<(&'a AdjustmentEvent, i32)> = None;
+        let mut next_gt: Option<(&'a AdjustmentEvent, i32)> = None;
+        let mut earliest: Option<(&'a AdjustmentEvent, i32)> = None;
+        let mut latest: Option<(&'a AdjustmentEvent, i32)> = None;
+
+        for event in events {
+            let Some(event_value) =
+                Self::get_adjustment_minutes_with_times(event, sun_times, offset_for_utc_ms)
+            else {
+                continue;
+            };
+
+            if event_value <= now_value && cur_le.is_none_or(|(_, m)| m <= event_value) {
+                cur_le = Some((event, event_value));
+            }
+            if event_value > now_value && next_gt.is_none_or(|(_, m)| event_value < m) {
+                next_gt = Some((event, event_value));
+            }
+            if earliest.is_none_or(|(_, m)| event_value < m) {
+                earliest = Some((event, event_value));
+            }
+            if latest.is_none_or(|(_, m)| m <= event_value) {
+                latest = Some((event, event_value));
+            }
+        }
+
+        if let Some(current) = cur_le {
+            BorrowedEventScan {
+                current: Some(current),
+                next: next_gt.or(earliest),
+                wrapped: false,
+            }
+        } else if let Some(last) = latest {
+            BorrowedEventScan {
+                current: Some(last),
+                next: next_gt.or(earliest),
+                wrapped: true,
+            }
+        } else {
+            BorrowedEventScan {
+                current: None,
+                next: None,
+                wrapped: false,
+            }
+        }
+    }
+
+    fn compute_lerp_borrowed(
+        individual_displays: bool,
+        now_value: i32,
+        current: (&AdjustmentEvent, i32),
+        next: (&AdjustmentEvent, i32),
+    ) -> Option<LerpResult> {
+        if current.1 == next.1 {
+            return None;
+        }
+
+        let mut next_minutes = next.1;
+        let mut adj_now = now_value;
+        if current.1 > next_minutes {
+            next_minutes += 1440;
+            if adj_now < current.1 {
+                adj_now += 1440;
+            }
+        }
+
+        let span = (next_minutes - current.1) as f64;
+        let now_rel = (adj_now - current.1) as f64;
+        let percent = (1.0 - ((span - now_rel) / span)).clamp(0.0, 1.0);
+
+        if individual_displays {
+            let mut out = BTreeMap::new();
+            for (key, next_val) in &next.0.monitors {
+                if let Some(&cur_val) = current.0.monitors.get(key) {
+                    if cur_val >= 0 && *next_val >= 0 {
+                        let v = lerp_f64(cur_val as f64, *next_val as f64, percent)
+                            .round()
+                            .clamp(0.0, 100.0) as u8;
+                        out.insert(key.clone(), v);
+                    }
+                }
+            }
+            Some(LerpResult::Individual(out))
+        } else {
+            let v = lerp_f64(
+                current.0.brightness as f64,
+                next.0.brightness as f64,
+                percent,
+            )
+            .round()
+            .clamp(0.0, 100.0) as u8;
+            Some(LerpResult::Linked(v))
+        }
+    }
+
     /// Get the currently active adjustment event at `snapshot` using caller-provided `SunTimes`.
+    /// Between `00:00` and the earliest scheduled event, wraps around to the latest valid rule.
     pub fn get_current_event_with<F>(
         &self,
         snapshot: &LocalTimeSnapshot,
@@ -335,23 +524,16 @@ impl TimeScheduler {
     where
         F: Fn(i64) -> i32,
     {
-        let now_value = snapshot.minutes_of_day();
-        let mut found: Option<ResolvedEvent> = None;
-
-        for event in &self.config.adjustment_times {
-            let Some(event_value) =
-                Self::get_adjustment_minutes_with_times(event, sun_times, &offset_for_utc_ms)
-            else {
-                continue;
-            };
-            if event_value <= now_value && found.as_ref().is_none_or(|f| f.minutes <= event_value) {
-                found = Some(ResolvedEvent {
-                    event: event.clone(),
-                    minutes: event_value,
-                });
-            }
-        }
-        found
+        let scan = Self::scan_events_with(
+            &self.config.adjustment_times,
+            snapshot,
+            sun_times,
+            &offset_for_utc_ms,
+        );
+        scan.current.map(|(event, minutes)| ResolvedEvent {
+            event: event.clone(),
+            minutes,
+        })
     }
 
     /// Get the next scheduled adjustment event after the current event (wrapping to earliest).
@@ -364,34 +546,17 @@ impl TimeScheduler {
     where
         F: Fn(i64) -> i32,
     {
-        let current = self.get_current_event_with(snapshot, sun_times, &offset_for_utc_ms)?;
-        let mut earliest: Option<ResolvedEvent> = None;
-        let mut closest: Option<ResolvedEvent> = None;
-
-        for event in &self.config.adjustment_times {
-            let Some(event_value) =
-                Self::get_adjustment_minutes_with_times(event, sun_times, &offset_for_utc_ms)
-            else {
-                continue;
-            };
-
-            if event_value > current.minutes
-                && closest.as_ref().is_none_or(|c| event_value < c.minutes)
-            {
-                closest = Some(ResolvedEvent {
-                    event: event.clone(),
-                    minutes: event_value,
-                });
-            }
-            if earliest.as_ref().is_none_or(|e| event_value < e.minutes) {
-                earliest = Some(ResolvedEvent {
-                    event: event.clone(),
-                    minutes: event_value,
-                });
-            }
-        }
-
-        closest.or(earliest)
+        let scan = Self::scan_events_with(
+            &self.config.adjustment_times,
+            snapshot,
+            sun_times,
+            &offset_for_utc_ms,
+        );
+        scan.current?;
+        scan.next.map(|(event, minutes)| ResolvedEvent {
+            event: event.clone(),
+            minutes,
+        })
     }
 
     /// Compute the interpolated brightness between the current and next valid event.
@@ -405,44 +570,20 @@ impl TimeScheduler {
     where
         F: Fn(i64) -> i32,
     {
-        let current = self.get_current_event_with(snapshot, sun_times, &offset_for_utc_ms)?;
-        let mut next = self.get_next_event_with(snapshot, sun_times, &offset_for_utc_ms)?;
-        if current.minutes == next.minutes {
-            return None;
-        }
-
-        let now_value = snapshot.minutes_of_day();
-        if current.minutes > next.minutes {
-            next.minutes += 1440;
-        }
-
-        let span = (next.minutes - current.minutes) as f64;
-        let now_rel = (now_value - current.minutes) as f64;
-        let percent = 1.0 - ((span - now_rel) / span);
-
-        if self.config.adjustment_time_individual_displays {
-            let mut out = BTreeMap::new();
-            for (key, next_val) in &next.event.monitors {
-                if let Some(&cur_val) = current.event.monitors.get(key) {
-                    if cur_val >= 0 && *next_val >= 0 {
-                        let v = lerp_f64(cur_val as f64, *next_val as f64, percent)
-                            .round()
-                            .clamp(0.0, 100.0) as u8;
-                        out.insert(key.clone(), v);
-                    }
-                }
-            }
-            Some(LerpResult::Individual(out))
-        } else {
-            let v = lerp_f64(
-                current.event.brightness as f64,
-                next.event.brightness as f64,
-                percent,
-            )
-            .round()
-            .clamp(0.0, 100.0) as u8;
-            Some(LerpResult::Linked(v))
-        }
+        let scan = Self::scan_events_with(
+            &self.config.adjustment_times,
+            snapshot,
+            sun_times,
+            &offset_for_utc_ms,
+        );
+        let current = scan.current?;
+        let next = scan.next?;
+        Self::compute_lerp_borrowed(
+            self.config.adjustment_time_individual_displays,
+            snapshot.minutes_of_day(),
+            current,
+            next,
+        )
     }
 
     /// Evaluate a scheduler tick using explicit `SunTimes` and timezone offset closure.
@@ -460,34 +601,71 @@ impl TimeScheduler {
             return None;
         }
 
-        if options.force
-            || self
-                .last_time_event
-                .is_some_and(|last| last.day != snapshot.day)
-        {
+        let scan = Self::scan_events_with(
+            &self.config.adjustment_times,
+            snapshot,
+            sun_times,
+            &offset_for_utc_ms,
+        );
+        let (found_event, found_minutes) = scan.current?;
+        let found_wrapped = scan.wrapped;
+
+        if options.force {
             self.last_time_event = None;
+        } else if let Some(last) = self.last_time_event {
+            if last.day != snapshot.day {
+                if found_wrapped && last.minutes == found_minutes {
+                    // Same overnight evening rule continuing past midnight; keep deduplicated.
+                    self.last_time_event = Some(LastEventRecord {
+                        day: snapshot.day,
+                        minutes: found_minutes,
+                        wrapped: true,
+                    });
+                } else {
+                    self.last_time_event = None;
+                }
+            }
         }
 
-        let found = self.get_current_event_with(snapshot, sun_times, &offset_for_utc_ms)?;
-        let is_new = self
-            .last_time_event
-            .is_none_or(|last| last.minutes < found.minutes);
+        let is_new = match self.last_time_event {
+            None => true,
+            Some(last) => {
+                if last.wrapped && !found_wrapped {
+                    true
+                } else if !last.wrapped && found_wrapped {
+                    false
+                } else {
+                    last.minutes < found_minutes
+                }
+            }
+        };
 
         if is_new || self.config.adjustment_time_animate {
             let lerp = if self.config.adjustment_time_animate {
-                self.get_current_lerp_with(snapshot, sun_times, &offset_for_utc_ms)
+                scan.next.and_then(|next| {
+                    Self::compute_lerp_borrowed(
+                        self.config.adjustment_time_individual_displays,
+                        snapshot.minutes_of_day(),
+                        (found_event, found_minutes),
+                        next,
+                    )
+                })
             } else {
                 None
             };
 
-            let mut resolved = found.clone();
+            let mut resolved = ResolvedEvent {
+                event: found_event.clone(),
+                minutes: found_minutes,
+            };
             if let Some(LerpResult::Linked(level)) = lerp {
                 resolved.event.brightness = level;
             }
 
             self.last_time_event = Some(LastEventRecord {
                 day: snapshot.day,
-                minutes: found.minutes,
+                minutes: found_minutes,
+                wrapped: found_wrapped,
             });
 
             Some(ScheduledAction {
@@ -502,6 +680,71 @@ impl TimeScheduler {
         }
     }
 
+    /// Evaluate a scheduler tick using cached `SunTimes` and a DST-aware timezone offset closure.
+    pub fn evaluate_tick_with_tz<F>(
+        &mut self,
+        snapshot: &LocalTimeSnapshot,
+        offset_for_utc_ms: F,
+        options: TickOptions,
+    ) -> Option<ScheduledAction>
+    where
+        F: Fn(i64) -> i32,
+    {
+        if options.paused || options.user_idle_dimmed || self.config.adjustment_times.is_empty() {
+            return None;
+        }
+        let sun_times = self.resolve_sun_times(snapshot.unix_ms);
+        self.evaluate_tick_with(snapshot, &sun_times, offset_for_utc_ms, options)
+    }
+
+    /// Resolve the currently active scheduled event and optional LERP target without mutating
+    /// deduplication state (useful for light-sensor cap arbitration).
+    pub fn active_action_with_tz<F>(
+        &mut self,
+        snapshot: &LocalTimeSnapshot,
+        offset_for_utc_ms: F,
+    ) -> Option<ScheduledAction>
+    where
+        F: Fn(i64) -> i32,
+    {
+        if self.config.adjustment_times.is_empty() {
+            return None;
+        }
+        let sun_times = self.resolve_sun_times(snapshot.unix_ms);
+        let scan = Self::scan_events_with(
+            &self.config.adjustment_times,
+            snapshot,
+            &sun_times,
+            &offset_for_utc_ms,
+        );
+        let (found_event, found_minutes) = scan.current?;
+        let lerp = if self.config.adjustment_time_animate {
+            scan.next.and_then(|next| {
+                Self::compute_lerp_borrowed(
+                    self.config.adjustment_time_individual_displays,
+                    snapshot.minutes_of_day(),
+                    (found_event, found_minutes),
+                    next,
+                )
+            })
+        } else {
+            None
+        };
+        let mut resolved = ResolvedEvent {
+            event: found_event.clone(),
+            minutes: found_minutes,
+        };
+        if let Some(LerpResult::Linked(level)) = lerp {
+            resolved.event.brightness = level;
+        }
+        Some(ScheduledAction {
+            event: resolved,
+            lerp,
+            instant: self.config.adjustment_time_speed == AdjustmentSpeed::Instant,
+            speed: self.config.adjustment_time_speed,
+        })
+    }
+
     /// Evaluate a scheduler tick using the configured lat/lon and snapshot's UTC offset.
     pub fn evaluate_tick(
         &mut self,
@@ -511,14 +754,8 @@ impl TimeScheduler {
         paused: bool,
         user_idle_dimmed: bool,
     ) -> Option<ScheduledAction> {
-        let sun_times = get_times_at_surface(
-            snapshot.unix_ms,
-            self.config.adjustment_time_latitude,
-            self.config.adjustment_time_longitude,
-        );
-        self.evaluate_tick_with(
+        self.evaluate_tick_with_tz(
             snapshot,
-            &sun_times,
             |_| snapshot.utc_offset_minutes,
             TickOptions {
                 force,
@@ -529,12 +766,80 @@ impl TimeScheduler {
         )
     }
 
-    /// Handle startup check according to `check_time_at_startup`.
-    pub fn on_startup(&mut self, snapshot: &LocalTimeSnapshot) -> Option<ScheduledAction> {
+    /// Handle startup check according to `check_time_at_startup` using a DST-aware timezone closure.
+    pub fn on_startup_with_tz<F>(
+        &mut self,
+        snapshot: &LocalTimeSnapshot,
+        offset_for_utc_ms: F,
+    ) -> Option<ScheduledAction>
+    where
+        F: Fn(i64) -> i32,
+    {
         if !self.config.check_time_at_startup {
             return None;
         }
-        self.evaluate_tick(snapshot, true, true, false, false)
+        self.evaluate_tick_with_tz(
+            snapshot,
+            offset_for_utc_ms,
+            TickOptions {
+                force: true,
+                instant: true,
+                paused: false,
+                user_idle_dimmed: false,
+            },
+        )
+    }
+
+    /// Handle startup check according to `check_time_at_startup`.
+    pub fn on_startup(&mut self, snapshot: &LocalTimeSnapshot) -> Option<ScheduledAction> {
+        self.on_startup_with_tz(snapshot, |_| snapshot.utc_offset_minutes)
+    }
+
+    /// Handle wake-from-sleep according to `check_time_at_startup_after_sleep` with a DST-aware
+    /// timezone closure and optional `catchup_window_minutes` (`0` = unlimited).
+    pub fn on_resume_after_sleep_with_tz<F>(
+        &mut self,
+        snapshot: &LocalTimeSnapshot,
+        offset_for_utc_ms: F,
+        catchup_window_minutes: u32,
+    ) -> Option<ScheduledAction>
+    where
+        F: Fn(i64) -> i32,
+    {
+        if !self.config.check_time_at_startup_after_sleep || self.config.adjustment_times.is_empty()
+        {
+            return None;
+        }
+        let sun_times = self.resolve_sun_times(snapshot.unix_ms);
+        if catchup_window_minutes > 0 {
+            let scan = Self::scan_events_with(
+                &self.config.adjustment_times,
+                snapshot,
+                &sun_times,
+                &offset_for_utc_ms,
+            );
+            let (_, found_minutes) = scan.current?;
+            let now_minutes = snapshot.minutes_of_day();
+            let elapsed = if scan.wrapped {
+                (now_minutes + 1440) - found_minutes
+            } else {
+                now_minutes - found_minutes
+            };
+            if elapsed > catchup_window_minutes as i32 {
+                return None;
+            }
+        }
+        self.evaluate_tick_with(
+            snapshot,
+            &sun_times,
+            offset_for_utc_ms,
+            TickOptions {
+                force: true,
+                instant: true,
+                paused: false,
+                user_idle_dimmed: false,
+            },
+        )
     }
 
     /// Handle wake-from-sleep according to `check_time_at_startup_after_sleep`.
@@ -542,10 +847,7 @@ impl TimeScheduler {
         &mut self,
         snapshot: &LocalTimeSnapshot,
     ) -> Option<ScheduledAction> {
-        if !self.config.check_time_at_startup_after_sleep {
-            return None;
-        }
-        self.evaluate_tick(snapshot, true, true, false, false)
+        self.on_resume_after_sleep_with_tz(snapshot, |_| snapshot.utc_offset_minutes, 0)
     }
 
     /// Mark an event as already seen for the given day (useful when startup check was skipped
@@ -825,5 +1127,294 @@ mod tests {
         let instant = compute_transition_step(10, 90, AdjustmentSpeed::Instant);
         assert_eq!(instant.next_brightness, 90);
         assert!(instant.done);
+    }
+
+    #[test]
+    fn overnight_wraparound_and_midnight_deduplication() {
+        let mut sched = TimeScheduler::new(SchedulerConfig {
+            adjustment_times: vec![
+                AdjustmentEvent {
+                    time: "07:00".into(),
+                    brightness: 80,
+                    ..Default::default()
+                },
+                AdjustmentEvent {
+                    time: "22:00".into(),
+                    brightness: 20,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let st = SunTimes::default();
+        let opts = TickOptions {
+            instant: true,
+            ..Default::default()
+        };
+
+        // At 22:00 on day 1, evening rule fires once
+        let a1 = sched
+            .evaluate_tick_with(&snap(1, 22, 0), &st, |_| 0, opts)
+            .expect("22:00 rule should fire");
+        assert_eq!(a1.event.event.brightness, 20);
+
+        // At 00:30 on day 2, get_current_event_with wraps around to 22:00
+        let cur = sched
+            .get_current_event_with(&snap(2, 0, 30), &st, |_| 0)
+            .expect("after midnight should wrap to 22:00");
+        assert_eq!(cur.event.brightness, 20);
+        assert_eq!(cur.minutes, 22 * 60);
+
+        // Subsequent tick at 00:30 on day 2 does NOT re-fire the same evening rule
+        assert!(sched
+            .evaluate_tick_with(&snap(2, 0, 30), &st, |_| 0, opts)
+            .is_none());
+
+        // At 01:00 on day 2, LERP interpolates continuously across midnight (3h of 9h = 1/3)
+        // 20 + (80 - 20) * (1/3) = 40
+        assert_eq!(
+            sched.get_current_lerp_with(&snap(2, 1, 0), &st, |_| 0),
+            Some(LerpResult::Linked(40))
+        );
+
+        // At 07:00 on day 2, morning rule fires normally
+        let a2 = sched
+            .evaluate_tick_with(&snap(2, 7, 0), &st, |_| 0, opts)
+            .expect("07:00 morning rule should fire after overnight wrap");
+        assert_eq!(a2.event.event.brightness, 80);
+    }
+
+    #[test]
+    fn solar_offsets_agree_across_fall_dst_change() {
+        // 2026-11-01T06:00:00Z is DST fall-back in America/New_York (-240 -> -300)
+        let dst_switch_utc = date_to_unix_ms(2026, 11, 1, 6, 0, 0);
+        // Sunrise at 2026-11-01T11:30:00Z == 06:30:00-05:00
+        let sunrise_utc = date_to_unix_ms(2026, 11, 1, 11, 30, 0);
+        let st = SunTimes {
+            sunrise: Some(sunrise_utc),
+            ..SunTimes::default()
+        };
+        let tz_fn = |utc_ms: i64| if utc_ms < dst_switch_utc { -240 } else { -300 };
+
+        // Subtracting 390 minutes -> 2026-11-01T05:00:00Z == 01:00:00-04:00 (60 minutes)
+        let event = AdjustmentEvent {
+            use_sun_calc: true,
+            sun_calc: Some("sunrise".into()),
+            offset: -390,
+            ..Default::default()
+        };
+        assert_eq!(
+            TimeScheduler::get_adjustment_minutes_with_times(&event, &st, tz_fn),
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn solar_cache_invalidates_on_coordinate_and_day_changes() {
+        let mut sched = TimeScheduler::new(SchedulerConfig {
+            adjustment_times: vec![AdjustmentEvent {
+                use_sun_calc: true,
+                sun_calc: Some("sunrise".into()),
+                brightness: 75,
+                ..Default::default()
+            }],
+            adjustment_time_latitude: 51.5,
+            adjustment_time_longitude: -0.1,
+            ..Default::default()
+        });
+
+        let day1 = snap(1, 12, 0);
+        assert!(sched.sun_times_cache.is_none());
+        let a1 = sched
+            .evaluate_tick(&day1, true, true, false, false)
+            .unwrap();
+        let cache1 = sched.sun_times_cache.expect("solar cache should populate");
+
+        // Same day & coords reuses cache
+        let _ = sched.evaluate_tick(&snap(1, 12, 5), false, true, false, false);
+        assert_eq!(
+            sched.sun_times_cache.unwrap().julian_cycle_bits,
+            cache1.julian_cycle_bits
+        );
+
+        // Mutating longitude invalidates cache automatically
+        sched.config.adjustment_time_longitude = -74.0;
+        let a2 = sched
+            .evaluate_tick(&day1, true, true, false, false)
+            .unwrap();
+        assert_ne!(a1.event.minutes, a2.event.minutes);
+
+        // Crossing to another day invalidates cache
+        let day15 = snap(15, 12, 0);
+        let _ = sched.evaluate_tick(&day15, true, true, false, false);
+        assert_ne!(
+            sched.sun_times_cache.unwrap().julian_cycle_bits,
+            cache1.julian_cycle_bits
+        );
+    }
+
+    #[test]
+    fn fixed_time_and_paused_ticks_skip_solar_cache() {
+        let mut sched = TimeScheduler::new(SchedulerConfig {
+            adjustment_times: vec![AdjustmentEvent {
+                time: "09:00".into(),
+                brightness: 70,
+                ..Default::default()
+            }],
+            adjustment_time_latitude: 51.5,
+            adjustment_time_longitude: -0.1,
+            ..Default::default()
+        });
+
+        assert!(sched
+            .evaluate_tick(&snap(1, 10, 0), false, true, true, false)
+            .is_none());
+        assert!(sched.sun_times_cache.is_none());
+
+        let action = sched
+            .evaluate_tick(&snap(1, 10, 0), false, true, false, false)
+            .unwrap();
+        assert_eq!(action.event.event.brightness, 70);
+        assert!(sched.sun_times_cache.is_none());
+    }
+
+    #[test]
+    fn wake_catchup_respects_window_and_overnight_elapsed() {
+        let mut sched = TimeScheduler::new(SchedulerConfig {
+            adjustment_times: vec![
+                AdjustmentEvent {
+                    time: "07:00".into(),
+                    brightness: 85,
+                    ..Default::default()
+                },
+                AdjustmentEvent {
+                    time: "20:00".into(),
+                    brightness: 30,
+                    ..Default::default()
+                },
+            ],
+            check_time_at_startup_after_sleep: true,
+            ..Default::default()
+        });
+
+        // Wake at 21:15 (75 min after 20:00) within 120 min window -> applies 30%
+        let hit = sched.on_resume_after_sleep_with_tz(&snap(1, 21, 15), |_| 0, 120);
+        assert_eq!(hit.unwrap().event.event.brightness, 30);
+
+        // Wake at 21:15 with 60 min window -> outside window -> None
+        let miss = sched.on_resume_after_sleep_with_tz(&snap(1, 21, 15), |_| 0, 60);
+        assert!(miss.is_none());
+
+        // Wake at 00:30 (270 min after 20:00 overnight) with 300 min window -> applies 30%
+        let overnight_hit = sched.on_resume_after_sleep_with_tz(&snap(2, 0, 30), |_| 0, 300);
+        assert_eq!(overnight_hit.unwrap().event.event.brightness, 30);
+
+        // Wake at 00:30 with 120 min window -> outside window -> None
+        let overnight_miss = sched.on_resume_after_sleep_with_tz(&snap(2, 0, 30), |_| 0, 120);
+        assert!(overnight_miss.is_none());
+    }
+
+    #[test]
+    fn equal_minute_tie_breaking_matches_prior_semantics() {
+        let sched = TimeScheduler::new(SchedulerConfig {
+            adjustment_times: vec![
+                AdjustmentEvent {
+                    time: "08:00".into(),
+                    brightness: 10,
+                    ..Default::default()
+                },
+                AdjustmentEvent {
+                    time: "08:00".into(),
+                    brightness: 20,
+                    ..Default::default()
+                },
+                AdjustmentEvent {
+                    time: "18:00".into(),
+                    brightness: 30,
+                    ..Default::default()
+                },
+                AdjustmentEvent {
+                    time: "18:00".into(),
+                    brightness: 40,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let st = SunTimes::default();
+        // `current` picks the LAST event with minutes <= now
+        assert_eq!(
+            sched
+                .get_current_event_with(&snap(1, 9, 0), &st, |_| 0)
+                .unwrap()
+                .event
+                .brightness,
+            20
+        );
+        // `next` picks the FIRST event with minutes > now
+        assert_eq!(
+            sched
+                .get_next_event_with(&snap(1, 9, 0), &st, |_| 0)
+                .unwrap()
+                .event
+                .brightness,
+            30
+        );
+    }
+
+    #[test]
+    fn arbitration_modes_handle_all_sensor_and_schedule_combinations() {
+        assert_eq!(
+            arbitrate_automation_target(
+                ArbitrationMode::LightSensorWithScheduleFallback,
+                Some(70),
+                Some(40)
+            ),
+            Some(70)
+        );
+        assert_eq!(
+            arbitrate_automation_target(
+                ArbitrationMode::LightSensorWithScheduleFallback,
+                None,
+                Some(40)
+            ),
+            Some(40)
+        );
+        assert_eq!(
+            arbitrate_automation_target(
+                ArbitrationMode::ScheduleOverridesLightSensor,
+                Some(70),
+                Some(40)
+            ),
+            Some(40)
+        );
+        assert_eq!(
+            arbitrate_automation_target(
+                ArbitrationMode::ScheduleOverridesLightSensor,
+                Some(70),
+                None
+            ),
+            Some(70)
+        );
+        assert_eq!(
+            arbitrate_automation_target(
+                ArbitrationMode::ScheduleCapsLightSensor,
+                Some(70),
+                Some(40)
+            ),
+            Some(40)
+        );
+        assert_eq!(
+            arbitrate_automation_target(
+                ArbitrationMode::ScheduleCapsLightSensor,
+                Some(25),
+                Some(40)
+            ),
+            Some(25)
+        );
+        assert_eq!(
+            arbitrate_automation_target(ArbitrationMode::ScheduleCapsLightSensor, None, Some(40)),
+            Some(40)
+        );
     }
 }
