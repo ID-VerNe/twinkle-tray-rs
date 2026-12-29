@@ -206,3 +206,111 @@ impl Drop for SentinelGuard<'_> {
 pub fn default_sentinel_path() -> PathBuf {
     crate::storage::StoragePaths::default_paths().sentinel_file()
 }
+
+/// Persistent quarantine record for a display whose DDC/CI driver crashed `tt-monitor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineEntry {
+    pub monitor_id: String,
+    pub operation: String,
+    pub timestamp_epoch_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct QuarantineFile {
+    entries: Vec<QuarantineEntry>,
+}
+
+/// Persistent store of quarantined monitor IDs saved alongside `ddc-unstable.json`.
+#[derive(Debug, Clone)]
+pub struct DdcQuarantine {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl DdcQuarantine {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Loads all quarantined monitor entries from disk (returning empty on missing/corrupt file).
+    pub fn load(&self) -> Vec<QuarantineEntry> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.read_locked().entries
+    }
+
+    /// Returns all currently quarantined monitor IDs.
+    pub fn monitor_ids(&self) -> Vec<String> {
+        self.load().into_iter().map(|e| e.monitor_id).collect()
+    }
+
+    /// Returns `true` if `id` or `key` is currently quarantined.
+    pub fn contains(&self, id: &str, key: &str) -> bool {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.read_locked()
+            .entries
+            .iter()
+            .any(|e| e.monitor_id == id || (!key.is_empty() && e.monitor_id == key))
+    }
+
+    /// Adds or updates a quarantined monitor ID on disk atomically.
+    pub fn add(&self, monitor_id: &str, operation: &str) -> io::Result<QuarantineEntry> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = self.read_locked();
+        let timestamp_epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let entry = QuarantineEntry {
+            monitor_id: monitor_id.to_string(),
+            operation: operation.to_string(),
+            timestamp_epoch_ms,
+        };
+        if let Some(existing) = data.entries.iter_mut().find(|e| e.monitor_id == monitor_id) {
+            *existing = entry.clone();
+        } else {
+            data.entries.push(entry.clone());
+        }
+        self.write_locked(&data)?;
+        Ok(entry)
+    }
+
+    /// Removes `monitor_id` from the quarantine list. Returns `true` if an entry was removed.
+    pub fn remove(&self, monitor_id: &str) -> io::Result<bool> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut data = self.read_locked();
+        let before = data.entries.len();
+        data.entries.retain(|e| e.monitor_id != monitor_id);
+        let removed = data.entries.len() != before;
+        if removed {
+            self.write_locked(&data)?;
+        }
+        Ok(removed)
+    }
+
+    /// Clears all entries from the quarantine list.
+    pub fn clear(&self) -> io::Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.write_locked(&QuarantineFile::default())
+    }
+
+    fn read_locked(&self) -> QuarantineFile {
+        crate::storage::TransactionalFileSaver::read_object(&self.path).unwrap_or_default()
+    }
+
+    fn write_locked(&self, data: &QuarantineFile) -> io::Result<()> {
+        crate::storage::TransactionalFileSaver::write_object(&self.path, data)
+    }
+}
+
+/// Returns the default quarantine file path via `StoragePaths::default_paths()`.
+pub fn default_quarantine_path() -> PathBuf {
+    crate::storage::StoragePaths::default_paths().quarantine_file()
+}

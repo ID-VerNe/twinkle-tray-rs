@@ -9,9 +9,10 @@ use tt_core::{
     percent_to_sdr_nits, raw_to_percent, raw_to_percent_range, remap_from_hardware,
     remap_to_hardware, resolve_calibration_points, resolve_remap, save_settings, scale_feature,
     scale_volume, sdr_nits_to_percent, set_monitor_remap, split_extended_minimum, unscale_feature,
-    unscale_volume, uses_gamma_slider, AdjustmentTimeRule, AppSettings, BackdropMode, DdcSentinel,
-    Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType, OverlayStyle, Request, Response,
-    StoragePaths, ThemeMode, TransactionalFileSaver, DEFAULT_ALLOWED_VCP_CODES,
+    unscale_volume, uses_gamma_slider, AdjustmentTimeRule, AppSettings, BackdropMode,
+    DdcQuarantine, DdcSentinel, Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType,
+    OverlayStyle, Request, Response, RotatingLogger, StoragePaths, ThemeMode,
+    TransactionalFileSaver, WorkerConfig, WorkerMessage, DEFAULT_ALLOWED_VCP_CODES,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -707,6 +708,126 @@ fn transactional_file_saver_atomic_roundtrip() {
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
     assert_eq!(entries, vec!["config.json".to_string()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn worker_config_and_new_protocol_messages_roundtrip() {
+    let mut settings = AppSettings {
+        disabled_ddc_displays: vec!["DEL_U2723QE".to_string()],
+        ddc_power_off_value: 4,
+        hide_closed_lid: true,
+        ..Default::default()
+    };
+    settings
+        .user_vcp_overrides
+        .insert("LG_27GN950".to_string(), 0x13);
+
+    let cfg = WorkerConfig::from_settings(&settings, true);
+    assert_eq!(cfg.effective_power_off_value(), 4);
+    assert!(cfg.is_ddc_disabled("any", "DEL_U2723QE"));
+    assert!(!cfg.is_ddc_disabled("any", "LG_27GN950"));
+    assert_eq!(cfg.vcp_override("any", "LG_27GN950"), Some(0x13));
+    assert!(cfg.hide_closed_lid);
+    assert!(cfg.lid_closed);
+
+    // Out-of-range ddc_power_off_value defaults to 5.
+    let bad_cfg = WorkerConfig {
+        ddc_power_off_value: 99,
+        ..Default::default()
+    };
+    assert_eq!(bad_cfg.effective_power_off_value(), 5);
+
+    // Roundtrip Request::ApplyWorkerConfig and Request::ClearQuarantine.
+    let reqs = vec![
+        Request::ApplyWorkerConfig(cfg.clone()),
+        Request::ClearQuarantine {
+            monitor_id: "mon-2".to_string(),
+        },
+    ];
+    for req in reqs {
+        let line = encode_json_line(&req).unwrap();
+        let decoded: Request = decode_json_line(&line).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    // Legacy ApplyWorkerConfig without lid_closed deserializes with default false.
+    let legacy_json = r#"{"apply_worker_config":{"disabled_ddc_displays":["A"],"user_vcp_overrides":{},"ddc_power_off_value":3,"hide_closed_lid":true}}"#;
+    let decoded_legacy: Request = decode_json_line(legacy_json).unwrap();
+    match decoded_legacy {
+        Request::ApplyWorkerConfig(c) => {
+            assert_eq!(c.disabled_ddc_displays, vec!["A"]);
+            assert_eq!(c.ddc_power_off_value, 3);
+            assert!(c.hide_closed_lid);
+            assert!(!c.lid_closed);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // WorkerMessage decodes both Response and Event JSON lines cleanly.
+    let resp_line = encode_json_line(&Response::Ready).unwrap();
+    let msg_resp: WorkerMessage = decode_json_line(&resp_line).unwrap();
+    assert_eq!(msg_resp, WorkerMessage::Response(Response::Ready));
+
+    let ev = Event::WorkerWarning {
+        message: "quarantined mon-2".to_string(),
+    };
+    let ev_line = encode_json_line(&ev).unwrap();
+    let msg_ev: WorkerMessage = decode_json_line(&ev_line).unwrap();
+    assert_eq!(msg_ev, WorkerMessage::Event(ev));
+}
+
+#[test]
+fn ddc_quarantine_persistence_lifecycle() {
+    let dir = temp_file("quarantine_dir");
+    let paths = StoragePaths::new(&dir);
+    assert_eq!(paths.quarantine_file(), dir.join("ddc-quarantine.json"));
+
+    let q = DdcQuarantine::new(paths.quarantine_file());
+    assert!(q.load().is_empty());
+    assert!(!q.contains("mon-2", "KEY2"));
+
+    q.add("mon-2", "previous_run_crashed").unwrap();
+    assert!(q.contains("mon-2", "KEY2"));
+    assert_eq!(q.monitor_ids(), vec!["mon-2".to_string()]);
+
+    // Duplicate add updates in place without duplicating entries.
+    q.add("mon-2", "second_crash").unwrap();
+    assert_eq!(q.load().len(), 1);
+    assert_eq!(q.load()[0].operation, "second_crash");
+
+    q.add("mon-3", "driver_hang").unwrap();
+    assert_eq!(q.load().len(), 2);
+
+    assert!(q.remove("mon-2").unwrap());
+    assert!(!q.contains("mon-2", "KEY2"));
+    assert!(q.contains("mon-3", "KEY3"));
+
+    q.clear().unwrap();
+    assert!(q.load().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rotating_logger_writes_rotates_and_reads_tail() {
+    let dir = temp_file("rot_log_dir");
+    let log_path = dir.join("logs").join("twinkle-tray-rs.log");
+    let logger = RotatingLogger::with_max_bytes(&log_path, 256);
+
+    for i in 0..12 {
+        logger.info("test", &format!("log entry number {i:02} with payload"));
+    }
+
+    let backup_path = dir.join("logs").join("twinkle-tray-rs.log.1");
+    assert!(log_path.exists(), "active log file should exist");
+    assert!(backup_path.exists(), "rotated .1 backup file should exist");
+
+    let tail = logger.read_recent_lines(5);
+    assert!(!tail.is_empty());
+    assert!(tail.len() <= 5);
+    assert!(tail.last().unwrap().contains("log entry number 11"));
 
     let _ = fs::remove_dir_all(&dir);
 }

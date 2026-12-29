@@ -7,9 +7,10 @@ use std::mem::{size_of, zeroed};
 use std::sync::{Mutex, RwLock};
 
 use tt_core::{
-    clamp_percent, clamp_software_brightness, default_sentinel_path, get_volume_maximum,
-    percent_to_raw, percent_to_sdr_nits, raw_to_percent_range, scale_volume, unscale_volume,
-    DdcSentinel, MonitorInfo, MonitorType,
+    clamp_percent, clamp_software_brightness, default_logger, default_quarantine_path,
+    default_sentinel_path, get_volume_maximum, percent_to_raw, percent_to_sdr_nits,
+    raw_to_percent_range, scale_volume, unscale_volume, DdcQuarantine, DdcSentinel, MonitorInfo,
+    MonitorType, WorkerConfig,
 };
 
 use windows::core::PCWSTR;
@@ -112,6 +113,9 @@ struct MonitorTarget {
 /// Real Windows monitor control backend.
 pub struct WindowsBackend {
     sentinel: DdcSentinel,
+    quarantine: DdcQuarantine,
+    quarantined_ids: RwLock<BTreeSet<String>>,
+    config: RwLock<WorkerConfig>,
     targets: RwLock<Vec<MonitorTarget>>,
     state_cache: MonitorStateCache,
     handle_cache: HandleCache<PhysicalMonitorsGuard>,
@@ -120,8 +124,13 @@ pub struct WindowsBackend {
 
 impl WindowsBackend {
     pub fn new() -> Self {
+        let quarantine = DdcQuarantine::new(default_quarantine_path());
+        let initial_quarantined: BTreeSet<String> = quarantine.monitor_ids().into_iter().collect();
         Self {
             sentinel: DdcSentinel::new(default_sentinel_path()),
+            quarantine,
+            quarantined_ids: RwLock::new(initial_quarantined),
+            config: RwLock::new(WorkerConfig::default()),
             targets: RwLock::new(Vec::new()),
             state_cache: MonitorStateCache::new(),
             handle_cache: HandleCache::new(),
@@ -129,8 +138,25 @@ impl WindowsBackend {
         }
     }
 
-    pub fn check_previous_sentinel(&self) -> Option<tt_core::SentinelState> {
-        self.sentinel.was_previous_run_unstable()
+    pub fn sentinel(&self) -> &DdcSentinel {
+        &self.sentinel
+    }
+
+    pub fn quarantine(&self) -> &DdcQuarantine {
+        &self.quarantine
+    }
+
+    fn ensure_ddc_allowed(&self, target: &MonitorTarget) -> Result<(), BackendError> {
+        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner());
+        if cfg.is_ddc_disabled(&target.info.id, &target.info.key)
+            || self.is_quarantined(&target.info.id, &target.info.key)
+        {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                target.info.name
+            )));
+        }
+        Ok(())
     }
 
     fn update_target(&self, id: &str, f: impl FnOnce(&mut MonitorTarget)) {
@@ -185,8 +211,18 @@ impl WindowsBackend {
     }
 
     fn enumerate_with_mode(&self, mode: ProbeMode) -> Vec<MonitorInfo> {
+        let config = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
         // Release stale DXVA2 handles and WMI instance path on display re-enumeration.
         self.handle_cache.clear();
+        if mode == ProbeMode::RefreshLive {
+            // Full refresh clears cached static capabilities so hardware changes are re-probed.
+            self.state_cache.clear();
+        }
         if let Ok(mut wmi) = self.wmi_session.lock() {
             if let Some(session) = wmi.as_mut() {
                 session.invalidate_instance_path();
@@ -201,6 +237,7 @@ impl WindowsBackend {
             index: usize,
             monitor_id: String,
             hmonitor_raw: isize,
+            vcp_override: Option<u8>,
             cached_static: Option<StaticCapabilities>,
             cached_live: Option<LiveControlState>,
         }
@@ -223,6 +260,9 @@ impl WindowsBackend {
                 .filter(|s| !s.is_empty());
             let output_tech = target_info.as_ref().map(|t| t.output_technology);
             let is_internal = output_tech.map(is_internal_output).unwrap_or(false);
+            if config.hide_closed_lid && config.lid_closed && is_internal {
+                continue;
+            }
             let connector = output_tech
                 .map(connector_label)
                 .unwrap_or("Unknown")
@@ -298,13 +338,22 @@ impl WindowsBackend {
                 }
             }
 
+            let target_idx = targets.len();
             if !use_lcd_ioctl && !use_wmi_com {
-                if let Some(&hmonitor) = hmonitors.get(&gdi_name) {
+                let ddc_blocked = config.is_ddc_disabled(&info.id, &info.key)
+                    || self.is_quarantined(&info.id, &info.key);
+                if ddc_blocked {
+                    info.disabled = true;
+                    if is_hdr {
+                        info.monitor_type = MonitorType::Hdr;
+                    }
+                } else if let Some(&hmonitor) = hmonitors.get(&gdi_name) {
                     let (cached_static, cached_live) = self.state_cache.snapshot(&info.id);
                     pending_probes.push(PendingDdcProbe {
-                        index: idx,
+                        index: target_idx,
                         monitor_id: info.id.clone(),
                         hmonitor_raw: hmonitor.0 as isize,
+                        vcp_override: config.vcp_override(&info.id, &info.key),
                         cached_static,
                         cached_live,
                     });
@@ -335,6 +384,7 @@ impl WindowsBackend {
                         &job.monitor_id,
                         hmon,
                         mode,
+                        job.vcp_override,
                         job.cached_static.as_ref(),
                         job.cached_live.as_ref(),
                     );
@@ -354,6 +404,7 @@ impl WindowsBackend {
                                 &job.monitor_id,
                                 hmon,
                                 mode,
+                                job.vcp_override,
                                 job.cached_static.as_ref(),
                                 job.cached_live.as_ref(),
                             );
@@ -435,6 +486,69 @@ impl Default for WindowsBackend {
 }
 
 impl MonitorBackend for WindowsBackend {
+    fn apply_config(&self, config: WorkerConfig) {
+        let prev = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if prev.disabled_ddc_displays != config.disabled_ddc_displays
+            || prev.user_vcp_overrides != config.user_vcp_overrides
+        {
+            let targets = self.targets.read().unwrap_or_else(|p| p.into_inner());
+            for t in targets.iter() {
+                if prev.is_ddc_disabled(&t.info.id, &t.info.key)
+                    != config.is_ddc_disabled(&t.info.id, &t.info.key)
+                    || prev.vcp_override(&t.info.id, &t.info.key)
+                        != config.vcp_override(&t.info.id, &t.info.key)
+                {
+                    self.state_cache.invalidate(&t.info.id);
+                }
+            }
+            for key in prev
+                .disabled_ddc_displays
+                .iter()
+                .chain(config.disabled_ddc_displays.iter())
+                .chain(prev.user_vcp_overrides.keys())
+                .chain(config.user_vcp_overrides.keys())
+            {
+                self.state_cache.invalidate(key);
+            }
+        }
+        *self.config.write().unwrap_or_else(|p| p.into_inner()) = config;
+    }
+
+    fn quarantine_monitor(&self, monitor_id: &str) {
+        self.quarantined_ids
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(monitor_id.to_string());
+        self.state_cache.invalidate(monitor_id);
+    }
+
+    fn clear_quarantine(&self, monitor_id: &str) -> bool {
+        let _ = self.quarantine.remove(monitor_id);
+        let removed = self
+            .quarantined_ids
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(monitor_id);
+        self.state_cache.invalidate(monitor_id);
+        default_logger().info(
+            "tt-monitor",
+            &format!("Cleared DDC/CI quarantine for '{monitor_id}' (was_quarantined={removed})"),
+        );
+        removed
+    }
+
+    fn is_quarantined(&self, id: &str, key: &str) -> bool {
+        let q = self
+            .quarantined_ids
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        q.contains(id) || (!key.is_empty() && q.contains(key))
+    }
+
     fn enumerate(&self, include_capabilities: bool) -> Vec<MonitorInfo> {
         let mode = if include_capabilities {
             ProbeMode::DiscoverCapabilities
@@ -461,13 +575,21 @@ impl MonitorBackend for WindowsBackend {
             session.set_brightness(clamped).map_err(BackendError::io)?;
             (clamped, u32::from(clamped))
         } else {
+            self.ensure_ddc_allowed(&target)?;
+            let vcp_override = self
+                .config
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .vcp_override(&target.info.id, &target.info.key);
             let raw = percent_to_raw(
                 clamped,
                 target.info.brightness_min,
                 target.info.effective_max(),
             );
             self.with_physical_handle(&target, "set_brightness", |handle| {
-                let ok = if target.use_high_level_ddc {
+                let ok = if let Some(code) = vcp_override {
+                    unsafe { SetVCPFeature(handle, code, raw) != 0 }
+                } else if target.use_high_level_ddc {
                     unsafe { SetMonitorBrightness(handle, raw) != 0 }
                 } else {
                     let code = target.vcp_code.unwrap_or(0x10);
@@ -494,6 +616,7 @@ impl MonitorBackend for WindowsBackend {
     fn set_contrast(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
         let target = self.find_target_clone(id)?;
+        self.ensure_ddc_allowed(&target)?;
         if !target.info.supports_contrast {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support contrast control",
@@ -529,6 +652,7 @@ impl MonitorBackend for WindowsBackend {
     fn set_volume(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
         let target = self.find_target_clone(id)?;
+        self.ensure_ddc_allowed(&target)?;
         if !target.info.supports_volume {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support volume control",
@@ -572,6 +696,7 @@ impl MonitorBackend for WindowsBackend {
 
     fn set_mute(&self, id: &str, muted: bool) -> Result<u32, BackendError> {
         let target = self.find_target_clone(id)?;
+        self.ensure_ddc_allowed(&target)?;
         if !target.info.supports_mute {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support mute control",
@@ -603,6 +728,7 @@ impl MonitorBackend for WindowsBackend {
 
     fn set_input(&self, id: &str, code: u16) -> Result<u32, BackendError> {
         let target = self.find_target_clone(id)?;
+        self.ensure_ddc_allowed(&target)?;
         if !target.info.supports_input {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support input switching",
@@ -634,13 +760,19 @@ impl MonitorBackend for WindowsBackend {
 
     fn set_power(&self, id: &str, on: bool) -> Result<u32, BackendError> {
         let target = self.find_target_clone(id)?;
+        self.ensure_ddc_allowed(&target)?;
         if !target.info.supports_power {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support power control",
                 target.info.name
             )));
         }
-        let raw = if on { 1 } else { 5 };
+        let power_off_val = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .effective_power_off_value();
+        let raw = if on { 1 } else { power_off_val };
         self.with_physical_handle(&target, "set_power", |handle| {
             let ok = unsafe { SetVCPFeature(handle, VCP_POWER_MODE, raw) != 0 };
             if ok {
@@ -714,6 +846,7 @@ impl MonitorBackend for WindowsBackend {
 
     fn get_vcp_feature(&self, id: &str, code: u8) -> Result<(u32, u32), BackendError> {
         let target = self.find_target_clone(id)?;
+        self.ensure_ddc_allowed(&target)?;
         let res = self.with_physical_handle(&target, "get_vcp_feature", |handle| {
             let mut cur = 0u32;
             let mut max = 0u32;
@@ -740,6 +873,7 @@ impl MonitorBackend for WindowsBackend {
 
     fn set_vcp_feature(&self, id: &str, code: u8, value: u16) -> Result<(u32, u32), BackendError> {
         let target = self.find_target_clone(id)?;
+        self.ensure_ddc_allowed(&target)?;
         let val = u32::from(value);
         self.with_physical_handle(&target, "set_vcp_feature", |handle| {
             let ok = unsafe { SetVCPFeature(handle, code, val) != 0 };
@@ -836,6 +970,7 @@ fn probe_ddc_monitor(
     monitor_id: &str,
     hmonitor: HMONITOR,
     mode: ProbeMode,
+    vcp_override: Option<u8>,
     cached_static: Option<&StaticCapabilities>,
     cached_live: Option<&LiveControlState>,
 ) -> Option<DdcProbeResult> {
@@ -844,30 +979,48 @@ fn probe_ddc_monitor(
     let handle = phys.monitors.first()?.hPhysicalMonitor;
     let mut brightness_features = BTreeMap::new();
 
-    // 1. Try high-level DXVA2 GetMonitorBrightness first.
-    let mut min_b = 0u32;
-    let mut cur_b = 0u32;
-    let mut max_b = 0u32;
-    let hl_ok = unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) != 0 };
+    // 0. Prefer any user-configured VCP brightness override over DXVA2 high-level and defaults.
+    let override_result = vcp_override.and_then(|code| {
+        let (cur, mx) = read_vcp(handle, code)?;
+        if mx > 0 {
+            brightness_features.insert(code, (cur, mx));
+            let pct = raw_to_percent_range(cur, 0, mx);
+            Some((pct, cur, 0, mx, false, Some(code)))
+        } else {
+            None
+        }
+    });
 
-    let (brightness, raw, min, max, use_high_level, vcp_code) = if hl_ok && max_b > 0 {
-        let pct = raw_to_percent_range(cur_b, min_b, max_b);
-        brightness_features.insert(0x10, (cur_b, max_b));
-        (pct, cur_b, min_b, max_b, true, Some(0x10))
+    let (brightness, raw, min, max, use_high_level, vcp_code) = if let Some(found) = override_result
+    {
+        found
     } else {
-        // 2. Fallback to low-level VCP feature scan in Twinkle Tray's priority order.
-        let mut found = None;
-        for code in VCP_BRIGHTNESS_CANDIDATES {
-            if let Some((cur, mx)) = read_vcp(handle, code) {
-                if mx > 0 {
-                    brightness_features.insert(code, (cur, mx));
-                    let pct = raw_to_percent_range(cur, 0, mx);
-                    found = Some((pct, cur, 0, mx, false, Some(code)));
-                    break;
+        // 1. Try high-level DXVA2 GetMonitorBrightness.
+        let mut min_b = 0u32;
+        let mut cur_b = 0u32;
+        let mut max_b = 0u32;
+        let hl_ok =
+            unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) != 0 };
+
+        if hl_ok && max_b > 0 {
+            let pct = raw_to_percent_range(cur_b, min_b, max_b);
+            brightness_features.insert(0x10, (cur_b, max_b));
+            (pct, cur_b, min_b, max_b, true, Some(0x10))
+        } else {
+            // 2. Fallback to low-level VCP feature scan in Twinkle Tray's priority order.
+            let mut found = None;
+            for code in VCP_BRIGHTNESS_CANDIDATES {
+                if let Some((cur, mx)) = read_vcp(handle, code) {
+                    if mx > 0 {
+                        brightness_features.insert(code, (cur, mx));
+                        let pct = raw_to_percent_range(cur, 0, mx);
+                        found = Some((pct, cur, 0, mx, false, Some(code)));
+                        break;
+                    }
                 }
             }
+            found?
         }
-        found?
     };
 
     // Fast path: reuse cached static capabilities + live control state when available

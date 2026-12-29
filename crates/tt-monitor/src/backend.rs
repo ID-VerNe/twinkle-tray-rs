@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tt_core::{
     clamp_percent, clamp_software_brightness, get_volume_maximum, percent_to_raw,
     percent_to_sdr_nits, raw_to_percent_range, scale_volume, InputSource, MonitorInfo,
+    WorkerConfig,
 };
 
 /// Error returned by a monitor backend operation.
@@ -42,6 +43,22 @@ impl BackendError {
 /// Uses `&self` with interior synchronization so per-monitor worker threads and the
 /// enumeration thread can execute concurrently without holding a global lock across I/O.
 pub trait MonitorBackend: Send + Sync {
+    /// Applies a stateful worker configuration snapshot synchronized from `tt-app`.
+    fn apply_config(&self, _config: WorkerConfig) {}
+
+    /// Marks `monitor_id` as quarantined so DDC/CI probes and writes are skipped.
+    fn quarantine_monitor(&self, _monitor_id: &str) {}
+
+    /// Removes `monitor_id` from crash quarantine. Returns `true` if it was quarantined.
+    fn clear_quarantine(&self, _monitor_id: &str) -> bool {
+        false
+    }
+
+    /// Returns `true` if `id` or `key` is currently quarantined.
+    fn is_quarantined(&self, _id: &str, _key: &str) -> bool {
+        false
+    }
+
     /// Enumerates all active monitors. When `include_capabilities` is true, probes contrast/VCP/inputs.
     fn enumerate(&self, include_capabilities: bool) -> Vec<MonitorInfo>;
 
@@ -85,20 +102,66 @@ pub trait MonitorBackend: Send + Sync {
 /// Deterministic mock backend for testing UI/IPC without DDC/CI hardware.
 pub struct MockBackend {
     monitors: RwLock<Vec<MonitorInfo>>,
+    config: RwLock<WorkerConfig>,
+    quarantined: RwLock<BTreeSet<String>>,
+    state_cache: MonitorStateCache,
 }
 
 impl MockBackend {
     pub fn new() -> Self {
-        Self {
-            monitors: RwLock::new(MonitorInfo::mock_monitors()),
-        }
+        Self::with_monitors_inner(MonitorInfo::mock_monitors())
     }
 
     #[cfg(test)]
     pub fn with_monitors(monitors: Vec<MonitorInfo>) -> Self {
+        Self::with_monitors_inner(monitors)
+    }
+
+    fn with_monitors_inner(monitors: Vec<MonitorInfo>) -> Self {
+        let state_cache = MonitorStateCache::new();
+        for m in &monitors {
+            state_cache.upsert(
+                m.id.clone(),
+                StaticCapabilities {
+                    supports_contrast: m.supports_contrast,
+                    contrast_min: 0,
+                    contrast_max: 100,
+                    supports_volume: m.supports_volume,
+                    volume_max: m.volume_max,
+                    supports_mute: m.supports_mute,
+                    supports_power: m.supports_power,
+                    supports_input: m.supports_input,
+                    inputs: m.inputs.clone(),
+                },
+                LiveControlState {
+                    contrast: m.contrast,
+                    volume: m.volume,
+                    muted: m.muted,
+                    power_on: m.power_on,
+                    current_input: m.current_input,
+                    features: m.features.clone(),
+                },
+            );
+        }
         Self {
             monitors: RwLock::new(monitors),
+            config: RwLock::new(WorkerConfig::default()),
+            quarantined: RwLock::new(BTreeSet::new()),
+            state_cache,
         }
+    }
+
+    #[cfg(test)]
+    pub fn cached_monitor_count(&self) -> usize {
+        self.state_cache.len()
+    }
+
+    fn is_ddc_blocked(&self, mon: &MonitorInfo) -> bool {
+        if mon.is_internal {
+            return false;
+        }
+        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner());
+        cfg.is_ddc_disabled(&mon.id, &mon.key) || self.is_quarantined(&mon.id, &mon.key)
     }
 
     fn find_mut<'a>(
@@ -119,21 +182,131 @@ impl Default for MockBackend {
 }
 
 impl MonitorBackend for MockBackend {
-    fn enumerate(&self, _include_capabilities: bool) -> Vec<MonitorInfo> {
-        self.monitors
+    fn apply_config(&self, config: WorkerConfig) {
+        let prev = self
+            .config
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .clone();
+        if prev.disabled_ddc_displays != config.disabled_ddc_displays
+            || prev.user_vcp_overrides != config.user_vcp_overrides
+        {
+            let monitors = self.monitors.read().unwrap_or_else(|p| p.into_inner());
+            for m in monitors.iter() {
+                if prev.is_ddc_disabled(&m.id, &m.key) != config.is_ddc_disabled(&m.id, &m.key)
+                    || prev.vcp_override(&m.id, &m.key) != config.vcp_override(&m.id, &m.key)
+                {
+                    self.state_cache.invalidate(&m.id);
+                }
+            }
+        }
+        *self.config.write().unwrap_or_else(|p| p.into_inner()) = config;
+    }
+
+    fn quarantine_monitor(&self, monitor_id: &str) {
+        self.quarantined
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(monitor_id.to_string());
+        self.state_cache.invalidate(monitor_id);
+    }
+
+    fn clear_quarantine(&self, monitor_id: &str) -> bool {
+        let removed = self
+            .quarantined
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(monitor_id);
+        if removed {
+            self.state_cache.invalidate(monitor_id);
+        }
+        removed
+    }
+
+    fn is_quarantined(&self, id: &str, key: &str) -> bool {
+        let q = self.quarantined.read().unwrap_or_else(|p| p.into_inner());
+        q.contains(id) || (!key.is_empty() && q.contains(key))
+    }
+
+    fn enumerate(&self, _include_capabilities: bool) -> Vec<MonitorInfo> {
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let monitors = self.monitors.read().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(monitors.len());
+        let mut active_ids = BTreeSet::new();
+        for m in monitors.iter() {
+            if cfg.hide_closed_lid && cfg.lid_closed && m.is_internal {
+                continue;
+            }
+            let mut info = m.clone();
+            if !info.is_internal
+                && (cfg.is_ddc_disabled(&info.id, &info.key)
+                    || self.is_quarantined(&info.id, &info.key))
+            {
+                info.disabled = true;
+            } else if let Some(override_code) = cfg.vcp_override(&info.id, &info.key) {
+                info.brightness_vcp_code = Some(override_code);
+            }
+            active_ids.insert(info.id.clone());
+            self.state_cache.upsert(
+                info.id.clone(),
+                StaticCapabilities {
+                    supports_contrast: info.supports_contrast,
+                    contrast_min: 0,
+                    contrast_max: 100,
+                    supports_volume: info.supports_volume,
+                    volume_max: info.volume_max,
+                    supports_mute: info.supports_mute,
+                    supports_power: info.supports_power,
+                    supports_input: info.supports_input,
+                    inputs: info.inputs.clone(),
+                },
+                LiveControlState {
+                    contrast: info.contrast,
+                    volume: info.volume,
+                    muted: info.muted,
+                    power_on: info.power_on,
+                    current_input: info.current_input,
+                    features: info.features.clone(),
+                },
+            );
+            out.push(info);
+        }
+        self.state_cache.prune_inactive(&active_ids);
+        out
+    }
+
+    fn refresh_all(&self) -> Vec<MonitorInfo> {
+        self.state_cache.clear();
+        self.enumerate(true)
     }
 
     fn set_brightness(&self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
         let mon = Self::find_mut(&mut monitors, id)?;
+        if self.is_ddc_blocked(mon) {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                mon.name
+            )));
+        }
         let raw = percent_to_raw(clamped, mon.brightness_min, mon.effective_max());
         mon.brightness = clamped;
         mon.brightness_raw = raw;
-        if let Some(code) = mon.brightness_vcp_code {
+        let vcp_code = cfg
+            .vcp_override(&mon.id, &mon.key)
+            .or(mon.brightness_vcp_code);
+        if let Some(code) = vcp_code {
+            mon.brightness_vcp_code = Some(code);
             mon.features.insert(code, (raw, mon.effective_max()));
         }
         Ok((clamped, raw))
@@ -143,6 +316,12 @@ impl MonitorBackend for MockBackend {
         let clamped = clamp_percent(i32::from(value));
         let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
         let mon = Self::find_mut(&mut monitors, id)?;
+        if self.is_ddc_blocked(mon) {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                mon.name
+            )));
+        }
         if !mon.supports_contrast {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support contrast control",
@@ -165,6 +344,12 @@ impl MonitorBackend for MockBackend {
         let clamped = clamp_percent(i32::from(value));
         let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
         let mon = Self::find_mut(&mut monitors, id)?;
+        if self.is_ddc_blocked(mon) {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                mon.name
+            )));
+        }
         if !mon.supports_volume {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support volume control",
@@ -189,6 +374,12 @@ impl MonitorBackend for MockBackend {
     fn set_mute(&self, id: &str, muted: bool) -> Result<u32, BackendError> {
         let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
         let mon = Self::find_mut(&mut monitors, id)?;
+        if self.is_ddc_blocked(mon) {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                mon.name
+            )));
+        }
         if !mon.supports_mute {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support mute control",
@@ -204,6 +395,12 @@ impl MonitorBackend for MockBackend {
     fn set_input(&self, id: &str, code: u16) -> Result<u32, BackendError> {
         let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
         let mon = Self::find_mut(&mut monitors, id)?;
+        if self.is_ddc_blocked(mon) {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                mon.name
+            )));
+        }
         if !mon.supports_input {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support input switching",
@@ -216,8 +413,19 @@ impl MonitorBackend for MockBackend {
     }
 
     fn set_power(&self, id: &str, on: bool) -> Result<u32, BackendError> {
+        let power_off_val = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .effective_power_off_value();
         let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
         let mon = Self::find_mut(&mut monitors, id)?;
+        if self.is_ddc_blocked(mon) {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                mon.name
+            )));
+        }
         if !mon.supports_power {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support power control",
@@ -225,7 +433,7 @@ impl MonitorBackend for MockBackend {
             )));
         }
         mon.power_on = on;
-        let raw = if on { 1 } else { 5 };
+        let raw = if on { 1 } else { power_off_val };
         mon.features.insert(0xD6, (raw, 5));
         Ok(raw)
     }
@@ -253,6 +461,12 @@ impl MonitorBackend for MockBackend {
             .iter()
             .find(|m| m.id == id || m.key == id)
             .ok_or_else(|| BackendError::not_found(id))?;
+        if self.is_ddc_blocked(mon) {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                mon.name
+            )));
+        }
         let &(cur, max) = mon
             .features
             .get(&code)
@@ -263,6 +477,12 @@ impl MonitorBackend for MockBackend {
     fn set_vcp_feature(&self, id: &str, code: u8, value: u16) -> Result<(u32, u32), BackendError> {
         let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
         let mon = Self::find_mut(&mut monitors, id)?;
+        if self.is_ddc_blocked(mon) {
+            return Err(BackendError::unsupported(format!(
+                "DDC/CI is disabled or quarantined for {}",
+                mon.name
+            )));
+        }
         let max = mon.features.get(&code).map(|&(_, m)| m).unwrap_or(100);
         let val = u32::from(value);
         mon.features.insert(code, (val, max));
@@ -415,6 +635,36 @@ impl MonitorStateCache {
             .filter(|c| c.contrast_max > c.contrast_min)
             .map(|c| (c.contrast_min, c.contrast_max))
             .unwrap_or((0, 100))
+    }
+
+    pub fn invalidate(&self, id: &str) {
+        self.static_caps
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        self.live_state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+
+    pub fn clear(&self) {
+        self.static_caps
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.live_state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.static_caps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     pub fn prune_inactive(&self, active_ids: &BTreeSet<String>) {

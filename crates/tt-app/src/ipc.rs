@@ -9,12 +9,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tt_core::{decode_json_line, encode_json_line, InputSource, MonitorInfo, Request, Response};
+use tt_core::{
+    decode_json_line, default_logger, encode_json_line, Event, InputSource, MonitorInfo, Request,
+    Response, WorkerConfig, WorkerMessage,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_IPC: u32 = 0x8000 + 2; // WM_APP + 2
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const STDERR_TAIL_LIMIT: usize = 64;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+const MAX_AUTO_RESTARTS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerStatus {
@@ -45,7 +51,43 @@ pub enum IpcMessage {
         inputs: Vec<InputSource>,
         current: Option<u16>,
     },
-    Error(String),
+    Error {
+        code: String,
+        message: String,
+        monitor_id: Option<String>,
+    },
+    WorkerWarning {
+        message: String,
+    },
+}
+
+/// Bounded exponential backoff tracker for automatic worker restarts
+/// (up to 3 consecutive retries within a 60s window at 1s, 2s, 4s).
+#[derive(Debug, Default)]
+struct RestartBackoff {
+    attempts: VecDeque<Instant>,
+}
+
+impl RestartBackoff {
+    fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        while let Some(&oldest) = self.attempts.front() {
+            if now.duration_since(oldest) >= RESTART_WINDOW {
+                self.attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.attempts.len() >= MAX_AUTO_RESTARTS {
+            return None;
+        }
+        let attempt_index = self.attempts.len() as u32;
+        self.attempts.push_back(now);
+        Some(Duration::from_secs(1u64 << attempt_index))
+    }
+
+    fn reset(&mut self) {
+        self.attempts.clear();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,7 +101,7 @@ enum CoalesceKind {
 
 #[derive(Default)]
 struct PendingQueue {
-    /// Ordered discrete commands that must not be dropped (Enumerate, RefreshAll, Mute, Input, Power, Shutdown, ...).
+    /// Ordered discrete commands that must not be dropped (ApplyWorkerConfig, Enumerate, RefreshAll, Mute, Input, Power, Shutdown, ...).
     discrete: VecDeque<Request>,
     /// Coalesced latest-value buffer for continuous slider commands keyed by (monitor_id, command_kind).
     latest_sliders: BTreeMap<(String, CoalesceKind), Request>,
@@ -108,7 +150,20 @@ impl PendingQueue {
             // Overwrite any stale pending value for the same monitor + slider kind.
             self.latest_sliders.insert(k, req);
         } else {
-            // Also avoid stacking duplicate RefreshAll / Enumerate requests while one is already queued.
+            // Coalesce duplicate queued ApplyWorkerConfig snapshots in place so rapid
+            // setting toggles keep only the latest config while preserving ordering
+            // ahead of subsequent Enumerate / RefreshAll requests.
+            if matches!(req, Request::ApplyWorkerConfig(_)) {
+                if let Some(existing) = self
+                    .discrete
+                    .iter_mut()
+                    .find(|r| matches!(r, Request::ApplyWorkerConfig(_)))
+                {
+                    *existing = req;
+                    return;
+                }
+            }
+            // Avoid stacking duplicate RefreshAll requests while one is already queued.
             if matches!(req, Request::RefreshAll)
                 && self
                     .discrete
@@ -247,43 +302,74 @@ impl SharedOutbox {
     }
 }
 
-pub struct IpcClient {
-    outbox: Mutex<Option<Arc<SharedOutbox>>>,
-    rx_msg: Mutex<Receiver<IpcMessage>>,
+#[derive(Clone)]
+struct WorkerShared {
+    outbox: Arc<Mutex<Option<Arc<SharedOutbox>>>>,
+    tx_msg: Sender<IpcMessage>,
     worker_pid: Arc<AtomicU32>,
     status: Arc<Mutex<WorkerStatus>>,
     stop_flag: Arc<AtomicBool>,
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     notify_hwnd: isize,
+    use_mock: bool,
+    latest_config: Arc<Mutex<WorkerConfig>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    backoff: Arc<Mutex<RestartBackoff>>,
+    generation: Arc<AtomicU32>,
+}
+
+pub struct IpcClient {
+    shared: WorkerShared,
+    rx_msg: Mutex<Receiver<IpcMessage>>,
 }
 
 impl IpcClient {
-    pub fn start(notify_hwnd: HWND, use_mock: bool) -> Self {
+    pub fn start(notify_hwnd: HWND, use_mock: bool, initial_config: WorkerConfig) -> Self {
         let (tx_msg, rx_msg) = mpsc::channel::<IpcMessage>();
-        let worker_pid = Arc::new(AtomicU32::new(0));
-        let status = Arc::new(Mutex::new(if use_mock {
-            WorkerStatus::Mock
-        } else {
-            WorkerStatus::Connecting
-        }));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-
-        let client = Self {
-            outbox: Mutex::new(None),
-            rx_msg: Mutex::new(rx_msg),
-            worker_pid,
-            status,
-            stop_flag,
-            child: Mutex::new(None),
+        let shared = WorkerShared {
+            outbox: Arc::new(Mutex::new(None)),
+            tx_msg,
+            worker_pid: Arc::new(AtomicU32::new(0)),
+            status: Arc::new(Mutex::new(if use_mock {
+                WorkerStatus::Mock
+            } else {
+                WorkerStatus::Connecting
+            })),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
             notify_hwnd: notify_hwnd.0 as isize,
+            use_mock,
+            latest_config: Arc::new(Mutex::new(initial_config)),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LIMIT))),
+            backoff: Arc::new(Mutex::new(RestartBackoff::default())),
+            generation: Arc::new(AtomicU32::new(0)),
         };
 
-        client.spawn_worker(use_mock, tx_msg);
-        client
+        spawn_worker_shared(shared.clone());
+        Self {
+            shared,
+            rx_msg: Mutex::new(rx_msg),
+        }
     }
 
     pub fn worker_pid(&self) -> u32 {
-        self.worker_pid.load(Ordering::Relaxed)
+        self.shared.worker_pid.load(Ordering::Relaxed)
+    }
+
+    pub fn status(&self) -> WorkerStatus {
+        self.shared
+            .status
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(WorkerStatus::Disconnected)
+    }
+
+    pub fn recent_stderr(&self) -> Vec<String> {
+        self.shared
+            .stderr_tail
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn try_recv(&self) -> Option<IpcMessage> {
@@ -291,11 +377,22 @@ impl IpcClient {
     }
 
     pub fn send(&self, req: Request) {
-        if let Ok(guard) = self.outbox.lock() {
+        if let Ok(guard) = self.shared.outbox.lock() {
             if let Some(ob) = guard.as_ref() {
                 ob.push(req);
             }
         }
+    }
+
+    pub fn apply_worker_config(&self, config: WorkerConfig) {
+        if let Ok(mut guard) = self.shared.latest_config.lock() {
+            *guard = config.clone();
+        }
+        self.send(Request::ApplyWorkerConfig(config));
+    }
+
+    pub fn clear_quarantine(&self, monitor_id: String) {
+        self.send(Request::ClearQuarantine { monitor_id });
     }
 
     pub fn refresh(&self) {
@@ -304,10 +401,44 @@ impl IpcClient {
         });
     }
 
+    pub fn refresh_all(&self) {
+        self.send(Request::RefreshAll);
+    }
+
     pub fn probe_capabilities(&self) {
         self.send(Request::Enumerate {
             include_capabilities: true,
         });
+    }
+
+    /// Restarts the worker if it is currently disconnected (e.g. on manual Refresh,
+    /// `WM_DISPLAYCHANGE`, or `WM_POWERBROADCAST`). Returns `true` if a restart was initiated.
+    pub fn restart_if_disconnected(&self) -> bool {
+        if self.shared.stop_flag.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.status() != WorkerStatus::Disconnected {
+            return false;
+        }
+        if let Ok(mut b) = self.shared.backoff.lock() {
+            b.reset();
+        }
+        default_logger().info(
+            "tt-ipc",
+            "Restarting disconnected monitor worker on user/system recovery trigger",
+        );
+        update_status(
+            &self.shared.status,
+            &self.shared.tx_msg,
+            self.shared.notify_hwnd,
+            if self.shared.use_mock {
+                WorkerStatus::Mock
+            } else {
+                WorkerStatus::Connecting
+            },
+        );
+        spawn_worker_shared(self.shared.clone());
+        true
     }
 
     pub fn set_brightness(&self, id: String, value: u8) {
@@ -338,7 +469,6 @@ impl IpcClient {
         self.send(Request::SetSdrWhiteLevel { id, percent });
     }
 
-    #[allow(dead_code)]
     pub fn set_gamma_brightness(&self, id: String, percent: u8) {
         self.send(Request::SetGammaBrightness { id, percent });
     }
@@ -348,112 +478,159 @@ impl IpcClient {
     }
 
     pub fn shutdown(&self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
+        self.shared.stop_flag.store(true, Ordering::SeqCst);
         self.send(Request::Shutdown);
-        if let Ok(mut guard) = self.outbox.lock() {
+        if let Ok(mut guard) = self.shared.outbox.lock() {
             if let Some(ob) = guard.take() {
                 ob.close();
             }
         }
-        if let Ok(mut child_guard) = self.child.lock() {
+        if let Ok(mut child_guard) = self.shared.child.lock() {
             if let Some(mut child) = child_guard.take() {
                 for _ in 0..10 {
                     if let Ok(Some(_)) = child.try_wait() {
-                        self.worker_pid.store(0, Ordering::Relaxed);
+                        self.shared.worker_pid.store(0, Ordering::Relaxed);
                         return;
                     }
-                    thread::sleep(std::time::Duration::from_millis(20));
+                    thread::sleep(Duration::from_millis(20));
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                self.worker_pid.store(0, Ordering::Relaxed);
+                self.shared.worker_pid.store(0, Ordering::Relaxed);
             }
         }
     }
+}
 
-    fn spawn_worker(&self, use_mock: bool, tx_msg: Sender<IpcMessage>) {
-        let exe_path = find_worker_exe();
-        let notify_hwnd_val = self.notify_hwnd;
+impl Drop for IpcClient {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
 
-        let spawn_result = exe_path.and_then(|path| {
-            let mut cmd = Command::new(path);
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW);
-            if use_mock {
-                cmd.arg("--mock");
-            } else {
-                cmd.arg("--worker");
-            }
-            cmd.spawn().ok()
-        });
+fn spawn_worker_shared(shared: WorkerShared) {
+    let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let exe_path = find_worker_exe();
+    let notify_hwnd_val = shared.notify_hwnd;
+    let use_mock = shared.use_mock;
 
-        let Some(mut child) = spawn_result else {
-            let fallback_status = if use_mock {
-                WorkerStatus::Mock
-            } else {
-                WorkerStatus::Disconnected
-            };
-            self.set_status(&tx_msg, notify_hwnd_val, fallback_status);
-            let _ = tx_msg.send(IpcMessage::Monitors(MonitorInfo::mock_monitors()));
+    // Clean up any prior child handle before spawning a replacement.
+    if let Ok(mut child_guard) = shared.child.lock() {
+        if let Some(mut prev) = child_guard.take() {
+            let _ = prev.try_wait();
+        }
+    }
+
+    let spawn_result = exe_path.as_ref().and_then(|path| {
+        let mut cmd = Command::new(path);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        if use_mock {
+            cmd.arg("--mock");
+        } else {
+            cmd.arg("--worker");
+        }
+        cmd.spawn().ok()
+    });
+
+    let Some(mut child) = spawn_result else {
+        let reason = match exe_path {
+            Some(path) => format!("failed to spawn monitor worker at {}", path.display()),
+            None => "could not locate tt-monitor.exe next to twinkle-tray-rs.exe".to_string(),
+        };
+        default_logger().error("tt-ipc", &reason);
+
+        if use_mock {
+            update_status(
+                &shared.status,
+                &shared.tx_msg,
+                notify_hwnd_val,
+                WorkerStatus::Mock,
+            );
+            let _ = shared
+                .tx_msg
+                .send(IpcMessage::Monitors(MonitorInfo::mock_monitors()));
             post_ipc_wakeup(notify_hwnd_val);
-            return;
-        };
-
-        self.worker_pid.store(child.id(), Ordering::Relaxed);
-        let Some(mut stdin) = child.stdin.take() else {
-            self.set_status(&tx_msg, notify_hwnd_val, WorkerStatus::Disconnected);
-            return;
-        };
-        let Some(stdout) = child.stdout.take() else {
-            self.set_status(&tx_msg, notify_hwnd_val, WorkerStatus::Disconnected);
-            return;
-        };
-
-        if let Ok(mut guard) = self.child.lock() {
-            *guard = Some(child);
+        } else {
+            update_status(
+                &shared.status,
+                &shared.tx_msg,
+                notify_hwnd_val,
+                WorkerStatus::Disconnected,
+            );
+            let _ = shared.tx_msg.send(IpcMessage::Error {
+                code: "worker_spawn_failed".to_string(),
+                message: "Display control worker could not be started.".to_string(),
+                monitor_id: None,
+            });
+            post_ipc_wakeup(notify_hwnd_val);
         }
+        return;
+    };
 
-        let outbox = Arc::new(SharedOutbox::new());
-        if let Ok(mut guard) = self.outbox.lock() {
-            *guard = Some(outbox.clone());
+    let pid = child.id();
+    shared.worker_pid.store(pid, Ordering::Relaxed);
+    default_logger().info(
+        "tt-ipc",
+        &format!("Spawned tt-monitor worker pid={pid} mock={use_mock} gen={generation}"),
+    );
+
+    let Some(mut stdin) = child.stdin.take() else {
+        default_logger().error("tt-ipc", "Worker stdin pipe unavailable");
+        update_status(
+            &shared.status,
+            &shared.tx_msg,
+            notify_hwnd_val,
+            WorkerStatus::Disconnected,
+        );
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        default_logger().error("tt-ipc", "Worker stdout pipe unavailable");
+        update_status(
+            &shared.status,
+            &shared.tx_msg,
+            notify_hwnd_val,
+            WorkerStatus::Disconnected,
+        );
+        return;
+    };
+    let stderr_opt = child.stderr.take();
+
+    if let Ok(mut guard) = shared.child.lock() {
+        *guard = Some(child);
+    }
+
+    let outbox = Arc::new(SharedOutbox::new());
+    if let Ok(mut guard) = shared.outbox.lock() {
+        if let Some(prev_ob) = guard.replace(outbox.clone()) {
+            prev_ob.close();
         }
+    }
 
-        // Fast startup enumeration first so brightness sliders are live immediately.
-        outbox.push(Request::Enumerate {
-            include_capabilities: false,
-        });
+    // Queue ApplyWorkerConfig ahead of the first Enumerate on every launch and restart.
+    let initial_cfg = shared
+        .latest_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    outbox.push(Request::ApplyWorkerConfig(initial_cfg));
+    outbox.push(Request::Enumerate {
+        include_capabilities: false,
+    });
 
-        let stop_writer = self.stop_flag.clone();
-        let outbox_writer = outbox.clone();
+    // Dedicated stderr reader thread (deadlock-free) writing to rotating log + bounded ring buffer.
+    if let Some(stderr) = stderr_opt {
+        let stderr_tail = shared.stderr_tail.clone();
+        let stop_err = shared.stop_flag.clone();
         thread::Builder::new()
-            .name("tt-ipc-tx".into())
+            .name("tt-ipc-err".into())
             .spawn(move || {
-                while let Some(req) = outbox_writer.pop_blocking(&stop_writer) {
-                    if let Ok(line) = encode_json_line(&req) {
-                        if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
-                            break;
-                        }
-                    }
-                    if matches!(req, Request::Shutdown) {
-                        break;
-                    }
-                }
-            })
-            .ok();
-
-        let status_arc = self.status.clone();
-        let pid_arc = self.worker_pid.clone();
-        let stop_reader = self.stop_flag.clone();
-        let outbox_reader = outbox.clone();
-        thread::Builder::new()
-            .name("tt-ipc-rx".into())
-            .spawn(move || {
-                let reader = BufReader::new(stdout);
-                let mut got_monitors = false;
+                let reader = BufReader::new(stderr);
                 for line in reader.lines() {
-                    if stop_reader.load(Ordering::Relaxed) {
+                    if stop_err.load(Ordering::Relaxed) {
                         break;
                     }
                     let Ok(line) = line else {
@@ -463,104 +640,260 @@ impl IpcClient {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Ok(resp) = decode_json_line::<Response>(trimmed) {
-                        match resp {
-                            Response::Ready => {
-                                let new_status = if use_mock {
-                                    WorkerStatus::Mock
-                                } else {
-                                    WorkerStatus::Live
-                                };
-                                update_status(&status_arc, &tx_msg, notify_hwnd_val, new_status);
-                            }
-                            Response::Pong => {}
-                            Response::Monitors(monitors) => {
-                                got_monitors = true;
-                                let new_status = if use_mock {
-                                    WorkerStatus::Mock
-                                } else {
-                                    WorkerStatus::Live
-                                };
-                                update_status(&status_arc, &tx_msg, notify_hwnd_val, new_status);
-                                let _ = tx_msg.send(IpcMessage::Monitors(monitors));
-                                post_ipc_wakeup(notify_hwnd_val);
-                            }
-                            Response::BrightnessUpdated { id, value, raw } => {
-                                outbox_reader.ack_in_flight(Some(&id));
-                                let _ =
-                                    tx_msg.send(IpcMessage::BrightnessUpdated { id, value, raw });
-                                post_ipc_wakeup(notify_hwnd_val);
-                            }
-                            Response::FeatureUpdated {
-                                id,
-                                code,
-                                value,
-                                max,
-                            } => {
-                                outbox_reader.ack_in_flight(Some(&id));
-                                let _ = tx_msg.send(IpcMessage::FeatureUpdated {
-                                    id,
-                                    code,
-                                    value,
-                                    max,
-                                });
-                                post_ipc_wakeup(notify_hwnd_val);
-                            }
-                            Response::InputsDiscovered {
-                                id,
-                                inputs,
-                                current,
-                            } => {
-                                let _ = tx_msg.send(IpcMessage::InputsDiscovered {
-                                    id,
-                                    inputs,
-                                    current,
-                                });
-                                post_ipc_wakeup(notify_hwnd_val);
-                            }
-                            Response::Error {
-                                code: _,
-                                message,
-                                monitor_id,
-                            } => {
-                                outbox_reader.ack_in_flight(monitor_id.as_deref());
-                                let _ = tx_msg.send(IpcMessage::Error(message));
-                                post_ipc_wakeup(notify_hwnd_val);
-                            }
+                    default_logger().warn("tt-monitor-stderr", trimmed);
+                    if let Ok(mut tail) = stderr_tail.lock() {
+                        if tail.len() >= STDERR_TAIL_LIMIT {
+                            tail.pop_front();
                         }
-                    }
-                }
-                outbox_reader.ack_in_flight(None);
-                pid_arc.store(0, Ordering::Relaxed);
-                if !stop_reader.load(Ordering::Relaxed) {
-                    update_status(
-                        &status_arc,
-                        &tx_msg,
-                        notify_hwnd_val,
-                        if use_mock {
-                            WorkerStatus::Mock
-                        } else {
-                            WorkerStatus::Disconnected
-                        },
-                    );
-                    if !got_monitors {
-                        let _ = tx_msg.send(IpcMessage::Monitors(MonitorInfo::mock_monitors()));
-                        post_ipc_wakeup(notify_hwnd_val);
+                        tail.push_back(trimmed.to_string());
                     }
                 }
             })
             .ok();
     }
 
-    fn set_status(&self, tx_msg: &Sender<IpcMessage>, hwnd_val: isize, new_status: WorkerStatus) {
-        update_status(&self.status, tx_msg, hwnd_val, new_status);
-    }
-}
+    let stop_writer = shared.stop_flag.clone();
+    let outbox_writer = outbox.clone();
+    thread::Builder::new()
+        .name("tt-ipc-tx".into())
+        .spawn(move || {
+            while let Some(req) = outbox_writer.pop_blocking(&stop_writer) {
+                if let Ok(line) = encode_json_line(&req) {
+                    if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
+                        break;
+                    }
+                }
+                if matches!(req, Request::Shutdown) {
+                    break;
+                }
+            }
+        })
+        .ok();
 
-impl Drop for IpcClient {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
+    let rx_shared = shared.clone();
+    let outbox_reader = outbox.clone();
+    thread::Builder::new()
+        .name("tt-ipc-rx".into())
+        .spawn(move || {
+            let reader = BufReader::new(stdout);
+            let mut got_monitors = false;
+            for line in reader.lines() {
+                if rx_shared.stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(line) = line else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match decode_json_line::<WorkerMessage>(trimmed) {
+                    Ok(WorkerMessage::Response(resp)) => match resp {
+                        Response::Ready => {
+                            let new_status = if use_mock {
+                                WorkerStatus::Mock
+                            } else {
+                                WorkerStatus::Live
+                            };
+                            update_status(
+                                &rx_shared.status,
+                                &rx_shared.tx_msg,
+                                notify_hwnd_val,
+                                new_status,
+                            );
+                        }
+                        Response::Pong => {}
+                        Response::Monitors(monitors) => {
+                            got_monitors = true;
+                            let new_status = if use_mock {
+                                WorkerStatus::Mock
+                            } else {
+                                WorkerStatus::Live
+                            };
+                            update_status(
+                                &rx_shared.status,
+                                &rx_shared.tx_msg,
+                                notify_hwnd_val,
+                                new_status,
+                            );
+                            let _ = rx_shared.tx_msg.send(IpcMessage::Monitors(monitors));
+                            post_ipc_wakeup(notify_hwnd_val);
+                        }
+                        Response::BrightnessUpdated { id, value, raw } => {
+                            outbox_reader.ack_in_flight(Some(&id));
+                            let _ = rx_shared
+                                .tx_msg
+                                .send(IpcMessage::BrightnessUpdated { id, value, raw });
+                            post_ipc_wakeup(notify_hwnd_val);
+                        }
+                        Response::FeatureUpdated {
+                            id,
+                            code,
+                            value,
+                            max,
+                        } => {
+                            outbox_reader.ack_in_flight(Some(&id));
+                            let _ = rx_shared.tx_msg.send(IpcMessage::FeatureUpdated {
+                                id,
+                                code,
+                                value,
+                                max,
+                            });
+                            post_ipc_wakeup(notify_hwnd_val);
+                        }
+                        Response::InputsDiscovered {
+                            id,
+                            inputs,
+                            current,
+                        } => {
+                            let _ = rx_shared.tx_msg.send(IpcMessage::InputsDiscovered {
+                                id,
+                                inputs,
+                                current,
+                            });
+                            post_ipc_wakeup(notify_hwnd_val);
+                        }
+                        Response::Error {
+                            code,
+                            message,
+                            monitor_id,
+                        } => {
+                            outbox_reader.ack_in_flight(monitor_id.as_deref());
+                            default_logger().warn(
+                                "tt-ipc",
+                                &format!(
+                                    "Worker error code={code} monitor={:?}: {message}",
+                                    monitor_id
+                                ),
+                            );
+                            let _ = rx_shared.tx_msg.send(IpcMessage::Error {
+                                code,
+                                message,
+                                monitor_id,
+                            });
+                            post_ipc_wakeup(notify_hwnd_val);
+                        }
+                    },
+                    Ok(WorkerMessage::Event(ev)) => match ev {
+                        Event::WorkerWarning { message } => {
+                            default_logger().warn("tt-ipc", &format!("Worker warning: {message}"));
+                            let _ = rx_shared
+                                .tx_msg
+                                .send(IpcMessage::WorkerWarning { message });
+                            post_ipc_wakeup(notify_hwnd_val);
+                        }
+                        Event::DisplayChanged => {
+                            outbox_reader.push(Request::Enumerate {
+                                include_capabilities: false,
+                            });
+                        }
+                        Event::MonitorUpdated(_) => {}
+                    },
+                    Err(err) => {
+                        default_logger().warn(
+                            "tt-ipc",
+                            &format!("Failed to decode worker stdout line: {err}"),
+                        );
+                    }
+                }
+            }
+
+            outbox_reader.ack_in_flight(None);
+            outbox_reader.close();
+            rx_shared.worker_pid.store(0, Ordering::Relaxed);
+
+            if rx_shared.stop_flag.load(Ordering::Relaxed)
+                || rx_shared.generation.load(Ordering::SeqCst) != generation
+            {
+                return;
+            }
+
+            default_logger().warn(
+                "tt-ipc",
+                &format!(
+                    "Monitor worker exited unexpectedly (gen={generation}, got_monitors={got_monitors})"
+                ),
+            );
+
+            if use_mock {
+                update_status(
+                    &rx_shared.status,
+                    &rx_shared.tx_msg,
+                    notify_hwnd_val,
+                    WorkerStatus::Mock,
+                );
+                if !got_monitors {
+                    let _ = rx_shared
+                        .tx_msg
+                        .send(IpcMessage::Monitors(MonitorInfo::mock_monitors()));
+                    post_ipc_wakeup(notify_hwnd_val);
+                }
+                return;
+            }
+
+            // Live mode: NEVER inject mock monitors on crash/exit. Attempt bounded auto-restart.
+            let next_delay = rx_shared
+                .backoff
+                .lock()
+                .ok()
+                .and_then(|mut b| b.next_delay(Instant::now()));
+
+            if let Some(delay) = next_delay {
+                default_logger().info(
+                    "tt-ipc",
+                    &format!("Scheduling automatic worker restart in {}s", delay.as_secs()),
+                );
+                update_status(
+                    &rx_shared.status,
+                    &rx_shared.tx_msg,
+                    notify_hwnd_val,
+                    WorkerStatus::Connecting,
+                );
+                let _ = rx_shared.tx_msg.send(IpcMessage::WorkerWarning {
+                    message: format!(
+                        "Display control worker exited unexpectedly. Reconnecting in {}s...",
+                        delay.as_secs()
+                    ),
+                });
+                post_ipc_wakeup(notify_hwnd_val);
+
+                let deadline = Instant::now() + delay;
+                while Instant::now() < deadline {
+                    if rx_shared.stop_flag.load(Ordering::Relaxed)
+                        || rx_shared.generation.load(Ordering::SeqCst) != generation
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+
+                if !rx_shared.stop_flag.load(Ordering::Relaxed)
+                    && rx_shared.generation.load(Ordering::SeqCst) == generation
+                {
+                    spawn_worker_shared(rx_shared);
+                }
+            } else {
+                default_logger().error(
+                    "tt-ipc",
+                    "Automatic worker restart budget exhausted; staying disconnected until manual recovery",
+                );
+                update_status(
+                    &rx_shared.status,
+                    &rx_shared.tx_msg,
+                    notify_hwnd_val,
+                    WorkerStatus::Disconnected,
+                );
+                let _ = rx_shared.tx_msg.send(IpcMessage::Error {
+                    code: "worker_disconnected".to_string(),
+                    message: "Display control is offline after repeated worker exits. Click Retry to reconnect."
+                        .to_string(),
+                    monitor_id: None,
+                });
+                post_ipc_wakeup(notify_hwnd_val);
+            }
+        })
+        .ok();
 }
 
 fn update_status(
@@ -587,7 +920,7 @@ fn post_ipc_wakeup(hwnd_val: isize) {
     }
 }
 
-fn find_worker_exe() -> Option<PathBuf> {
+pub fn find_worker_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let candidate = dir.join("tt-monitor.exe");
@@ -712,5 +1045,64 @@ mod tests {
         // Shutdown bypasses in-flight backpressure immediately.
         q.push(Request::Shutdown);
         assert!(matches!(q.pop(now), Some(Request::Shutdown)));
+    }
+
+    #[test]
+    fn apply_worker_config_precedes_enumerate_and_coalesces_updates() {
+        let mut q = PendingQueue::default();
+        let now = Instant::now();
+        let cfg1 = WorkerConfig {
+            ddc_power_off_value: 4,
+            hide_closed_lid: false,
+            ..WorkerConfig::default()
+        };
+        let cfg2 = WorkerConfig {
+            ddc_power_off_value: 3,
+            hide_closed_lid: true,
+            ..WorkerConfig::default()
+        };
+        q.push(Request::ApplyWorkerConfig(cfg1));
+        q.push(Request::Enumerate {
+            include_capabilities: false,
+        });
+        // Rapid second ApplyWorkerConfig must coalesce into the slot ahead of Enumerate.
+        q.push(Request::ApplyWorkerConfig(cfg2.clone()));
+
+        assert_eq!(q.pop(now), Some(Request::ApplyWorkerConfig(cfg2)));
+        assert_eq!(
+            q.pop(now),
+            Some(Request::Enumerate {
+                include_capabilities: false
+            })
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn restart_backoff_enforces_exponential_delays_and_60s_cap() {
+        let mut b = RestartBackoff::default();
+        let t0 = Instant::now();
+        assert_eq!(b.next_delay(t0), Some(Duration::from_secs(1)));
+        assert_eq!(
+            b.next_delay(t0 + Duration::from_secs(2)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            b.next_delay(t0 + Duration::from_secs(5)),
+            Some(Duration::from_secs(4))
+        );
+        // 4th attempt within 60s window is rejected.
+        assert_eq!(b.next_delay(t0 + Duration::from_secs(10)), None);
+        // After the 60s window expires, retries are allowed again.
+        assert_eq!(
+            b.next_delay(t0 + Duration::from_secs(61)),
+            Some(Duration::from_secs(4))
+        );
+        // Manual reset restores full budget immediately.
+        b.reset();
+        assert_eq!(
+            b.next_delay(t0 + Duration::from_secs(62)),
+            Some(Duration::from_secs(1))
+        );
     }
 }

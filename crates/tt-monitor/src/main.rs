@@ -10,7 +10,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use backend::{MockBackend, MonitorBackend};
-use tt_core::{decode_json_line, encode_json_line, Request, Response};
+use tt_core::{
+    decode_json_line, default_logger, encode_json_line, DdcQuarantine, DdcSentinel, Event, Request,
+    Response,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliMode {
@@ -38,29 +41,57 @@ fn parse_args() -> CliOptions {
     CliOptions { mode, mock }
 }
 
-fn build_backend(mock: bool) -> Arc<dyn MonitorBackend> {
+/// Inspects `sentinel` on startup; if a previous run crashed during DDC/CI I/O,
+/// quarantines the recorded `monitor_id`, clears the sentinel file, logs the event,
+/// and returns an `Event::WorkerWarning` for stdout IPC.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn process_startup_sentinel(
+    sentinel: &DdcSentinel,
+    quarantine: &DdcQuarantine,
+    backend: &dyn MonitorBackend,
+) -> Option<Event> {
+    let prev = sentinel.was_previous_run_unstable()?;
+    let _ = quarantine.add(&prev.monitor_id, &prev.operation);
+    backend.quarantine_monitor(&prev.monitor_id);
+    let _ = sentinel.clear();
+    let msg = format!(
+        "Display '{}' was quarantined after an unexpected DDC/CI exit during '{}'. You can re-enable DDC/CI from the tray panel.",
+        prev.monitor_id, prev.operation
+    );
+    default_logger().warn("tt-monitor", &msg);
+    eprintln!("tt-monitor: {msg}");
+    Some(Event::WorkerWarning { message: msg })
+}
+
+fn build_backend(mock: bool) -> (Arc<dyn MonitorBackend>, Vec<Event>) {
     if mock {
-        return Arc::new(MockBackend::new());
+        return (Arc::new(MockBackend::new()), Vec::new());
     }
     #[cfg(windows)]
     {
         let wb = win_display::WindowsBackend::new();
-        if let Some(prev) = wb.check_previous_sentinel() {
-            eprintln!(
-                "tt-monitor: previous run exited unexpectedly during '{}' on '{}'",
-                prev.operation, prev.monitor_id
-            );
+        let mut events = Vec::new();
+        if let Some(ev) = process_startup_sentinel(wb.sentinel(), wb.quarantine(), &wb) {
+            events.push(ev);
         }
-        Arc::new(wb)
+        (Arc::new(wb), events)
     }
     #[cfg(not(windows))]
     {
-        Arc::new(MockBackend::new())
+        (Arc::new(MockBackend::new()), Vec::new())
     }
 }
 
 fn write_response_locked<W: Write>(out: &Mutex<W>, resp: &Response) -> io::Result<()> {
     let line = encode_json_line(resp).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut guard = out.lock().unwrap_or_else(|p| p.into_inner());
+    guard.write_all(line.as_bytes())?;
+    guard.flush()
+}
+
+fn write_event_locked<W: Write>(out: &Mutex<W>, event: &Event) -> io::Result<()> {
+    let line =
+        encode_json_line(event).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut guard = out.lock().unwrap_or_else(|p| p.into_inner());
     guard.write_all(line.as_bytes())?;
     guard.flush()
@@ -77,6 +108,14 @@ fn err_resp(err: backend::BackendError, monitor_id: Option<String>) -> Response 
 fn handle_request(backend: &dyn MonitorBackend, req: Request) -> (Response, bool) {
     match req {
         Request::Ping => (Response::Pong, false),
+        Request::ApplyWorkerConfig(config) => {
+            backend.apply_config(config);
+            (Response::Pong, false)
+        }
+        Request::ClearQuarantine { monitor_id } => {
+            backend.clear_quarantine(&monitor_id);
+            (Response::Monitors(backend.refresh_all()), false)
+        }
         Request::Enumerate {
             include_capabilities,
         } => (
@@ -396,17 +435,35 @@ fn request_monitor_id(req: &Request) -> Option<&str> {
         | Request::SetGammaBrightness { id, .. }
         | Request::SetVcpFeature { id, .. }
         | Request::GetVcpFeature { id, .. } => Some(id.as_str()),
-        Request::Ping | Request::Enumerate { .. } | Request::RefreshAll | Request::Shutdown => None,
+        Request::Ping
+        | Request::ApplyWorkerConfig(_)
+        | Request::ClearQuarantine { .. }
+        | Request::Enumerate { .. }
+        | Request::RefreshAll
+        | Request::Shutdown => None,
     }
 }
 
+#[cfg(test)]
 fn run_worker_with_io<R: BufRead, W: Write + Send + 'static>(
     backend: Arc<dyn MonitorBackend>,
     reader: R,
     writer: W,
 ) -> io::Result<()> {
+    run_worker_with_io_and_events(backend, reader, writer, Vec::new())
+}
+
+fn run_worker_with_io_and_events<R: BufRead, W: Write + Send + 'static>(
+    backend: Arc<dyn MonitorBackend>,
+    reader: R,
+    writer: W,
+    startup_events: Vec<Event>,
+) -> io::Result<()> {
     let out = Arc::new(Mutex::new(writer));
     write_response_locked(&out, &Response::Ready)?;
+    for ev in &startup_events {
+        write_event_locked(&out, ev)?;
+    }
 
     let (enum_tx, enum_rx) = mpsc::channel::<EnumJob>();
     let enum_backend = backend.clone();
@@ -459,6 +516,14 @@ fn run_worker_with_io<R: BufRead, W: Write + Send + 'static>(
             Request::Ping => {
                 write_response_locked(&out, &Response::Pong)?;
             }
+            Request::ApplyWorkerConfig(config) => {
+                backend.apply_config(config);
+                write_response_locked(&out, &Response::Pong)?;
+            }
+            Request::ClearQuarantine { monitor_id } => {
+                backend.clear_quarantine(&monitor_id);
+                let _ = enum_tx.send(EnumJob::RefreshAll);
+            }
             Request::Enumerate {
                 include_capabilities,
             } => {
@@ -504,17 +569,17 @@ fn run_worker_with_io<R: BufRead, W: Write + Send + 'static>(
     Ok(())
 }
 
-fn run_worker(backend: Arc<dyn MonitorBackend>) -> io::Result<()> {
+fn run_worker(backend: Arc<dyn MonitorBackend>, startup_events: Vec<Event>) -> io::Result<()> {
     let stdin = io::stdin().lock();
-    run_worker_with_io(backend, stdin, io::stdout())
+    run_worker_with_io_and_events(backend, stdin, io::stdout(), startup_events)
 }
 
 fn main() -> io::Result<()> {
     let opts = parse_args();
-    let backend = build_backend(opts.mock);
+    let (backend, startup_events) = build_backend(opts.mock);
     match opts.mode {
         CliMode::Probe => run_probe(backend.as_ref()),
-        CliMode::Worker => run_worker(backend),
+        CliMode::Worker => run_worker(backend, startup_events),
     }
 }
 
@@ -1165,5 +1230,148 @@ mod tests {
         let min20 = win_display::build_gamma_ramp(20);
         assert_eq!(floored, min20);
         assert_eq!(min20[0][255], (255.0f32 * 257.0 * 0.2).round() as u16);
+    }
+
+    #[test]
+    fn worker_config_disabled_ddc_vcp_override_power_off_and_closed_lid() {
+        let backend = MockBackend::new();
+        let initial = backend.enumerate(false);
+        assert_eq!(initial.len(), 2);
+        let ddc_mon = initial
+            .iter()
+            .find(|m| !m.is_internal)
+            .expect("mock has external DDC monitor")
+            .clone();
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(ddc_mon.key.clone(), 0x13);
+
+        let cfg = tt_core::WorkerConfig {
+            disabled_ddc_displays: vec![ddc_mon.key.clone()],
+            user_vcp_overrides: overrides,
+            ddc_power_off_value: 4,
+            hide_closed_lid: true,
+            lid_closed: true,
+        };
+        backend.apply_config(cfg);
+
+        let after = backend.enumerate(false);
+        // Internal laptop display should be hidden when hide_closed_lid && lid_closed.
+        assert!(after.iter().all(|m| !m.is_internal));
+
+        // Disabled DDC monitor should be marked disabled and reject DDC writes,
+        // while still allowing SDR white level and gamma brightness.
+        let disabled_mon = after.iter().find(|m| m.id == ddc_mon.id).unwrap();
+        assert!(disabled_mon.disabled);
+        assert!(backend.set_brightness(&ddc_mon.id, 42).is_err());
+        assert!(backend.set_vcp_feature(&ddc_mon.id, 0x12, 50).is_err());
+        assert!(backend.set_sdr_white_level(&ddc_mon.id, 60).is_ok());
+        assert!(backend.set_gamma_brightness(&ddc_mon.id, 70).is_ok());
+
+        // Re-enable DDC with VCP override 0x13 and power-off value 4.
+        let mut overrides2 = BTreeMap::new();
+        overrides2.insert(ddc_mon.key.clone(), 0x13);
+        backend.apply_config(tt_core::WorkerConfig {
+            disabled_ddc_displays: Vec::new(),
+            user_vcp_overrides: overrides2,
+            ddc_power_off_value: 4,
+            hide_closed_lid: false,
+            lid_closed: false,
+        });
+        let reenabled = backend.enumerate(false);
+        assert_eq!(reenabled.len(), 2);
+        let m_after = reenabled.iter().find(|m| m.id == ddc_mon.id).unwrap();
+        assert!(!m_after.disabled);
+        assert_eq!(m_after.brightness_vcp_code, Some(0x13));
+        assert!(backend.set_brightness(&ddc_mon.id, 55).is_ok());
+        assert_eq!(backend.set_power(&ddc_mon.id, false).unwrap(), 4);
+    }
+
+    #[test]
+    fn startup_sentinel_quarantines_monitor_emits_warning_and_clear_quarantine_restores() {
+        let dir = std::env::temp_dir().join(format!(
+            "tt_monitor_quarantine_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel = DdcSentinel::new(dir.join("ddc-unstable.json"));
+        let quarantine = DdcQuarantine::new(dir.join("ddc-quarantine.json"));
+        let backend = Arc::new(MockBackend::new());
+        let all = backend.enumerate(false);
+        let target_mon = all
+            .iter()
+            .find(|m| !m.is_internal)
+            .expect("external DDC monitor")
+            .clone();
+        let healthy_mon = all
+            .iter()
+            .find(|m| m.is_internal)
+            .expect("internal monitor")
+            .clone();
+        let target_id = target_mon.id.clone();
+        let target_key = target_mon.key.clone();
+
+        // Simulate a crash left over from the previous run.
+        sentinel.begin(&target_id, "set_vcp").unwrap();
+        assert!(sentinel.was_previous_run_unstable().is_some());
+
+        let startup_event = process_startup_sentinel(&sentinel, &quarantine, backend.as_ref());
+        assert!(startup_event.is_some());
+        assert!(sentinel.was_previous_run_unstable().is_none());
+        assert!(quarantine.contains(&target_id, &target_key));
+        assert!(backend.is_quarantined(&target_id, &target_key));
+
+        // Quarantined monitor rejects DDC writes while other monitors stay healthy.
+        assert!(backend.set_brightness(&target_id, 50).is_err());
+        assert!(backend.set_brightness(&healthy_mon.id, 65).is_ok());
+
+        // Stream startup warning and ClearQuarantine through the JSON-line worker loop.
+        let (resp_tx, resp_rx) = mpsc::channel::<String>();
+        let writer = ChannelWriter {
+            tx: resp_tx,
+            buf: String::new(),
+        };
+        let input = format!(
+            "{}{}",
+            encode_json_line(&Request::ClearQuarantine {
+                monitor_id: target_id.clone()
+            })
+            .unwrap(),
+            encode_json_line(&Request::Shutdown).unwrap()
+        );
+        run_worker_with_io_and_events(
+            backend.clone(),
+            io::Cursor::new(input.into_bytes()),
+            writer,
+            startup_event.into_iter().collect(),
+        )
+        .unwrap();
+
+        let msgs: Vec<tt_core::WorkerMessage> = resp_rx
+            .try_iter()
+            .map(|l| decode_json_line(&l).unwrap())
+            .collect();
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            tt_core::WorkerMessage::Event(Event::WorkerWarning { .. })
+        )));
+        assert!(!backend.is_quarantined(&target_id, &target_key));
+        assert!(backend.set_brightness(&target_id, 50).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_all_clears_cache_and_repopulates() {
+        let backend = MockBackend::new();
+        let _ = backend.enumerate(false);
+        assert_eq!(backend.cached_monitor_count(), 2);
+        let refreshed = backend.refresh_all();
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(backend.cached_monitor_count(), 2);
     }
 }

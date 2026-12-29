@@ -184,6 +184,7 @@ unsafe fn render_panel_inner(
             active_slider: None,
             backdrop_transparent: false,
             rounded_clip: true,
+            banner: None,
             strings: &strings,
         };
         draw_brightness_panel(rt, &res, &palette, &state, &layout);
@@ -244,6 +245,7 @@ unsafe fn render_settings_inner(
                     progress: None,
                     action_enabled: true,
                 },
+                report_status: None,
                 strings: &strings,
             };
             draw_settings_window(
