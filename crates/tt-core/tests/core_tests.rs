@@ -923,3 +923,163 @@ fn settings_new_scheduling_fields_default_on_legacy_json() {
         tt_core::AutomationPriority::LightSensorWithScheduleFallback
     );
 }
+
+#[test]
+fn display_order_sorting_fallback_unknown_and_duplicates() {
+    let mk = |id: &str, key: &str| MonitorInfo {
+        id: id.to_string(),
+        key: key.to_string(),
+        name: key.to_string(),
+        ..MonitorInfo::default()
+    };
+
+    let mut monitors = vec![
+        mk("ID_A", "KEY_A"),
+        mk("ID_B", "KEY_B"),
+        mk("ID_UNKNOWN_1", "KEY_UNKNOWN_1"),
+        mk("ID_C", "KEY_C"),
+        mk("ID_UNKNOWN_2", "KEY_UNKNOWN_2"),
+    ];
+
+    // Saved order uses KEY_C, fallback ID_B, duplicate KEY_C, then KEY_A.
+    let order = vec![
+        "KEY_C".to_string(),
+        "ID_B".to_string(),
+        "KEY_C".to_string(),
+        "KEY_A".to_string(),
+    ];
+
+    tt_core::sort_monitors_by_display_order(&mut monitors, &order);
+
+    let ids: Vec<&str> = monitors.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["ID_C", "ID_B", "ID_A", "ID_UNKNOWN_1", "ID_UNKNOWN_2"]
+    );
+}
+
+#[test]
+fn display_order_prefers_key_over_id_and_handles_duplicate_monitor_keys() {
+    let mk = |id: &str, key: &str| MonitorInfo {
+        id: id.to_string(),
+        key: key.to_string(),
+        ..MonitorInfo::default()
+    };
+
+    let mut monitors = vec![
+        mk("ID_1", "SHARED_KEY"),
+        mk("ID_2", "SHARED_KEY"),
+        mk("ID_3", "KEY_3"),
+    ];
+    let order = vec!["KEY_3".to_string(), "SHARED_KEY".to_string()];
+    tt_core::sort_monitors_by_display_order(&mut monitors, &order);
+    let ids: Vec<&str> = monitors.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["ID_3", "ID_1", "ID_2"]);
+
+    // When both ID and key appear in display_order, key takes precedence.
+    let mut monitors2 = vec![mk("ID_A", "KEY_A"), mk("ID_B", "KEY_B")];
+    let order2 = vec!["ID_A".to_string(), "KEY_B".to_string(), "KEY_A".to_string()];
+    tt_core::sort_monitors_by_display_order(&mut monitors2, &order2);
+    let ids2: Vec<&str> = monitors2.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids2, vec!["ID_B", "ID_A"]);
+}
+
+#[test]
+fn update_display_order_preserves_disconnected_monitors() {
+    let mk = |id: &str, key: &str| MonitorInfo {
+        id: id.to_string(),
+        key: key.to_string(),
+        ..MonitorInfo::default()
+    };
+
+    // Previously saved order includes a dock monitor that is currently unplugged.
+    let existing = vec![
+        "KEY_M1".to_string(),
+        "KEY_DOCK".to_string(),
+        "KEY_M2".to_string(),
+        "KEY_DOCK".to_string(), // duplicate entry should be deduplicated
+    ];
+    // User swaps M1 and M2 while DOCK is disconnected, and M3 is newly attached.
+    let connected = vec![
+        mk("ID_M2", "KEY_M2"),
+        mk("ID_M1", "KEY_M1"),
+        mk("ID_M3", "KEY_M3"),
+    ];
+
+    let updated = tt_core::update_display_order_preserving_disconnected(&existing, &connected);
+    assert_eq!(
+        updated,
+        vec![
+            "KEY_M2".to_string(),
+            "KEY_DOCK".to_string(),
+            "KEY_M1".to_string(),
+            "KEY_M3".to_string(),
+        ]
+    );
+
+    // When DOCK reconnects later, sorting restores M2 -> DOCK -> M1 -> M3.
+    let mut reconnected = vec![
+        mk("ID_M3", "KEY_M3"),
+        mk("ID_M1", "KEY_M1"),
+        mk("ID_DOCK", "KEY_DOCK"),
+        mk("ID_M2", "KEY_M2"),
+    ];
+    tt_core::sort_monitors_by_display_order(&mut reconnected, &updated);
+    let keys: Vec<&str> = reconnected.iter().map(|m| m.key.as_str()).collect();
+    assert_eq!(keys, vec!["KEY_M2", "KEY_DOCK", "KEY_M1", "KEY_M3"]);
+}
+
+#[test]
+fn load_settings_checked_first_run_corrupt_backup_collisions_and_write_errors() {
+    let dir = temp_file("checked_settings_dir");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+
+    // 1. Clean first-run defaults on NotFound (no warning, no backup created).
+    let first = tt_core::load_settings_checked(&path);
+    assert_eq!(first.settings, AppSettings::default());
+    assert_eq!(first.status, tt_core::SettingsLoadStatus::DefaultFirstRun);
+    assert!(first.warning_message().is_none());
+    assert!(!first.should_block_overwrite());
+
+    // 2. Partial JSON deserializes cleanly as Loaded.
+    fs::write(&path, r#"{"theme":"dark","scroll_amount":5}"#).unwrap();
+    let partial = tt_core::load_settings_checked(&path);
+    assert_eq!(partial.status, tt_core::SettingsLoadStatus::Loaded);
+    assert_eq!(partial.settings.theme, ThemeMode::Dark);
+    assert_eq!(partial.settings.scroll_amount, 5);
+    assert!(partial.warning_message().is_none());
+
+    // 3. Corrupt JSON creates a timestamped sibling backup and returns defaults + warning.
+    let corrupt_payload_1 = "{broken json payload #1";
+    fs::write(&path, corrupt_payload_1).unwrap();
+    let recovered1 = tt_core::load_settings_checked(&path);
+    assert_eq!(recovered1.settings, AppSettings::default());
+    assert!(!recovered1.should_block_overwrite());
+    assert!(recovered1.warning_message().is_some());
+    let backup1 = match recovered1.status {
+        tt_core::SettingsLoadStatus::RecoveredFromCorrupt { backup_path, .. } => backup_path,
+        other => panic!("expected RecoveredFromCorrupt, got {other:?}"),
+    };
+    assert!(backup1.exists());
+    assert_eq!(fs::read_to_string(&backup1).unwrap(), corrupt_payload_1);
+
+    // 4. Second corrupt load within the same second appends counter suffix and never overwrites backup1.
+    let corrupt_payload_2 = "{broken json payload #2";
+    fs::write(&path, corrupt_payload_2).unwrap();
+    let recovered2 = tt_core::load_settings_checked(&path);
+    let backup2 = match recovered2.status {
+        tt_core::SettingsLoadStatus::RecoveredFromCorrupt { backup_path, .. } => backup_path,
+        other => panic!("expected RecoveredFromCorrupt, got {other:?}"),
+    };
+    assert_ne!(backup1, backup2);
+    assert_eq!(fs::read_to_string(&backup1).unwrap(), corrupt_payload_1);
+    assert_eq!(fs::read_to_string(&backup2).unwrap(), corrupt_payload_2);
+
+    // 5. Write-error propagation: saving to a path where target is an existing directory fails with Err.
+    let dir_target = dir.join("not_a_file");
+    fs::create_dir_all(&dir_target).unwrap();
+    assert!(save_settings(&dir_target, &AppSettings::default()).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

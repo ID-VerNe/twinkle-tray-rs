@@ -19,11 +19,13 @@ use tt_automation::suncalc::{date_to_unix_ms, unix_ms_to_date};
 use tt_core::{
     apply_linked_delta_with_settings, average_tray_brightness, default_logger,
     default_settings_path, format_tray_tooltip, format_utc_timestamp, get_calibrated_value,
-    is_vcp_code_allowed, load_settings_or_default, remap_from_hardware, remap_to_hardware,
+    is_vcp_code_allowed, load_settings_checked, remap_from_hardware, remap_to_hardware,
     resolve_calibration_points, resolve_remap, save_settings, set_monitor_remap,
-    split_extended_minimum, AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode,
-    DdcQuarantine, DdcSentinel, HotkeyBinding, MonitorInfo, OverlayStyle, ScheduleTransitionSpeed,
-    StoragePaths, ThemeMode, WorkerConfig, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+    sort_monitors_by_display_order, split_extended_minimum,
+    update_display_order_preserving_disconnected, AdjustmentTimeRule, AppSettings,
+    AutomationPriority, BackdropMode, DdcQuarantine, DdcSentinel, HotkeyBinding, MonitorInfo,
+    OverlayStyle, ScheduleTransitionSpeed, StoragePaths, ThemeMode, WorkerConfig,
+    EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -82,10 +84,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::ipc::{find_worker_exe, IpcClient, IpcMessage, WorkerStatus, WM_APP_IPC};
 use crate::memory::{current_process_memory, process_memory_by_pid, MemoryStats};
 use crate::renderer::{
-    draw_brightness_panel, draw_overlay, draw_settings_window, BannerSeverity, PanelBanner,
-    PanelHit, PanelLayout, PanelRenderState, PanelStrings, RenderResources, SettingsHit,
-    SettingsLayout, SettingsRenderState, SettingsTab, SliderKind, UpdateViewState,
-    OVERLAY_WIDTH_DIP, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    draw_brightness_panel, draw_overlay, draw_settings_window, overlay_dimensions, BannerSeverity,
+    PanelBanner, PanelHit, PanelLayout, PanelRenderState, PanelStrings, RenderResources,
+    SettingsHit, SettingsLayout, SettingsRenderState, SettingsTab, SliderKind, UpdateViewState,
+    PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{
     apply_dwm_styling, build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark,
@@ -205,7 +207,7 @@ struct AppState {
     expanded_features: HashSet<String>,
 
     panel_hover: PanelHit,
-    panel_active_slider: Option<(usize, SliderKind)>,
+    panel_active_slider: Option<(String, SliderKind)>,
     panel_tracking_mouse: bool,
     last_ipc_send: Instant,
     last_brightness_target: HashMap<String, (Instant, u8)>,
@@ -241,6 +243,10 @@ struct AppState {
     panel_banner: Option<PanelBanner>,
     report_status: Option<String>,
     report_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    settings_load_warning: Option<String>,
+    settings_save_warning: Option<String>,
+    settings_save_blocked: bool,
+    reset_confirm_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,8 +494,14 @@ impl AppState {
         filter_visible_monitor_indices(&self.monitors, &self.settings, self.lid_closed)
     }
 
-    fn visible_to_monitor_index(&self, vis_idx: usize) -> Option<usize> {
-        self.panel_visible_indices().get(vis_idx).copied()
+    fn monitor_index_by_id(&self, id: &str) -> Option<usize> {
+        self.monitors.iter().position(|m| m.id == id)
+    }
+
+    fn active_settings_warning(&self) -> Option<&str> {
+        self.settings_save_warning
+            .as_deref()
+            .or(self.settings_load_warning.as_deref())
     }
 
     fn panel_visible_monitors(&self) -> Vec<MonitorInfo> {
@@ -510,8 +522,25 @@ impl AppState {
         )
     }
 
-    fn save_settings(&self) {
-        let _ = save_settings(&default_settings_path(), &self.settings);
+    fn save_settings(&mut self) {
+        if self.settings_save_blocked {
+            if self.settings_load_warning.is_none() {
+                self.settings_load_warning = Some(
+                    "Auto-save is paused because settings.json could not be safely backed up."
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        match save_settings(&default_settings_path(), &self.settings) {
+            Ok(()) => {
+                self.settings_save_warning = None;
+            }
+            Err(err) => {
+                default_logger().error("tt-app", &format!("failed to save settings.json: {err}"));
+                self.settings_save_warning = Some(format!("Failed to save settings: {err}"));
+            }
+        }
     }
 
     fn render_panel(&mut self) {
@@ -541,13 +570,17 @@ impl AppState {
         };
         unsafe {
             rt.BeginDraw();
+            let active_slider = self
+                .panel_active_slider
+                .as_ref()
+                .map(|(id, kind)| (id.as_str(), *kind));
             let state = PanelRenderState {
                 monitors: &vis_monitors,
                 settings: &self.settings,
                 worker_status: self.worker_status,
                 expanded_features: &self.expanded_features,
-                hovered: self.panel_hover,
-                active_slider: self.panel_active_slider,
+                hovered: &self.panel_hover,
+                active_slider,
                 backdrop_transparent,
                 rounded_clip: self.is_win11 && !backdrop_transparent,
                 banner: self.panel_banner.as_ref(),
@@ -574,16 +607,7 @@ impl AppState {
         };
         let dpi = window_dpi(self.overlay_hwnd);
         let classic = self.settings.overlay_style == OverlayStyle::Classic;
-        let width = if classic {
-            (26.0 + 40.0 * self.monitors.len() as f32).max(110.0)
-        } else {
-            OVERLAY_WIDTH_DIP
-        };
-        let height = if classic {
-            138.0
-        } else {
-            24.0 + (self.monitors.len() as f32 * 28.0)
-        };
+        let (width, height) = overlay_dimensions(self.monitors.len(), classic);
         let rt = match ensure_rt(&mut self.overlay_rt, res, self.overlay_hwnd, dpi) {
             Some(r) => r,
             None => return,
@@ -693,6 +717,8 @@ impl AppState {
                     action_enabled: u_enabled,
                 },
                 report_status: self.report_status.as_deref(),
+                settings_warning: self.active_settings_warning(),
+                reset_confirm_pending: self.reset_confirm_pending,
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
                 draw_settings_window(
@@ -771,16 +797,7 @@ impl AppState {
         let dpi = window_dpi(self.overlay_hwnd);
         let scale = dpi / 96.0;
         let classic = self.settings.overlay_style == OverlayStyle::Classic;
-        let width_dip = if classic {
-            (26.0 + 40.0 * self.monitors.len() as f32).max(110.0)
-        } else {
-            OVERLAY_WIDTH_DIP
-        };
-        let height_dip = if classic {
-            138.0
-        } else {
-            24.0 + self.monitors.len() as f32 * 28.0
-        };
+        let (width_dip, height_dip) = overlay_dimensions(self.monitors.len(), classic);
         let w = (width_dip * scale).round() as i32;
         let h = (height_dip * scale).round() as i32;
         unsafe {
@@ -794,7 +811,8 @@ impl AppState {
             let _ = GetMonitorInfoW(hmon, &mut mi);
             let work = mi.rcWork;
             let gap = (20.0 * scale).round() as i32;
-            let x = work.left + ((work.right - work.left) - w) / 2;
+            let max_x = (work.right - w).max(work.left);
+            let x = (work.left + ((work.right - work.left) - w) / 2).clamp(work.left, max_x);
             let y = work.bottom - h - gap;
             let timeout = self
                 .settings
@@ -882,6 +900,7 @@ impl AppState {
                         }
                         m.brightness = ui;
                     }
+                    sort_monitors_by_display_order(&mut list, &self.settings.display_order);
                     let count_changed = list.len() != self.monitors.len();
                     self.monitors = list;
                     got_monitors = true;
@@ -892,13 +911,12 @@ impl AppState {
                     }
                 }
                 IpcMessage::BrightnessUpdated { id, value, raw } => {
-                    let is_dragging = self
-                        .panel_active_slider
-                        .and_then(|(idx, kind)| (kind == SliderKind::Brightness).then_some(idx))
-                        .and_then(|vis_idx| self.panel_visible_indices().get(vis_idx).copied())
-                        .and_then(|idx| self.monitors.get(idx))
-                        .map(|dm| dm.id == id)
-                        .unwrap_or(false);
+                    let is_dragging =
+                        self.panel_active_slider
+                            .as_ref()
+                            .is_some_and(|(drag_id, kind)| {
+                                *kind == SliderKind::Brightness && drag_id == &id
+                            });
                     let suppress = match self.last_brightness_target.get(&id).copied() {
                         Some((_, target)) if value == target => {
                             self.last_brightness_target.remove(&id);
@@ -1146,8 +1164,11 @@ impl AppState {
         actions
     }
 
-    fn apply_brightness_change(&mut self, index: usize, new_val: u8, force_send: bool) {
+    fn apply_brightness_change(&mut self, monitor_id: &str, new_val: u8, force_send: bool) {
         let clamped = new_val.min(100);
+        let Some(index) = self.monitor_index_by_id(monitor_id) else {
+            return;
+        };
         let Some(current) = self.monitors.get(index) else {
             return;
         };
@@ -1186,8 +1207,11 @@ impl AppState {
         self.render_panel();
     }
 
-    fn apply_contrast_change(&mut self, index: usize, new_val: u8, force_send: bool) {
+    fn apply_contrast_change(&mut self, monitor_id: &str, new_val: u8, force_send: bool) {
         let clamped = new_val.min(100);
+        let Some(index) = self.monitor_index_by_id(monitor_id) else {
+            return;
+        };
         let Some(m) = self.monitors.get_mut(index) else {
             return;
         };
@@ -1209,8 +1233,11 @@ impl AppState {
         self.render_panel();
     }
 
-    fn apply_volume_change(&mut self, index: usize, new_val: u8, force_send: bool) {
+    fn apply_volume_change(&mut self, monitor_id: &str, new_val: u8, force_send: bool) {
         let clamped = new_val.min(100);
+        let Some(index) = self.monitor_index_by_id(monitor_id) else {
+            return;
+        };
         let Some(m) = self.monitors.get_mut(index) else {
             return;
         };
@@ -1232,8 +1259,11 @@ impl AppState {
         self.render_panel();
     }
 
-    fn apply_sdr_change(&mut self, index: usize, new_val: u8, force_send: bool) {
+    fn apply_sdr_change(&mut self, monitor_id: &str, new_val: u8, force_send: bool) {
         let clamped = new_val.min(100);
+        let Some(index) = self.monitor_index_by_id(monitor_id) else {
+            return;
+        };
         let Some(m) = self.monitors.get_mut(index) else {
             return;
         };
@@ -1251,12 +1281,18 @@ impl AppState {
         self.render_panel();
     }
 
-    fn apply_slider_change(&mut self, index: usize, kind: SliderKind, val: u8, force_send: bool) {
+    fn apply_slider_change(
+        &mut self,
+        monitor_id: &str,
+        kind: SliderKind,
+        val: u8,
+        force_send: bool,
+    ) {
         match kind {
-            SliderKind::Brightness => self.apply_brightness_change(index, val, force_send),
-            SliderKind::Contrast => self.apply_contrast_change(index, val, force_send),
-            SliderKind::Volume => self.apply_volume_change(index, val, force_send),
-            SliderKind::Sdr => self.apply_sdr_change(index, val, force_send),
+            SliderKind::Brightness => self.apply_brightness_change(monitor_id, val, force_send),
+            SliderKind::Contrast => self.apply_contrast_change(monitor_id, val, force_send),
+            SliderKind::Volume => self.apply_volume_change(monitor_id, val, force_send),
+            SliderKind::Sdr => self.apply_sdr_change(monitor_id, val, force_send),
         }
     }
 
@@ -2703,7 +2739,13 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         register_class(hinstance, OVERLAY_CLASS, overlay_wnd_proc)?;
         register_class(hinstance, SETTINGS_CLASS, settings_wnd_proc)?;
 
-        let mut settings = load_settings_or_default();
+        let load_res = load_settings_checked(&default_settings_path());
+        let settings_load_warning = load_res.warning_message();
+        let settings_save_blocked = load_res.should_block_overwrite();
+        if let Some(ref warn) = settings_load_warning {
+            default_logger().warn("tt-app", warn);
+        }
+        let mut settings = load_res.settings;
         if opts.mock_mode {
             settings.use_mock_monitors = true;
         }
@@ -2730,6 +2772,13 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         );
 
         let initial_scheduler = TimeScheduler::new(build_scheduler_config(&settings));
+        let initial_monitors = if opts.mock_mode {
+            let mut m = MonitorInfo::mock_monitors();
+            sort_monitors_by_display_order(&mut m, &settings.display_order);
+            m
+        } else {
+            Vec::new()
+        };
         let state = Rc::new(RefCell::new(AppState {
             res: None,
             settings,
@@ -2751,11 +2800,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             } else {
                 WorkerStatus::Connecting
             },
-            monitors: if opts.mock_mode {
-                MonitorInfo::mock_monitors()
-            } else {
-                Vec::new()
-            },
+            monitors: initial_monitors,
             expanded_features: HashSet::new(),
             panel_hover: PanelHit::None,
             panel_active_slider: None,
@@ -2791,6 +2836,10 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             panel_banner: None,
             report_status: None,
             report_rx: None,
+            settings_load_warning,
+            settings_save_warning: None,
+            settings_save_blocked,
+            reset_confirm_pending: false,
         }));
 
         let state_ptr_panel = Rc::into_raw(state.clone());
@@ -3050,9 +3099,9 @@ unsafe extern "system" fn panel_wnd_proc(
                     let _ = TrackMouseEvent(&mut tme);
                     s.panel_tracking_mouse = true;
                 }
-                if let Some((vis_idx, kind)) = s.panel_active_slider {
+                if let Some((monitor_id, kind)) = s.panel_active_slider.clone() {
                     let layout = s.panel_layout();
-                    if let Some(row) = layout.rows.get(vis_idx) {
+                    if let Some(row) = layout.row_by_id(&monitor_id) {
                         let rect_opt = match kind {
                             SliderKind::Brightness => Some(row.brightness_slider),
                             SliderKind::Contrast => row.contrast_slider,
@@ -3061,10 +3110,13 @@ unsafe extern "system" fn panel_wnd_proc(
                         };
                         if let Some(sr) = rect_opt {
                             let val = sr.value_from_x(x);
-                            if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
-                                s.apply_slider_change(mon_idx, kind, val, false);
-                            }
+                            s.apply_slider_change(&monitor_id, kind, val, false);
                         }
+                    } else {
+                        // Target monitor disconnected or was hidden mid-drag: end cleanly.
+                        s.panel_active_slider = None;
+                        let _ = ReleaseCapture();
+                        s.render_panel();
                     }
                 } else {
                     let layout = s.panel_layout();
@@ -3115,55 +3167,50 @@ unsafe extern "system" fn panel_wnd_proc(
                         s.panel_banner = None;
                         acts.push(DeferredAction::ResizePanelIfVisible);
                     }
-                    PanelHit::BrightnessSlider(vis_idx) => {
-                        s.panel_active_slider = Some((vis_idx, SliderKind::Brightness));
-                        let _ = SetCapture(hwnd);
-                        if let Some(row) = layout.rows.get(vis_idx) {
+                    PanelHit::BrightnessSlider(monitor_id) => {
+                        if let Some(row) = layout.row_by_id(&monitor_id) {
                             let val = row.brightness_slider.value_from_x(x);
-                            if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
-                                s.apply_slider_change(mon_idx, SliderKind::Brightness, val, true);
-                            }
+                            s.panel_active_slider =
+                                Some((monitor_id.clone(), SliderKind::Brightness));
+                            let _ = SetCapture(hwnd);
+                            s.apply_slider_change(&monitor_id, SliderKind::Brightness, val, true);
                         }
                     }
-                    PanelHit::ContrastSlider(vis_idx) => {
-                        s.panel_active_slider = Some((vis_idx, SliderKind::Contrast));
-                        let _ = SetCapture(hwnd);
-                        if let Some(row) = layout.rows.get(vis_idx) {
+                    PanelHit::ContrastSlider(monitor_id) => {
+                        if let Some(row) = layout.row_by_id(&monitor_id) {
                             if let Some(cs) = row.contrast_slider {
                                 let val = cs.value_from_x(x);
-                                if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
-                                    s.apply_slider_change(mon_idx, SliderKind::Contrast, val, true);
-                                }
+                                s.panel_active_slider =
+                                    Some((monitor_id.clone(), SliderKind::Contrast));
+                                let _ = SetCapture(hwnd);
+                                s.apply_slider_change(&monitor_id, SliderKind::Contrast, val, true);
                             }
                         }
                     }
-                    PanelHit::VolumeSlider(vis_idx) => {
-                        s.panel_active_slider = Some((vis_idx, SliderKind::Volume));
-                        let _ = SetCapture(hwnd);
-                        if let Some(row) = layout.rows.get(vis_idx) {
+                    PanelHit::VolumeSlider(monitor_id) => {
+                        if let Some(row) = layout.row_by_id(&monitor_id) {
                             if let Some(vs) = row.volume_slider {
                                 let val = vs.value_from_x(x);
-                                if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
-                                    s.apply_slider_change(mon_idx, SliderKind::Volume, val, true);
-                                }
+                                s.panel_active_slider =
+                                    Some((monitor_id.clone(), SliderKind::Volume));
+                                let _ = SetCapture(hwnd);
+                                s.apply_slider_change(&monitor_id, SliderKind::Volume, val, true);
                             }
                         }
                     }
-                    PanelHit::SdrSlider(vis_idx) => {
-                        s.panel_active_slider = Some((vis_idx, SliderKind::Sdr));
-                        let _ = SetCapture(hwnd);
-                        if let Some(row) = layout.rows.get(vis_idx) {
+                    PanelHit::SdrSlider(monitor_id) => {
+                        if let Some(row) = layout.row_by_id(&monitor_id) {
                             if let Some(ss) = row.sdr_slider {
                                 let val = ss.value_from_x(x);
-                                if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
-                                    s.apply_slider_change(mon_idx, SliderKind::Sdr, val, true);
-                                }
+                                s.panel_active_slider = Some((monitor_id.clone(), SliderKind::Sdr));
+                                let _ = SetCapture(hwnd);
+                                s.apply_slider_change(&monitor_id, SliderKind::Sdr, val, true);
                             }
                         }
                     }
-                    PanelHit::MuteToggle(vis_idx) => {
+                    PanelHit::MuteToggle(monitor_id) => {
                         let toggle = s
-                            .visible_to_monitor_index(vis_idx)
+                            .monitor_index_by_id(&monitor_id)
                             .and_then(|idx| s.monitors.get_mut(idx))
                             .map(|m| {
                                 m.muted = !m.muted;
@@ -3176,9 +3223,9 @@ unsafe extern "system" fn panel_wnd_proc(
                             acts.push(DeferredAction::RenderPanel);
                         }
                     }
-                    PanelHit::InputButton(vis_idx, code) => {
+                    PanelHit::InputButton(monitor_id, code) => {
                         let change = s
-                            .visible_to_monitor_index(vis_idx)
+                            .monitor_index_by_id(&monitor_id)
                             .and_then(|idx| s.monitors.get_mut(idx))
                             .map(|m| {
                                 m.current_input = Some(code);
@@ -3191,9 +3238,9 @@ unsafe extern "system" fn panel_wnd_proc(
                             acts.push(DeferredAction::RenderPanel);
                         }
                     }
-                    PanelHit::PowerButton(vis_idx) => {
+                    PanelHit::PowerButton(monitor_id) => {
                         let toggle = s
-                            .visible_to_monitor_index(vis_idx)
+                            .monitor_index_by_id(&monitor_id)
                             .and_then(|idx| s.monitors.get_mut(idx))
                             .map(|m| {
                                 m.power_on = !m.power_on;
@@ -3206,10 +3253,10 @@ unsafe extern "system" fn panel_wnd_proc(
                             acts.push(DeferredAction::RenderPanel);
                         }
                     }
-                    PanelHit::FeaturesToggle(vis_idx) => {
+                    PanelHit::FeaturesToggle(monitor_id) => {
                         let mut need_caps = false;
                         if let Some((id, missing)) = s
-                            .visible_to_monitor_index(vis_idx)
+                            .monitor_index_by_id(&monitor_id)
                             .and_then(|idx| s.monitors.get(idx))
                             .map(|m| (m.id.clone(), !m.supports_input && !m.supports_volume))
                         {
@@ -3251,9 +3298,9 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_LBUTTONUP => {
             if let Ok(mut s) = state.try_borrow_mut() {
-                if let Some((vis_idx, kind)) = s.panel_active_slider.take() {
+                if let Some((monitor_id, kind)) = s.panel_active_slider.take() {
                     let _ = ReleaseCapture();
-                    if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                    if let Some(mon_idx) = s.monitor_index_by_id(&monitor_id) {
                         let current_val = s.monitors.get(mon_idx).map(|m| match kind {
                             SliderKind::Brightness => m.brightness,
                             SliderKind::Contrast => m.contrast,
@@ -3264,8 +3311,10 @@ unsafe extern "system" fn panel_wnd_proc(
                                 .unwrap_or(50),
                         });
                         if let Some(v) = current_val {
-                            s.apply_slider_change(mon_idx, kind, v, true);
+                            s.apply_slider_change(&monitor_id, kind, v, true);
                         }
+                    } else {
+                        s.render_panel();
                     }
                 }
             }
@@ -3275,41 +3324,42 @@ unsafe extern "system" fn panel_wnd_proc(
             let delta = ((wparam.0 >> 16) as i16) as i32;
             if let Ok(mut s) = state.try_borrow_mut() {
                 let step = if delta > 0 { 1 } else { -1 } * s.settings.scroll_amount.max(1) as i32;
-                match s.panel_hover {
-                    PanelHit::BrightnessSlider(vis_idx) => {
-                        if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                let hover = s.panel_hover.clone();
+                match hover {
+                    PanelHit::BrightnessSlider(monitor_id) => {
+                        if let Some(mon_idx) = s.monitor_index_by_id(&monitor_id) {
                             if let Some(cur) = s.monitors.get(mon_idx).map(|m| m.brightness as i32)
                             {
                                 let next = (cur + step).clamp(0, 100) as u8;
-                                s.apply_brightness_change(mon_idx, next, true);
+                                s.apply_brightness_change(&monitor_id, next, true);
                             }
                         }
                     }
-                    PanelHit::ContrastSlider(vis_idx) => {
-                        if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                    PanelHit::ContrastSlider(monitor_id) => {
+                        if let Some(mon_idx) = s.monitor_index_by_id(&monitor_id) {
                             if let Some(cur) = s.monitors.get(mon_idx).map(|m| m.contrast as i32) {
                                 let next = (cur + step).clamp(0, 100) as u8;
-                                s.apply_contrast_change(mon_idx, next, true);
+                                s.apply_contrast_change(&monitor_id, next, true);
                             }
                         }
                     }
-                    PanelHit::VolumeSlider(vis_idx) => {
-                        if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                    PanelHit::VolumeSlider(monitor_id) => {
+                        if let Some(mon_idx) = s.monitor_index_by_id(&monitor_id) {
                             if let Some(cur) = s.monitors.get(mon_idx).map(|m| m.volume as i32) {
                                 let next = (cur + step).clamp(0, 100) as u8;
-                                s.apply_volume_change(mon_idx, next, true);
+                                s.apply_volume_change(&monitor_id, next, true);
                             }
                         }
                     }
-                    PanelHit::SdrSlider(vis_idx) => {
-                        if let Some(mon_idx) = s.visible_to_monitor_index(vis_idx) {
+                    PanelHit::SdrSlider(monitor_id) => {
+                        if let Some(mon_idx) = s.monitor_index_by_id(&monitor_id) {
                             if let Some(cur) = s.monitors.get(mon_idx).map(|m| {
                                 m.sdr_white_level_nits
                                     .map(tt_core::sdr_nits_to_percent)
                                     .unwrap_or(50) as i32
                             }) {
                                 let next = (cur + step).clamp(0, 100) as u8;
-                                s.apply_sdr_change(mon_idx, next, true);
+                                s.apply_sdr_change(&monitor_id, next, true);
                             }
                         }
                     }
@@ -3663,6 +3713,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     s.settings.adjustment_times.len(),
                     s.settings.hotkeys.len(),
                     s.settings_scroll_y,
+                    s.reset_confirm_pending,
+                    s.active_settings_warning().is_some(),
                 )
                 .hit_test(x, y);
                 if hit != s.settings_hover {
@@ -3693,6 +3745,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     s.settings.adjustment_times.len(),
                     s.settings.hotkeys.len(),
                     s.settings_scroll_y,
+                    s.reset_confirm_pending,
+                    s.active_settings_warning().is_some(),
                 );
                 if layout.max_scroll > 0.0 {
                     let step = if delta > 0 { -36.0 } else { 36.0 };
@@ -3716,6 +3770,8 @@ unsafe extern "system" fn settings_wnd_proc(
                     s.settings.adjustment_times.len(),
                     s.settings.hotkeys.len(),
                     s.settings_scroll_y,
+                    s.reset_confirm_pending,
+                    s.active_settings_warning().is_some(),
                 )
                 .hit_test(x, y);
                 let mut acts = Vec::new();
@@ -3725,6 +3781,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         s.settings_tab = tab;
                         s.settings_scroll_y = 0.0;
                         s.settings_hover = SettingsHit::None;
+                        s.reset_confirm_pending = false;
                         acts.push(DeferredAction::RenderSettings);
                     }
                     SettingsHit::ThemeSystem => {
@@ -3998,10 +4055,29 @@ unsafe extern "system" fn settings_wnd_proc(
                         acts.push(DeferredAction::RenderSettings);
                     }
                     SettingsHit::ResetSettings => {
+                        s.reset_confirm_pending = true;
+                        s.settings_hover = SettingsHit::None;
+                        acts.push(DeferredAction::RenderSettings);
+                    }
+                    SettingsHit::ConfirmResetSettings => {
+                        s.reset_confirm_pending = false;
+                        s.settings_save_blocked = false;
+                        s.settings_hover = SettingsHit::None;
                         acts.extend(s.reset_settings());
                         changed = false;
                         acts.push(DeferredAction::RenderSettings);
                         acts.push(DeferredAction::RenderPanel);
+                    }
+                    SettingsHit::CancelResetSettings => {
+                        s.reset_confirm_pending = false;
+                        s.settings_hover = SettingsHit::None;
+                        acts.push(DeferredAction::RenderSettings);
+                    }
+                    SettingsHit::DismissSettingsWarning => {
+                        s.settings_load_warning = None;
+                        s.settings_save_warning = None;
+                        s.settings_hover = SettingsHit::None;
+                        acts.push(DeferredAction::RenderSettings);
                     }
                     SettingsHit::MonitorRename(i) => {
                         acts.push(DeferredAction::PromptMonitorRename { index: i });
@@ -4009,8 +4085,10 @@ unsafe extern "system" fn settings_wnd_proc(
                     SettingsHit::MonitorMoveUp(i) => {
                         if i > 0 && i < s.monitors.len() {
                             s.monitors.swap(i, i - 1);
-                            s.settings.display_order =
-                                s.monitors.iter().map(|m| m.key.clone()).collect();
+                            s.settings.display_order = update_display_order_preserving_disconnected(
+                                &s.settings.display_order,
+                                &s.monitors,
+                            );
                             acts.push(DeferredAction::ResizePanelIfVisible);
                             changed = true;
                         }
@@ -4018,8 +4096,10 @@ unsafe extern "system" fn settings_wnd_proc(
                     SettingsHit::MonitorMoveDown(i) => {
                         if i + 1 < s.monitors.len() {
                             s.monitors.swap(i, i + 1);
-                            s.settings.display_order =
-                                s.monitors.iter().map(|m| m.key.clone()).collect();
+                            s.settings.display_order = update_display_order_preserving_disconnected(
+                                &s.settings.display_order,
+                                &s.monitors,
+                            );
                             acts.push(DeferredAction::ResizePanelIfVisible);
                             changed = true;
                         }
@@ -4252,6 +4332,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         acts.push(DeferredAction::RenderSettings);
                     }
                     SettingsHit::CloseButton => {
+                        s.reset_confirm_pending = false;
                         acts.push(DeferredAction::HideSettings);
                     }
                     SettingsHit::None => {}
