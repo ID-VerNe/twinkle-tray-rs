@@ -1949,8 +1949,8 @@ impl SettingsLayout {
         } else {
             0.0
         };
-        let seg_step = (28.0 * row_scale).round().max(seg_h + 3.0);
-        let tog_step = (28.0 * row_scale).round().max(toggle_h + 4.0);
+        let seg_step = (26.0 * row_scale).round().max(seg_h + 2.0);
+        let tog_step = (26.0 * row_scale).round().max(toggle_h + 2.0);
         let warn_h = if has_warning_banner {
             (34.0 * row_scale).round() + 6.0
         } else {
@@ -1961,7 +1961,7 @@ impl SettingsLayout {
             + seg_step // Language row
             + lang_dropdown_h
             + seg_step * 6.0 // Theme, Backdrop, Overlay, Tray, Sleep, Taskbar
-            + 6.0
+            + 4.0
             + tog_step * 7.0 // 7 toggles
             + 6.0
             + seg_h
@@ -2069,7 +2069,7 @@ impl SettingsLayout {
         let mut sleep_action_btns = make_segs2(gy);
         gy += seg_step;
         let mut taskbar_pos_btn = rect(content_right - 118.0, gy, content_right, gy + seg_h);
-        gy += seg_step + 6.0;
+        gy += seg_step + 4.0;
 
         let mut toggle_auto_launch = rect(toggle_left, gy, content_right, gy + toggle_h);
         gy += tog_step;
