@@ -11042,9 +11042,9 @@ mod tests {
             &HashSet::new(),
             &settings,
             None,
-            0.0,
-            None,
             1.0,
+            None,
+            0.0,
             false,
         );
         assert_eq!(
@@ -11079,9 +11079,9 @@ mod tests {
             &HashSet::new(),
             &settings,
             None,
-            0.0,
-            None,
             1.0,
+            None,
+            0.0,
             false,
         );
         assert_eq!(

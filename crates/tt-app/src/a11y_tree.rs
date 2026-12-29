@@ -1622,9 +1622,9 @@ mod tests {
             &HashSet::new(),
             &settings,
             None,
-            0.0,
-            None,
             1.0,
+            None,
+            0.0,
             false,
         );
         let (panel_update, _) = build_panel_tree_update(
