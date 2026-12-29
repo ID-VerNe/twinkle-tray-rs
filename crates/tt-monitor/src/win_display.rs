@@ -1,14 +1,15 @@
 //! Real Windows monitor backend using DisplayConfig, DXVA2 DDC/CI, `\\.\LCD` IOCTLs,
 //! and GDI `SetDeviceGammaRamp`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::sync::{Mutex, RwLock};
 
 use tt_core::{
     clamp_percent, clamp_software_brightness, default_sentinel_path, get_volume_maximum,
     percent_to_raw, percent_to_sdr_nits, raw_to_percent_range, scale_volume, unscale_volume,
-    DdcSentinel, InputSource, MonitorInfo, MonitorType,
+    DdcSentinel, MonitorInfo, MonitorType,
 };
 
 use windows::core::PCWSTR;
@@ -42,8 +43,10 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::backend::{
-    parse_device_path, parse_input_sources_from_capabilities, BackendError, MonitorBackend,
+    parse_capabilities, parse_device_path, BackendError, HandleCache, LiveControlState,
+    MonitorBackend, MonitorStateCache, ParsedCapabilities, StaticCapabilities,
 };
+use crate::wmi::WmiBrightnessSession;
 
 /// VCP brightness code preference order matching Twinkle Tray's `determineBrightnessVCPCode`.
 const VCP_BRIGHTNESS_CANDIDATES: [u8; 4] = [0x10, 0x13, 0x6B, 0x12];
@@ -106,38 +109,23 @@ struct MonitorTarget {
     path: DISPLAYCONFIG_PATH_INFO,
 }
 
-/// Cached DDC/CI capabilities per monitor ID so slow I2C queries (especially
-/// `CapabilitiesRequestAndCapabilitiesReply`) are never repeated on refresh.
-#[derive(Debug, Clone, Default)]
-struct CachedCapabilities {
-    supports_contrast: bool,
-    contrast: u8,
-    supports_volume: bool,
-    volume: u8,
-    volume_max: u32,
-    supports_mute: bool,
-    muted: bool,
-    supports_power: bool,
-    power_on: bool,
-    supports_input: bool,
-    current_input: Option<u16>,
-    inputs: Vec<InputSource>,
-    features: BTreeMap<u8, (u32, u32)>,
-}
-
 /// Real Windows monitor control backend.
 pub struct WindowsBackend {
     sentinel: DdcSentinel,
-    targets: Vec<MonitorTarget>,
-    caps_cache: HashMap<String, CachedCapabilities>,
+    targets: RwLock<Vec<MonitorTarget>>,
+    state_cache: MonitorStateCache,
+    handle_cache: HandleCache<PhysicalMonitorsGuard>,
+    wmi_session: Mutex<Option<WmiBrightnessSession>>,
 }
 
 impl WindowsBackend {
     pub fn new() -> Self {
         Self {
             sentinel: DdcSentinel::new(default_sentinel_path()),
-            targets: Vec::new(),
-            caps_cache: HashMap::new(),
+            targets: RwLock::new(Vec::new()),
+            state_cache: MonitorStateCache::new(),
+            handle_cache: HandleCache::new(),
+            wmi_session: Mutex::new(None),
         }
     }
 
@@ -145,14 +133,20 @@ impl WindowsBackend {
         self.sentinel.was_previous_run_unstable()
     }
 
-    fn find_target_mut(&mut self, id: &str) -> Option<&mut MonitorTarget> {
-        self.targets
+    fn update_target(&self, id: &str, f: impl FnOnce(&mut MonitorTarget)) {
+        let mut targets = self.targets.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = targets
             .iter_mut()
             .find(|t| t.info.id == id || t.info.key == id)
+        {
+            f(t);
+        }
     }
 
     fn find_target_clone(&self, id: &str) -> Result<MonitorTarget, BackendError> {
         self.targets
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .find(|t| t.info.id == id || t.info.key == id)
             .cloned()
@@ -163,40 +157,56 @@ impl WindowsBackend {
         &self,
         target: &MonitorTarget,
         op: &str,
-        f: F,
+        mut f: F,
     ) -> Result<T, BackendError>
     where
-        F: FnOnce(HANDLE) -> Result<T, BackendError>,
+        F: FnMut(HANDLE) -> Result<T, BackendError>,
     {
-        let hmonitors = enumerate_hmonitors();
-        let hmonitor = hmonitors
-            .get(&target.gdi_name)
-            .copied()
-            .ok_or_else(|| BackendError::not_found(&target.info.id))?;
-        let _guard = self.sentinel.guard(&target.info.id, op);
-        let phys = get_physical_monitors(hmonitor)?;
-        let handle = phys
-            .monitors
-            .first()
-            .ok_or_else(|| BackendError::unsupported("no physical monitor handle"))?
-            .hPhysicalMonitor;
-        f(handle)
+        self.handle_cache.with_handle(
+            &target.info.id,
+            || {
+                let hmonitors = enumerate_hmonitors();
+                let hmonitor = hmonitors
+                    .get(&target.gdi_name)
+                    .copied()
+                    .ok_or_else(|| BackendError::not_found(&target.info.id))?;
+                let _guard = self.sentinel.guard(&target.info.id, op);
+                get_physical_monitors(hmonitor)
+            },
+            |phys| {
+                let handle = phys
+                    .monitors
+                    .first()
+                    .ok_or_else(|| BackendError::unsupported("no physical monitor handle"))?
+                    .hPhysicalMonitor;
+                f(handle)
+            },
+        )
     }
-}
 
-impl Default for WindowsBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+    fn enumerate_with_mode(&self, mode: ProbeMode) -> Vec<MonitorInfo> {
+        // Release stale DXVA2 handles and WMI instance path on display re-enumeration.
+        self.handle_cache.clear();
+        if let Ok(mut wmi) = self.wmi_session.lock() {
+            if let Some(session) = wmi.as_mut() {
+                session.invalidate_instance_path();
+            }
+        }
 
-impl MonitorBackend for WindowsBackend {
-    fn enumerate(&mut self, include_capabilities: bool) -> Vec<MonitorInfo> {
         let hmonitors = enumerate_hmonitors();
         let paths = query_active_display_paths();
         let lcd_brightness = query_lcd_brightness();
 
+        struct PendingDdcProbe {
+            index: usize,
+            monitor_id: String,
+            hmonitor_raw: isize,
+            cached_static: Option<StaticCapabilities>,
+            cached_live: Option<LiveControlState>,
+        }
+
         let mut targets = Vec::with_capacity(paths.len());
+        let mut pending_probes: Vec<PendingDdcProbe> = Vec::new();
 
         for (idx, path) in paths.into_iter().enumerate() {
             let source_name = get_source_device_name(&path);
@@ -259,8 +269,6 @@ impl MonitorBackend for WindowsBackend {
                 ..Default::default()
             };
 
-            let mut vcp_code = None;
-            let mut use_high_level_ddc = false;
             let mut use_lcd_ioctl = false;
             let mut use_wmi_com = false;
 
@@ -272,99 +280,175 @@ impl MonitorBackend for WindowsBackend {
                     info.brightness_max = 100;
                     info.monitor_type = MonitorType::Wmi;
                     use_lcd_ioctl = true;
-                } else if let Some(level) = crate::wmi::query_wmi_brightness() {
-                    info.brightness = level;
-                    info.brightness_raw = u32::from(level);
-                    info.brightness_min = 0;
-                    info.brightness_max = 100;
-                    info.monitor_type = MonitorType::Wmi;
-                    use_wmi_com = true;
+                } else {
+                    let wmi_level = {
+                        let mut wmi_guard =
+                            self.wmi_session.lock().unwrap_or_else(|p| p.into_inner());
+                        let session = wmi_guard.get_or_insert_with(WmiBrightnessSession::new);
+                        session.query_brightness()
+                    };
+                    if let Some(level) = wmi_level {
+                        info.brightness = level;
+                        info.brightness_raw = u32::from(level);
+                        info.brightness_min = 0;
+                        info.brightness_max = 100;
+                        info.monitor_type = MonitorType::Wmi;
+                        use_wmi_com = true;
+                    }
                 }
             }
 
             if !use_lcd_ioctl && !use_wmi_com {
                 if let Some(&hmonitor) = hmonitors.get(&gdi_name) {
-                    let cached_caps = self.caps_cache.get(&info.id);
-                    let probe = probe_ddc_monitor(
-                        &self.sentinel,
-                        &info.id,
-                        hmonitor,
-                        include_capabilities,
-                        cached_caps,
-                    );
-                    if let Some(ddc) = probe {
-                        info.brightness = ddc.brightness;
-                        info.brightness_raw = ddc.raw;
-                        info.brightness_min = ddc.min;
-                        info.brightness_max = ddc.max;
-                        info.brightness_vcp_code = ddc.vcp_code;
-                        info.supports_contrast = ddc.supports_contrast;
-                        info.contrast = ddc.contrast;
-                        info.supports_volume = ddc.supports_volume;
-                        info.volume = ddc.volume;
-                        info.volume_max = ddc.volume_max;
-                        info.supports_mute = ddc.supports_mute;
-                        info.muted = ddc.muted;
-                        info.supports_power = ddc.supports_power;
-                        info.power_on = ddc.power_on;
-                        info.supports_input = ddc.supports_input;
-                        info.current_input = ddc.current_input;
-                        info.inputs = ddc.inputs;
-                        info.features = ddc.features;
-                        if ddc.probed_caps {
-                            self.caps_cache.insert(
-                                info.id.clone(),
-                                CachedCapabilities {
-                                    supports_contrast: info.supports_contrast,
-                                    contrast: info.contrast,
-                                    supports_volume: info.supports_volume,
-                                    volume: info.volume,
-                                    volume_max: info.volume_max,
-                                    supports_mute: info.supports_mute,
-                                    muted: info.muted,
-                                    supports_power: info.supports_power,
-                                    power_on: info.power_on,
-                                    supports_input: info.supports_input,
-                                    current_input: info.current_input,
-                                    inputs: info.inputs.clone(),
-                                    features: info.features.clone(),
-                                },
-                            );
-                        }
-                        info.monitor_type = if is_hdr {
-                            MonitorType::Hdr
-                        } else {
-                            MonitorType::DdcCi
-                        };
-                        vcp_code = ddc.vcp_code;
-                        use_high_level_ddc = ddc.use_high_level;
-                    } else if is_hdr {
-                        info.monitor_type = MonitorType::Hdr;
-                    } else if !is_internal {
-                        info.disabled = true;
-                    }
+                    let (cached_static, cached_live) = self.state_cache.snapshot(&info.id);
+                    pending_probes.push(PendingDdcProbe {
+                        index: idx,
+                        monitor_id: info.id.clone(),
+                        hmonitor_raw: hmonitor.0 as isize,
+                        cached_static,
+                        cached_live,
+                    });
                 } else if !is_internal {
                     info.disabled = true;
                 }
             }
 
-            info.clamp_percentages();
             targets.push(MonitorTarget {
                 gdi_name,
                 info,
-                vcp_code,
-                use_high_level_ddc,
+                vcp_code: None,
+                use_high_level_ddc: false,
                 use_lcd_ioctl,
                 use_wmi_com,
                 path,
             });
         }
 
-        self.targets = targets;
-        self.targets.iter().map(|t| t.info.clone()).collect()
+        // Probe external DDC/CI displays concurrently (1 scoped thread per active external display).
+        let probe_results: Vec<(usize, Option<DdcProbeResult>)> = if pending_probes.len() <= 1 {
+            pending_probes
+                .into_iter()
+                .map(|job| {
+                    let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
+                    let res = probe_ddc_monitor(
+                        &self.sentinel,
+                        &job.monitor_id,
+                        hmon,
+                        mode,
+                        job.cached_static.as_ref(),
+                        job.cached_live.as_ref(),
+                    );
+                    (job.index, res)
+                })
+                .collect()
+        } else {
+            let sentinel = &self.sentinel;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = pending_probes
+                    .into_iter()
+                    .map(|job| {
+                        s.spawn(move || {
+                            let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
+                            let res = probe_ddc_monitor(
+                                sentinel,
+                                &job.monitor_id,
+                                hmon,
+                                mode,
+                                job.cached_static.as_ref(),
+                                job.cached_live.as_ref(),
+                            );
+                            (job.index, res)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or((usize::MAX, None)))
+                    .collect()
+            })
+        };
+
+        // Merge parallel probe results back in exact DisplayConfig path order.
+        for (idx, probe) in probe_results {
+            let Some(target) = targets.get_mut(idx) else {
+                continue;
+            };
+            let is_hdr = target.info.is_hdr;
+            let is_internal = target.info.is_internal;
+            if let Some(ddc) = probe {
+                target.info.brightness = ddc.brightness;
+                target.info.brightness_raw = ddc.raw;
+                target.info.brightness_min = ddc.min;
+                target.info.brightness_max = ddc.max;
+                target.info.brightness_vcp_code = ddc.vcp_code;
+                target.info.supports_contrast = ddc.static_caps.supports_contrast;
+                target.info.contrast = ddc.live_state.contrast;
+                target.info.supports_volume = ddc.static_caps.supports_volume;
+                target.info.volume = ddc.live_state.volume;
+                target.info.volume_max = ddc.static_caps.volume_max;
+                target.info.supports_mute = ddc.static_caps.supports_mute;
+                target.info.muted = ddc.live_state.muted;
+                target.info.supports_power = ddc.static_caps.supports_power;
+                target.info.power_on = ddc.live_state.power_on;
+                target.info.supports_input = ddc.static_caps.supports_input;
+                target.info.current_input = ddc.live_state.current_input;
+                target.info.inputs = ddc.static_caps.inputs.clone();
+                target.info.features = ddc.live_state.features.clone();
+                if ddc.update_cache {
+                    self.state_cache.upsert(
+                        target.info.id.clone(),
+                        ddc.static_caps,
+                        ddc.live_state,
+                    );
+                }
+                target.info.monitor_type = if is_hdr {
+                    MonitorType::Hdr
+                } else {
+                    MonitorType::DdcCi
+                };
+                target.vcp_code = ddc.vcp_code;
+                target.use_high_level_ddc = ddc.use_high_level;
+            } else if is_hdr {
+                target.info.monitor_type = MonitorType::Hdr;
+            } else if !is_internal {
+                target.info.disabled = true;
+            }
+        }
+
+        let mut active_ids = BTreeSet::new();
+        for target in &mut targets {
+            target.info.clamp_percentages();
+            active_ids.insert(target.info.id.clone());
+        }
+        self.state_cache.prune_inactive(&active_ids);
+
+        let result: Vec<MonitorInfo> = targets.iter().map(|t| t.info.clone()).collect();
+        *self.targets.write().unwrap_or_else(|p| p.into_inner()) = targets;
+        result
+    }
+}
+
+impl Default for WindowsBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MonitorBackend for WindowsBackend {
+    fn enumerate(&self, include_capabilities: bool) -> Vec<MonitorInfo> {
+        let mode = if include_capabilities {
+            ProbeMode::DiscoverCapabilities
+        } else {
+            ProbeMode::Fast
+        };
+        self.enumerate_with_mode(mode)
     }
 
-    fn set_brightness(&mut self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
+    fn refresh_all(&self) -> Vec<MonitorInfo> {
+        self.enumerate_with_mode(ProbeMode::RefreshLive)
+    }
+
+    fn set_brightness(&self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
         let target = self.find_target_clone(id)?;
 
@@ -372,7 +456,9 @@ impl MonitorBackend for WindowsBackend {
             set_lcd_brightness(clamped)?;
             (clamped, u32::from(clamped))
         } else if target.use_wmi_com {
-            crate::wmi::set_wmi_brightness(clamped).map_err(BackendError::io)?;
+            let mut wmi_guard = self.wmi_session.lock().unwrap_or_else(|p| p.into_inner());
+            let session = wmi_guard.get_or_insert_with(WmiBrightnessSession::new);
+            session.set_brightness(clamped).map_err(BackendError::io)?;
             (clamped, u32::from(clamped))
         } else {
             let raw = percent_to_raw(
@@ -398,14 +484,14 @@ impl MonitorBackend for WindowsBackend {
             })?
         };
 
-        if let Some(t) = self.find_target_mut(id) {
+        self.update_target(id, |t| {
             t.info.brightness = applied;
             t.info.brightness_raw = raw;
-        }
+        });
         Ok((applied, raw))
     }
 
-    fn set_contrast(&mut self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
+    fn set_contrast(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
         let target = self.find_target_clone(id)?;
         if !target.info.supports_contrast {
@@ -415,7 +501,8 @@ impl MonitorBackend for WindowsBackend {
             )));
         }
 
-        let raw = percent_to_raw(clamped, 0, 100);
+        let (contrast_min, contrast_max) = self.state_cache.contrast_bounds(&target.info.id);
+        let raw = percent_to_raw(clamped, contrast_min, contrast_max);
         self.with_physical_handle(&target, "set_contrast", |handle| {
             let hl_ok = unsafe { SetMonitorContrast(handle, raw) != 0 };
             if hl_ok || unsafe { SetVCPFeature(handle, VCP_CONTRAST, raw) != 0 } {
@@ -428,14 +515,18 @@ impl MonitorBackend for WindowsBackend {
             }
         })?;
 
-        if let Some(t) = self.find_target_mut(id) {
+        self.state_cache.update_live(&target.info.id, |live| {
+            live.contrast = clamped;
+            live.features.insert(VCP_CONTRAST, (raw, contrast_max));
+        });
+        self.update_target(id, |t| {
             t.info.contrast = clamped;
-            t.info.features.insert(VCP_CONTRAST, (raw, 100));
-        }
-        Ok((clamped, raw))
+            t.info.features.insert(VCP_CONTRAST, (raw, contrast_max));
+        });
+        Ok((clamped, raw, contrast_max))
     }
 
-    fn set_volume(&mut self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
+    fn set_volume(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
         let target = self.find_target_clone(id)?;
         if !target.info.supports_volume {
@@ -466,15 +557,20 @@ impl MonitorBackend for WindowsBackend {
             }
         })?;
 
-        if let Some(t) = self.find_target_mut(id) {
+        self.state_cache.update_volume_max(&target.info.id, vol_max);
+        self.state_cache.update_live(&target.info.id, |live| {
+            live.volume = clamped;
+            live.features.insert(VCP_VOLUME, (raw, vol_max));
+        });
+        self.update_target(id, |t| {
             t.info.volume = clamped;
             t.info.volume_max = vol_max;
             t.info.features.insert(VCP_VOLUME, (raw, vol_max));
-        }
+        });
         Ok((clamped, raw, vol_max))
     }
 
-    fn set_mute(&mut self, id: &str, muted: bool) -> Result<u32, BackendError> {
+    fn set_mute(&self, id: &str, muted: bool) -> Result<u32, BackendError> {
         let target = self.find_target_clone(id)?;
         if !target.info.supports_mute {
             return Err(BackendError::unsupported(format!(
@@ -494,14 +590,18 @@ impl MonitorBackend for WindowsBackend {
                 )))
             }
         })?;
-        if let Some(t) = self.find_target_mut(id) {
+        self.state_cache.update_live(&target.info.id, |live| {
+            live.muted = muted;
+            live.features.insert(VCP_MUTE, (raw, 2));
+        });
+        self.update_target(id, |t| {
             t.info.muted = muted;
             t.info.features.insert(VCP_MUTE, (raw, 2));
-        }
+        });
         Ok(raw)
     }
 
-    fn set_input(&mut self, id: &str, code: u16) -> Result<u32, BackendError> {
+    fn set_input(&self, id: &str, code: u16) -> Result<u32, BackendError> {
         let target = self.find_target_clone(id)?;
         if !target.info.supports_input {
             return Err(BackendError::unsupported(format!(
@@ -521,14 +621,18 @@ impl MonitorBackend for WindowsBackend {
                 )))
             }
         })?;
-        if let Some(t) = self.find_target_mut(id) {
+        self.state_cache.update_live(&target.info.id, |live| {
+            live.current_input = Some(code);
+            live.features.insert(VCP_INPUT_SOURCE, (raw, 0xFF));
+        });
+        self.update_target(id, |t| {
             t.info.current_input = Some(code);
             t.info.features.insert(VCP_INPUT_SOURCE, (raw, 0xFF));
-        }
+        });
         Ok(raw)
     }
 
-    fn set_power(&mut self, id: &str, on: bool) -> Result<u32, BackendError> {
+    fn set_power(&self, id: &str, on: bool) -> Result<u32, BackendError> {
         let target = self.find_target_clone(id)?;
         if !target.info.supports_power {
             return Err(BackendError::unsupported(format!(
@@ -548,14 +652,18 @@ impl MonitorBackend for WindowsBackend {
                 )))
             }
         })?;
-        if let Some(t) = self.find_target_mut(id) {
+        self.state_cache.update_live(&target.info.id, |live| {
+            live.power_on = on;
+            live.features.insert(VCP_POWER_MODE, (raw, 5));
+        });
+        self.update_target(id, |t| {
             t.info.power_on = on;
             t.info.features.insert(VCP_POWER_MODE, (raw, 5));
-        }
+        });
         Ok(raw)
     }
 
-    fn set_sdr_white_level(&mut self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
+    fn set_sdr_white_level(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
         let target = self.find_target_clone(id)?;
         if !target.info.is_hdr {
             return Err(BackendError::unsupported(format!(
@@ -570,7 +678,7 @@ impl MonitorBackend for WindowsBackend {
             nits += 4 - (nits % 4);
         }
         let sdr_white_level = (nits as u32) * 1000 / 80;
-        let mut req = DisplayConfigSetSdrWhiteLevel {
+        let req = DisplayConfigSetSdrWhiteLevel {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(
                     DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL,
@@ -582,29 +690,29 @@ impl MonitorBackend for WindowsBackend {
             sdr_white_level,
             final_value: 1,
         };
-        let res = unsafe { DisplayConfigSetDeviceInfo(&mut req.header) };
+        let res = unsafe { DisplayConfigSetDeviceInfo(&req.header) };
         if res != 0 {
             return Err(BackendError::io(format!(
                 "DisplayConfigSetDeviceInfo(SET_SDR_WHITE_LEVEL) failed with status {res}"
             )));
         }
-        if let Some(t) = self.find_target_mut(id) {
+        self.update_target(id, |t| {
             t.info.sdr_white_level_nits = Some(nits as f32);
-        }
+        });
         Ok((clamped, nits as u32))
     }
 
-    fn set_gamma_brightness(&mut self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
+    fn set_gamma_brightness(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
         let target = self.find_target_clone(id)?;
         let clamped = clamp_software_brightness(i32::from(percent));
         apply_gamma_ramp(&target.gdi_name, clamped)?;
-        if let Some(t) = self.find_target_mut(id) {
+        self.update_target(id, |t| {
             t.info.gamma_brightness = Some(clamped);
-        }
+        });
         Ok((clamped, u32::from(clamped)))
     }
 
-    fn get_vcp_feature(&mut self, id: &str, code: u8) -> Result<(u32, u32), BackendError> {
+    fn get_vcp_feature(&self, id: &str, code: u8) -> Result<(u32, u32), BackendError> {
         let target = self.find_target_clone(id)?;
         let res = self.with_physical_handle(&target, "get_vcp_feature", |handle| {
             let mut cur = 0u32;
@@ -621,18 +729,16 @@ impl MonitorBackend for WindowsBackend {
                 )))
             }
         })?;
-        if let Some(t) = self.find_target_mut(id) {
+        self.state_cache.update_live(&target.info.id, |live| {
+            live.features.insert(code, res);
+        });
+        self.update_target(id, |t| {
             t.info.features.insert(code, res);
-        }
+        });
         Ok(res)
     }
 
-    fn set_vcp_feature(
-        &mut self,
-        id: &str,
-        code: u8,
-        value: u16,
-    ) -> Result<(u32, u32), BackendError> {
+    fn set_vcp_feature(&self, id: &str, code: u8, value: u16) -> Result<(u32, u32), BackendError> {
         let target = self.find_target_clone(id)?;
         let val = u32::from(value);
         self.with_physical_handle(&target, "set_vcp_feature", |handle| {
@@ -652,11 +758,21 @@ impl MonitorBackend for WindowsBackend {
             .get(&code)
             .map(|&(_, m)| m)
             .unwrap_or(100);
-        if let Some(t) = self.find_target_mut(id) {
+        self.state_cache.update_live(&target.info.id, |live| {
+            live.features.insert(code, (val, max));
+        });
+        self.update_target(id, |t| {
             t.info.features.insert(code, (val, max));
-        }
+        });
         Ok((val, max))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeMode {
+    Fast,
+    DiscoverCapabilities,
+    RefreshLive,
 }
 
 struct DdcProbeResult {
@@ -666,20 +782,9 @@ struct DdcProbeResult {
     max: u32,
     use_high_level: bool,
     vcp_code: Option<u8>,
-    probed_caps: bool,
-    supports_contrast: bool,
-    contrast: u8,
-    supports_volume: bool,
-    volume: u8,
-    volume_max: u32,
-    supports_mute: bool,
-    muted: bool,
-    supports_power: bool,
-    power_on: bool,
-    supports_input: bool,
-    current_input: Option<u16>,
-    inputs: Vec<InputSource>,
-    features: BTreeMap<u8, (u32, u32)>,
+    update_cache: bool,
+    static_caps: StaticCapabilities,
+    live_state: LiveControlState,
 }
 
 fn read_vcp(handle: HANDLE, code: u8) -> Option<(u32, u32)> {
@@ -710,17 +815,34 @@ fn read_capabilities_string(handle: HANDLE) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
 }
 
+fn read_contrast_bounds(handle: HANDLE) -> Option<(u32, u32, u32)> {
+    let mut min_c = 0u32;
+    let mut cur_c = 0u32;
+    let mut max_c = 0u32;
+    let hl_c = unsafe { GetMonitorContrast(handle, &mut min_c, &mut cur_c, &mut max_c) != 0 };
+    if hl_c && max_c > 0 {
+        return Some((min_c, cur_c, max_c));
+    }
+    let (cur, mx) = read_vcp(handle, VCP_CONTRAST)?;
+    if mx > 0 {
+        Some((0, cur, mx))
+    } else {
+        None
+    }
+}
+
 fn probe_ddc_monitor(
     sentinel: &DdcSentinel,
     monitor_id: &str,
     hmonitor: HMONITOR,
-    include_capabilities: bool,
-    cached_caps: Option<&CachedCapabilities>,
+    mode: ProbeMode,
+    cached_static: Option<&StaticCapabilities>,
+    cached_live: Option<&LiveControlState>,
 ) -> Option<DdcProbeResult> {
     let _guard = sentinel.guard(monitor_id, "probe_ddc");
     let phys = get_physical_monitors(hmonitor).ok()?;
     let handle = phys.monitors.first()?.hPhysicalMonitor;
-    let mut features = BTreeMap::new();
+    let mut brightness_features = BTreeMap::new();
 
     // 1. Try high-level DXVA2 GetMonitorBrightness first.
     let mut min_b = 0u32;
@@ -730,7 +852,7 @@ fn probe_ddc_monitor(
 
     let (brightness, raw, min, max, use_high_level, vcp_code) = if hl_ok && max_b > 0 {
         let pct = raw_to_percent_range(cur_b, min_b, max_b);
-        features.insert(0x10, (cur_b, max_b));
+        brightness_features.insert(0x10, (cur_b, max_b));
         (pct, cur_b, min_b, max_b, true, Some(0x10))
     } else {
         // 2. Fallback to low-level VCP feature scan in Twinkle Tray's priority order.
@@ -738,7 +860,7 @@ fn probe_ddc_monitor(
         for code in VCP_BRIGHTNESS_CANDIDATES {
             if let Some((cur, mx)) = read_vcp(handle, code) {
                 if mx > 0 {
-                    features.insert(code, (cur, mx));
+                    brightness_features.insert(code, (cur, mx));
                     let pct = raw_to_percent_range(cur, 0, mx);
                     found = Some((pct, cur, 0, mx, false, Some(code)));
                     break;
@@ -748,104 +870,162 @@ fn probe_ddc_monitor(
         found?
     };
 
-    // Fast path: reuse cached capabilities when available (zero slow I2C queries).
-    if let Some(c) = cached_caps {
-        let mut merged = c.features.clone();
-        for (k, v) in features {
-            merged.insert(k, v);
+    // Fast path: reuse cached static capabilities + live control state when available
+    // during routine fast refreshes or when capabilities were already discovered.
+    if let Some(sc) = cached_static {
+        match mode {
+            ProbeMode::Fast | ProbeMode::DiscoverCapabilities => {
+                let mut live = cached_live.cloned().unwrap_or_default();
+                for (k, v) in brightness_features {
+                    live.features.insert(k, v);
+                }
+                return Some(DdcProbeResult {
+                    brightness,
+                    raw,
+                    min,
+                    max,
+                    use_high_level,
+                    vcp_code,
+                    update_cache: false,
+                    static_caps: sc.clone(),
+                    live_state: live,
+                });
+            }
+            ProbeMode::RefreshLive => {
+                // Full refresh: retain static capabilities (avoiding slow CapabilitiesReply)
+                // and re-read live hardware values for supported controls, keeping previous
+                // live values intact if a transient DDC/CI read fails.
+                let mut static_caps = sc.clone();
+                let mut live = cached_live.cloned().unwrap_or_default();
+                for (k, v) in brightness_features {
+                    live.features.insert(k, v);
+                }
+
+                if static_caps.supports_contrast {
+                    if let Some((min_c, cur_c, max_c)) = read_contrast_bounds(handle) {
+                        static_caps.contrast_min = min_c;
+                        static_caps.contrast_max = max_c;
+                        live.contrast = raw_to_percent_range(cur_c, min_c, max_c);
+                        live.features.insert(VCP_CONTRAST, (cur_c, max_c));
+                    }
+                }
+                if static_caps.supports_volume {
+                    if let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME) {
+                        let eff_max = get_volume_maximum(cur, mx, None);
+                        if eff_max > 0 {
+                            static_caps.volume_max = eff_max;
+                            live.volume =
+                                unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
+                            live.features.insert(VCP_VOLUME, (cur, eff_max));
+                        }
+                    }
+                }
+                if static_caps.supports_mute {
+                    if let Some((cur, mx)) = read_vcp(handle, VCP_MUTE) {
+                        live.muted = cur == 1;
+                        live.features.insert(VCP_MUTE, (cur, mx.max(2)));
+                    }
+                }
+                if static_caps.supports_power {
+                    if let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE) {
+                        live.power_on = cur == 1;
+                        live.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
+                    }
+                }
+                if static_caps.supports_input {
+                    if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
+                        live.current_input = Some(cur as u16);
+                        live.features.insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
+                    }
+                }
+
+                return Some(DdcProbeResult {
+                    brightness,
+                    raw,
+                    min,
+                    max,
+                    use_high_level,
+                    vcp_code,
+                    update_cache: true,
+                    static_caps,
+                    live_state: live,
+                });
+            }
         }
-        return Some(DdcProbeResult {
-            brightness,
-            raw,
-            min,
-            max,
-            use_high_level,
-            vcp_code,
-            probed_caps: false,
-            supports_contrast: c.supports_contrast,
-            contrast: c.contrast,
-            supports_volume: c.supports_volume,
-            volume: c.volume,
-            volume_max: c.volume_max,
-            supports_mute: c.supports_mute,
-            muted: c.muted,
-            supports_power: c.supports_power,
-            power_on: c.power_on,
-            supports_input: c.supports_input,
-            current_input: c.current_input,
-            inputs: c.inputs.clone(),
-            features: merged,
-        });
     }
 
-    let mut supports_contrast = false;
-    let mut contrast = 50u8;
-    let mut supports_volume = false;
-    let mut volume = 50u8;
-    let mut volume_max = 100u32;
-    let mut supports_mute = false;
-    let mut muted = false;
-    let mut supports_power = false;
-    let mut power_on = true;
-    let mut supports_input = false;
-    let mut current_input = None;
-    let mut inputs = Vec::new();
-    let mut probed_caps = false;
+    let mut static_caps = StaticCapabilities::default();
+    let mut live_state = cached_live.cloned().unwrap_or_default();
+    for (k, v) in brightness_features {
+        live_state.features.insert(k, v);
+    }
+    let mut update_cache = false;
 
-    if include_capabilities {
-        probed_caps = true;
+    if matches!(
+        mode,
+        ProbeMode::DiscoverCapabilities | ProbeMode::RefreshLive
+    ) {
+        update_cache = true;
+
+        // Read capabilities string FIRST to gate secondary VCP probes.
+        // Falls back to direct VCP probing when capabilities are absent or omit `vcp(...)`.
+        let parsed: ParsedCapabilities = read_capabilities_string(handle)
+            .map(|caps| parse_capabilities(&caps))
+            .unwrap_or_default();
+        let use_gating = parsed.should_gate();
+
         // Contrast (0x12)
-        let mut min_c = 0u32;
-        let mut cur_c = 0u32;
-        let mut max_c = 0u32;
-        let hl_c = unsafe { GetMonitorContrast(handle, &mut min_c, &mut cur_c, &mut max_c) != 0 };
-        if hl_c && max_c > 0 {
-            supports_contrast = true;
-            contrast = raw_to_percent_range(cur_c, min_c, max_c);
-            features.insert(VCP_CONTRAST, (cur_c, max_c));
-        } else if let Some((cur, mx)) = read_vcp(handle, VCP_CONTRAST) {
-            if mx > 0 {
-                supports_contrast = true;
-                contrast = raw_to_percent_range(cur, 0, mx);
-                features.insert(VCP_CONTRAST, (cur, mx));
+        if !use_gating || parsed.supports(VCP_CONTRAST) {
+            if let Some((min_c, cur_c, max_c)) = read_contrast_bounds(handle) {
+                static_caps.supports_contrast = true;
+                static_caps.contrast_min = min_c;
+                static_caps.contrast_max = max_c;
+                live_state.contrast = raw_to_percent_range(cur_c, min_c, max_c);
+                live_state.features.insert(VCP_CONTRAST, (cur_c, max_c));
             }
         }
 
         // Volume (0x62)
-        if let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME) {
-            let eff_max = get_volume_maximum(cur, mx, None);
-            if eff_max > 0 {
-                supports_volume = true;
-                volume_max = eff_max;
-                volume = unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
-                features.insert(VCP_VOLUME, (cur, eff_max));
+        if !use_gating || parsed.supports(VCP_VOLUME) {
+            if let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME) {
+                let eff_max = get_volume_maximum(cur, mx, None);
+                if eff_max > 0 {
+                    static_caps.supports_volume = true;
+                    static_caps.volume_max = eff_max;
+                    live_state.volume =
+                        unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
+                    live_state.features.insert(VCP_VOLUME, (cur, eff_max));
+                }
             }
         }
 
         // Mute (0x8D)
-        if let Some((cur, mx)) = read_vcp(handle, VCP_MUTE) {
-            supports_mute = true;
-            muted = cur == 1;
-            features.insert(VCP_MUTE, (cur, mx.max(2)));
+        if !use_gating || parsed.supports(VCP_MUTE) {
+            if let Some((cur, mx)) = read_vcp(handle, VCP_MUTE) {
+                static_caps.supports_mute = true;
+                live_state.muted = cur == 1;
+                live_state.features.insert(VCP_MUTE, (cur, mx.max(2)));
+            }
         }
 
         // Power mode (0xD6)
-        if let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE) {
-            supports_power = true;
-            power_on = cur == 1;
-            features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
+        if !use_gating || parsed.supports(VCP_POWER_MODE) {
+            if let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE) {
+                static_caps.supports_power = true;
+                live_state.power_on = cur == 1;
+                live_state.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
+            }
         }
 
-        // Input source (0x60) — parse capabilities string once, read 0x60 at most once.
-        if let Some(caps) = read_capabilities_string(handle) {
-            let parsed = parse_input_sources_from_capabilities(&caps);
-            if !parsed.is_empty() {
-                inputs = parsed;
-                supports_input = true;
-                if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
-                    current_input = Some(cur as u16);
-                    features.insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
-                }
+        // Input source (0x60) — uses inputs already extracted from capabilities string above.
+        if !parsed.input_sources.is_empty() && (!use_gating || parsed.supports(VCP_INPUT_SOURCE)) {
+            static_caps.inputs = parsed.input_sources;
+            static_caps.supports_input = true;
+            if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
+                live_state.current_input = Some(cur as u16);
+                live_state
+                    .features
+                    .insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
             }
         }
     }
@@ -857,20 +1037,9 @@ fn probe_ddc_monitor(
         max,
         use_high_level,
         vcp_code,
-        probed_caps,
-        supports_contrast,
-        contrast,
-        supports_volume,
-        volume,
-        volume_max,
-        supports_mute,
-        muted,
-        supports_power,
-        power_on,
-        supports_input,
-        current_input,
-        inputs,
-        features,
+        update_cache,
+        static_caps,
+        live_state,
     })
 }
 
@@ -878,6 +1047,10 @@ fn probe_ddc_monitor(
 struct PhysicalMonitorsGuard {
     monitors: Vec<PHYSICAL_MONITOR>,
 }
+
+// SAFETY: DXVA2 physical monitor handles are kernel handles valid across threads when
+// access per monitor is serialized, which `HandleCache`'s per-monitor `Mutex` guarantees.
+unsafe impl Send for PhysicalMonitorsGuard {}
 
 impl Drop for PhysicalMonitorsGuard {
     fn drop(&mut self) {

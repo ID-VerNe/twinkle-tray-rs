@@ -65,9 +65,8 @@ struct PendingQueue {
     latest_sliders: BTreeMap<(String, CoalesceKind), Request>,
     /// Order of keys waiting to be flushed for fair round-robin draining across monitors.
     slider_order: VecDeque<(String, CoalesceKind)>,
-    /// True while a continuous slider command is in flight inside `tt-monitor` (max 1 at a time).
-    in_flight: bool,
-    in_flight_since: Option<Instant>,
+    /// Per-monitor in-flight continuous slider commands mapped to their dispatch timestamp.
+    in_flight: BTreeMap<String, Instant>,
     shutdown: bool,
 }
 
@@ -122,16 +121,19 @@ impl PendingQueue {
         }
     }
 
+    fn expire_in_flight(&mut self, now: Instant) {
+        self.in_flight
+            .retain(|_, since| now.duration_since(*since) < IN_FLIGHT_TIMEOUT);
+    }
+
+    fn earliest_in_flight(&self) -> Option<Instant> {
+        self.in_flight.values().copied().min()
+    }
+
     fn pop(&mut self, now: Instant) -> Option<Request> {
-        // Expire stuck in-flight guard after safety timeout.
-        if self.in_flight {
-            if let Some(since) = self.in_flight_since {
-                if now.duration_since(since) >= IN_FLIGHT_TIMEOUT {
-                    self.in_flight = false;
-                    self.in_flight_since = None;
-                }
-            }
-        }
+        // Expire any stuck per-monitor in-flight guards after safety timeout.
+        self.expire_in_flight(now);
+
         // Always deliver Shutdown promptly.
         if let Some(pos) = self
             .discrete
@@ -140,28 +142,42 @@ impl PendingQueue {
         {
             return self.discrete.remove(pos);
         }
-        // Discrete commands run before continuous slider updates.
-        if !self.discrete.is_empty() && !self.in_flight {
-            return self.discrete.pop_front();
+
+        // Discrete commands run before continuous slider updates and are never blocked
+        // by unrelated monitors' in-flight continuous slider writes.
+        if let Some(req) = self.discrete.pop_front() {
+            return Some(req);
         }
-        // Flush at most 1 continuous slider write at a time so OS pipe buffer never piles up.
-        if !self.in_flight {
-            while let Some(k) = self.slider_order.pop_front() {
+
+        // Flush at most 1 continuous slider write per monitor at a time so slow monitors
+        // never head-of-line block faster monitors.
+        let mut idx = 0;
+        while idx < self.slider_order.len() {
+            let mon_id = &self.slider_order[idx].0;
+            if !self.in_flight.contains_key(mon_id) {
+                let k = self.slider_order.remove(idx)?;
                 if let Some(req) = self.latest_sliders.remove(&k) {
                     if is_continuous_slider(&req) {
-                        self.in_flight = true;
-                        self.in_flight_since = Some(now);
+                        self.in_flight.insert(k.0, now);
                     }
                     return Some(req);
                 }
+            } else {
+                idx += 1;
             }
         }
         None
     }
 
-    fn ack_in_flight(&mut self) {
-        self.in_flight = false;
-        self.in_flight_since = None;
+    fn ack_in_flight(&mut self, monitor_id: Option<&str>) -> bool {
+        match monitor_id {
+            Some(id) => self.in_flight.remove(id).is_some(),
+            None => {
+                let had_any = !self.in_flight.is_empty();
+                self.in_flight.clear();
+                had_any
+            }
+        }
     }
 
     #[cfg(test)]
@@ -200,14 +216,11 @@ impl SharedOutbox {
             if stop.load(Ordering::Relaxed) || q.shutdown {
                 return None;
             }
-            if q.in_flight {
-                let elapsed = q
-                    .in_flight_since
-                    .map(|s| now.duration_since(s))
-                    .unwrap_or(Duration::ZERO);
+            if let Some(earliest) = q.earliest_in_flight() {
+                let elapsed = now.duration_since(earliest);
                 let remaining = IN_FLIGHT_TIMEOUT.saturating_sub(elapsed);
                 if remaining.is_zero() {
-                    q.ack_in_flight();
+                    q.expire_in_flight(now);
                     continue;
                 }
                 let (guard, _) = self.cv.wait_timeout(q, remaining).ok()?;
@@ -218,10 +231,9 @@ impl SharedOutbox {
         }
     }
 
-    fn ack_in_flight(&self) {
+    fn ack_in_flight(&self, monitor_id: Option<&str>) {
         if let Ok(mut q) = self.queue.lock() {
-            if q.in_flight {
-                q.ack_in_flight();
+            if q.ack_in_flight(monitor_id) {
                 self.cv.notify_one();
             }
         }
@@ -451,8 +463,8 @@ impl IpcClient {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    match decode_json_line::<Response>(trimmed) {
-                        Ok(resp) => match resp {
+                    if let Ok(resp) = decode_json_line::<Response>(trimmed) {
+                        match resp {
                             Response::Ready => {
                                 let new_status = if use_mock {
                                     WorkerStatus::Mock
@@ -464,7 +476,6 @@ impl IpcClient {
                             Response::Pong => {}
                             Response::Monitors(monitors) => {
                                 got_monitors = true;
-                                outbox_reader.ack_in_flight();
                                 let new_status = if use_mock {
                                     WorkerStatus::Mock
                                 } else {
@@ -475,7 +486,7 @@ impl IpcClient {
                                 post_ipc_wakeup(notify_hwnd_val);
                             }
                             Response::BrightnessUpdated { id, value, raw } => {
-                                outbox_reader.ack_in_flight();
+                                outbox_reader.ack_in_flight(Some(&id));
                                 let _ =
                                     tx_msg.send(IpcMessage::BrightnessUpdated { id, value, raw });
                                 post_ipc_wakeup(notify_hwnd_val);
@@ -486,7 +497,7 @@ impl IpcClient {
                                 value,
                                 max,
                             } => {
-                                outbox_reader.ack_in_flight();
+                                outbox_reader.ack_in_flight(Some(&id));
                                 let _ = tx_msg.send(IpcMessage::FeatureUpdated {
                                     id,
                                     code,
@@ -507,16 +518,19 @@ impl IpcClient {
                                 });
                                 post_ipc_wakeup(notify_hwnd_val);
                             }
-                            Response::Error { code: _, message } => {
-                                outbox_reader.ack_in_flight();
+                            Response::Error {
+                                code: _,
+                                message,
+                                monitor_id,
+                            } => {
+                                outbox_reader.ack_in_flight(monitor_id.as_deref());
                                 let _ = tx_msg.send(IpcMessage::Error(message));
                                 post_ipc_wakeup(notify_hwnd_val);
                             }
-                        },
-                        Err(_) => {}
+                        }
                     }
                 }
-                outbox_reader.ack_in_flight();
+                outbox_reader.ack_in_flight(None);
                 pid_arc.store(0, Ordering::Relaxed);
                 if !stop_reader.load(Ordering::Relaxed) {
                     update_status(
@@ -605,14 +619,74 @@ mod tests {
         assert!(!q.is_empty());
         let first = q.pop(now).unwrap();
         assert!(matches!(first, Request::SetBrightness { id, value: 77 } if id == "mon1"));
-        // Backpressure: while first slider write is in flight, second must wait.
-        assert!(q.pop(now).is_none());
-        // Once acked, latest value for mon2 is immediately released.
-        q.ack_in_flight();
+
+        // Per-monitor backpressure: mon2 is NOT blocked while mon1 is in flight.
         let second = q.pop(now).unwrap();
         assert!(matches!(second, Request::SetBrightness { id, value: 55 } if id == "mon2"));
-        q.ack_in_flight();
+
+        // A second slider update for mon1 IS throttled while mon1 is still in flight.
+        q.push(Request::SetBrightness {
+            id: "mon1".into(),
+            value: 88,
+        });
         assert!(q.pop(now).is_none());
+
+        // Acknowledging mon2 must NOT unblock mon1.
+        q.ack_in_flight(Some("mon2"));
+        assert!(q.pop(now).is_none());
+
+        // Acknowledging mon1 immediately releases mon1's queued update.
+        q.ack_in_flight(Some("mon1"));
+        let third = q.pop(now).unwrap();
+        assert!(matches!(third, Request::SetBrightness { id, value: 88 } if id == "mon1"));
+        q.ack_in_flight(Some("mon1"));
+        assert!(q.pop(now).is_none());
+    }
+
+    #[test]
+    fn per_monitor_in_flight_does_not_block_discrete_and_expires_independently() {
+        let mut q = PendingQueue::default();
+        let t0 = Instant::now();
+        q.push(Request::SetBrightness {
+            id: "mon1".into(),
+            value: 30,
+        });
+        let first = q.pop(t0).unwrap();
+        assert!(matches!(first, Request::SetBrightness { id, value: 30 } if id == "mon1"));
+
+        // Queue another slider for mon1 and a discrete command for mon2.
+        q.push(Request::SetBrightness {
+            id: "mon1".into(),
+            value: 60,
+        });
+        q.push(Request::SetMute {
+            id: "mon2".into(),
+            muted: true,
+        });
+
+        // Discrete command for mon2 is immediately dispatched despite mon1 being in flight.
+        let discrete = q.pop(t0).unwrap();
+        assert!(matches!(discrete, Request::SetMute { id, muted: true } if id == "mon2"));
+
+        // mon1's next slider is still throttled before IN_FLIGHT_TIMEOUT.
+        let t_mid = t0 + Duration::from_millis(500);
+        q.push(Request::SetBrightness {
+            id: "mon2".into(),
+            value: 45,
+        });
+        let mon2_slider = q.pop(t_mid).unwrap();
+        assert!(matches!(mon2_slider, Request::SetBrightness { id, value: 45 } if id == "mon2"));
+        assert!(q.pop(t_mid).is_none());
+
+        // Once mon1 times out, mon1 is released while mon2 remains in flight.
+        let t_after_mon1 = t0 + IN_FLIGHT_TIMEOUT;
+        q.push(Request::SetBrightness {
+            id: "mon2".into(),
+            value: 90,
+        });
+        let mon1_next = q.pop(t_after_mon1).unwrap();
+        assert!(matches!(mon1_next, Request::SetBrightness { id, value: 60 } if id == "mon1"));
+        assert!(q.pop(t_after_mon1).is_none());
     }
 
     #[test]

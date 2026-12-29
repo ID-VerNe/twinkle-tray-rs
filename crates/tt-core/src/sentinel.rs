@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Recorded state in the DDC/CI crash-isolation sentinel file (`ddc-unstable.json`).
@@ -13,45 +15,52 @@ pub struct SentinelState {
     pub timestamp_epoch_ms: u64,
 }
 
+#[derive(Debug, Default)]
+struct SentinelInner {
+    parent_created: bool,
+    next_token: u64,
+    manual_active: usize,
+    active_guards: BTreeMap<u64, SentinelState>,
+}
+
 /// Tracks risky DDC/CI driver calls on disk so crashes/hangs are detectable on next launch.
 #[derive(Debug, Clone)]
 pub struct DdcSentinel {
     path: PathBuf,
+    inner: Arc<Mutex<SentinelInner>>,
 }
 
 impl DdcSentinel {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            inner: Arc::new(Mutex::new(SentinelInner::default())),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Writes an active sentinel marker before invoking a DDC/CI driver call.
-    pub fn begin(&self, monitor_id: &str, operation: &str) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+    fn ensure_parent_dir(&self, inner: &mut SentinelInner) -> io::Result<()> {
+        if !inner.parent_created {
+            if let Some(parent) = self.path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
             }
+            inner.parent_created = true;
         }
-        let timestamp_epoch_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let state = SentinelState {
-            active: true,
-            monitor_id: monitor_id.to_string(),
-            operation: operation.to_string(),
-            timestamp_epoch_ms,
-        };
-        let json = serde_json::to_string(&state)
+        Ok(())
+    }
+
+    fn write_state(&self, state: &SentinelState) -> io::Result<()> {
+        let json = serde_json::to_string(state)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         fs::write(&self.path, json)
     }
 
-    /// Removes the sentinel marker after a DDC/CI call completes normally.
-    pub fn end(&self) -> io::Result<()> {
+    fn remove_file_if_exists(&self) -> io::Result<()> {
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -59,9 +68,75 @@ impl DdcSentinel {
         }
     }
 
-    /// Clears any stale sentinel file.
+    fn make_state(monitor_id: &str, operation: &str) -> SentinelState {
+        let timestamp_epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        SentinelState {
+            active: true,
+            monitor_id: monitor_id.to_string(),
+            operation: operation.to_string(),
+            timestamp_epoch_ms,
+        }
+    }
+
+    /// Writes an active sentinel marker before invoking a DDC/CI driver call.
+    pub fn begin(&self, monitor_id: &str, operation: &str) -> io::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_parent_dir(&mut inner)?;
+        let state = Self::make_state(monitor_id, operation);
+        self.write_state(&state)?;
+        inner.manual_active += 1;
+        Ok(())
+    }
+
+    /// Removes the sentinel marker after a DDC/CI call completes normally.
+    /// Keeps the file on disk while any other concurrent operations remain active.
+    pub fn end(&self) -> io::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.manual_active = inner.manual_active.saturating_sub(1);
+        if inner.manual_active == 0 && inner.active_guards.is_empty() {
+            self.remove_file_if_exists()
+        } else {
+            if let Some(remaining) = inner.active_guards.values().next_back() {
+                let _ = self.write_state(remaining);
+            }
+            Ok(())
+        }
+    }
+
+    fn end_guard(&self, token: u64) -> io::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.active_guards.remove(&token);
+        if inner.manual_active == 0 && inner.active_guards.is_empty() {
+            self.remove_file_if_exists()
+        } else {
+            if let Some(remaining) = inner.active_guards.values().next_back() {
+                let _ = self.write_state(remaining);
+            }
+            Ok(())
+        }
+    }
+
+    /// Clears any stale sentinel file and resets active tracking state.
     pub fn clear(&self) -> io::Result<()> {
-        self.end()
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.manual_active = 0;
+        inner.active_guards.clear();
+        self.remove_file_if_exists()
     }
 
     /// Returns `Some(state)` if the previous run left an active sentinel behind.
@@ -75,33 +150,54 @@ impl DdcSentinel {
         }
     }
 
-    /// Begins a scoped guard that automatically clears the sentinel on drop.
+    /// Begins a scoped guard that automatically clears the sentinel on drop
+    /// once no other concurrent operations remain active.
     pub fn guard(&self, monitor_id: &str, operation: &str) -> io::Result<SentinelGuard<'_>> {
-        self.begin(monitor_id, operation)?;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_parent_dir(&mut inner)?;
+        let state = Self::make_state(monitor_id, operation);
+        self.write_state(&state)?;
+        inner.next_token = inner.next_token.wrapping_add(1);
+        let token = inner.next_token;
+        inner.active_guards.insert(token, state);
         Ok(SentinelGuard {
             sentinel: self,
+            token,
             finished: false,
         })
     }
+
+    /// Returns the number of currently active tracked operations (for diagnostics/tests).
+    pub fn active_count(&self) -> usize {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.manual_active + inner.active_guards.len()
+    }
 }
 
-/// RAII guard that removes the DDC sentinel when dropped.
+/// RAII guard that removes the DDC sentinel when dropped (if no other operations are active).
 pub struct SentinelGuard<'a> {
     sentinel: &'a DdcSentinel,
+    token: u64,
     finished: bool,
 }
 
 impl SentinelGuard<'_> {
     pub fn finish(mut self) -> io::Result<()> {
         self.finished = true;
-        self.sentinel.end()
+        self.sentinel.end_guard(self.token)
     }
 }
 
 impl Drop for SentinelGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.sentinel.end();
+            let _ = self.sentinel.end_guard(self.token);
         }
     }
 }

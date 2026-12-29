@@ -48,6 +48,8 @@ pub enum Response {
     Error {
         code: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor_id: Option<String>,
     },
 }
 
