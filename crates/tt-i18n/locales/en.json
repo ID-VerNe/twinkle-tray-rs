@@ -404,5 +404,13 @@
     "TT_ERR_DDC_QUARANTINED": "DDC/CI was paused for an unstable display to prevent crashes.",
     "TT_ERR_DDC_DISABLED": "DDC/CI control is disabled for this display in Settings.",
     "TT_ERR_DISPLAY_COMM": "Unable to communicate with a display. Click Retry to refresh.",
-    "TT_ERR_GENERIC": "Monitor service reported an error. Click Retry to refresh."
+    "TT_ERR_GENERIC": "Monitor service reported an error. Click Retry to refresh.",
+    "TT_INTRO_DIAGRAM_CAPTION": "Click ^ in the taskbar, then drag the Twinkle Tray icon onto the taskbar.",
+    "TT_INTRO_OPEN_PANEL": "Open Brightness Panel",
+    "TT_INTRO_GOT_IT": "Got it",
+    "TT_EMPTY_DDC_OSD_HINT": "Open your monitor's on-screen menu (OSD) and enable DDC/CI, then click Retry.",
+    "TT_EMPTY_ALL_HIDDEN": "All displays are currently hidden in Settings.",
+    "TT_EMPTY_OPEN_SETTINGS": "Open Settings",
+    "TT_TROUBLESHOOTING_LINK": "DDC/CI Troubleshooting Guide",
+    "TT_ABOUT_SHOW_INTRO": "Show Intro Guide"
 }

@@ -151,6 +151,7 @@ pub struct AppSettings {
     pub theme: ThemeMode,
     pub backdrop: BackdropMode,
     pub language: String,
+    pub intro_shown: bool,
     pub auto_launch: bool,
     pub compact_panel: bool,
     pub linked_levels: bool,
@@ -209,6 +210,7 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             backdrop: BackdropMode::Mica,
             language: "system".to_string(),
+            intro_shown: false,
             auto_launch: false,
             compact_panel: false,
             linked_levels: false,
@@ -676,6 +678,33 @@ mod tests {
             "rapid updates should coalesce instead of writing 15 times (got {})",
             write_count.load(Ordering::SeqCst)
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intro_shown_defaults_false_for_legacy_json_and_persists() {
+        assert!(!AppSettings::default().intro_shown);
+
+        let legacy = r#"{"theme":"light","compact_panel":false}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("legacy json should parse");
+        assert!(!parsed.intro_shown);
+        assert_eq!(parsed.theme, ThemeMode::Light);
+
+        let dir = unique_test_dir("intro-shown");
+        let path = dir.join("settings.json");
+
+        let first = load_settings_checked(&path);
+        assert_eq!(first.status, SettingsLoadStatus::DefaultFirstRun);
+        assert!(!first.settings.intro_shown);
+
+        let mut updated = first.settings;
+        updated.intro_shown = true;
+        save_settings(&path, &updated).expect("save_settings should persist intro_shown");
+
+        let reloaded = load_settings_checked(&path);
+        assert_eq!(reloaded.status, SettingsLoadStatus::Loaded);
+        assert!(reloaded.settings.intro_shown);
 
         let _ = fs::remove_dir_all(&dir);
     }

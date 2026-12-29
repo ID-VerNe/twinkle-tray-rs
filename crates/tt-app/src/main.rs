@@ -75,6 +75,7 @@ fn main() {
     let opts = app::LaunchOptions {
         show_on_start: parsed.show_on_start || parsed.panel,
         open_settings: parsed.settings,
+        open_intro: parsed.intro,
         mock_mode: parsed.mock,
         udp_mode,
         theme_override,
