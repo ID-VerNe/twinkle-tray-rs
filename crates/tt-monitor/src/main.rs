@@ -1,6 +1,8 @@
 mod backend;
 #[cfg(windows)]
 mod win_display;
+#[cfg(windows)]
+mod wmi;
 
 use std::io::{self, BufRead, Write};
 

@@ -4,9 +4,10 @@ use serde_json::json;
 use tt_core::ThemeMode;
 use tt_platform::{
     apply_offset, build_launch_command, deserialize_command, is_tray_window_class,
-    parse_accelerator, parse_args, parse_cycle_value, parse_vcp_arg, serialize_command,
+    parse_accelerator, parse_args, parse_cycle_value, parse_pipe_line, parse_vcp_arg,
+    point_in_rect, send_pipe_command, serialize_command, split_command_line,
     wheel_delta_to_brightness_step, BrightnessOp, HotkeyCombo, HotkeyCycleState, HotkeyParseError,
-    VcpArg, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    NamedPipeServer, VcpArg, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
 
 #[test]
@@ -245,4 +246,63 @@ fn window_helpers_map_wheel_and_tray_classes() {
     assert!(is_tray_window_class("Shell_TrayWnd"));
     assert!(is_tray_window_class("NotifyIconOverflowWindow"));
     assert!(!is_tray_window_class("Notepad"));
+
+    assert!(point_in_rect(100, 1050, 0, 1040, 1920, 1080));
+    assert!(!point_in_rect(1920, 1050, 0, 1040, 1920, 1080));
+    assert!(!point_in_rect(100, 500, 0, 1040, 1920, 1080));
+}
+
+#[test]
+fn pipe_parser_handles_json_and_cli_lines() {
+    assert_eq!(
+        split_command_line(r#"--MonitorID="UID 1" --Set=42"#),
+        vec!["--MonitorID=UID 1", "--Set=42"]
+    );
+
+    let list_json = parse_pipe_line(r#"{"type":"list","data":false}"#).unwrap();
+    assert!(list_json.list);
+
+    let cli_json = serialize_command(&parse_args(["--All", "--Offset=-10"])).unwrap();
+    let decoded = parse_pipe_line(&cli_json).unwrap();
+    assert!(decoded.all);
+    assert_eq!(decoded.brightness, Some(BrightnessOp::Offset(-10)));
+
+    let raw = parse_pipe_line("--MonitorNum=2 --Set=80 --Overlay").unwrap();
+    assert_eq!(raw.monitor_num, Some(2));
+    assert_eq!(raw.brightness, Some(BrightnessOp::Set(80)));
+    assert!(raw.overlay);
+
+    assert_eq!(parse_pipe_line("   "), None);
+    assert_eq!(parse_pipe_line(r#"{"type":"unknown"}"#), None);
+}
+
+#[test]
+fn named_pipe_server_roundtrip_and_clean_shutdown() {
+    let pipe_name = format!(r"\\.\pipe\twinkle-tray-rs-test-{}", std::process::id());
+    let (mut server, rx) = NamedPipeServer::start(&pipe_name, 0, 0).expect("start pipe server");
+
+    let pipe_client_name = pipe_name.clone();
+    let client = std::thread::spawn(move || {
+        // Retry briefly while server creates the first pipe instance.
+        for _ in 0..20 {
+            if let Ok(resp) = send_pipe_command(&pipe_client_name, "--List") {
+                return resp;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("client could not connect to test pipe");
+    });
+
+    let req = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("receive request");
+    assert!(req.args.list);
+    req.reply
+        .send(r#"[{"num":1,"brightness":70}]"#.to_string())
+        .unwrap();
+
+    let resp = client.join().unwrap();
+    assert_eq!(resp, r#"[{"num":1,"brightness":70}]"#);
+
+    server.shutdown();
 }

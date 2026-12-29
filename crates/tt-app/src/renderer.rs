@@ -105,6 +105,18 @@ pub struct PanelStrings {
     pub check_updates_label: Cow<'static, str>,
     pub update_available_label: Cow<'static, str>,
     pub up_to_date_label: Cow<'static, str>,
+    // Phase 5 parity labels
+    pub sleep_action_label: Cow<'static, str>,
+    pub sleep_windows_label: Cow<'static, str>,
+    pub sleep_ddc_label: Cow<'static, str>,
+    pub tray_style_label: Cow<'static, str>,
+    pub tray_sun_label: Cow<'static, str>,
+    pub tray_percent_label: Cow<'static, str>,
+    pub open_settings_label: Cow<'static, str>,
+    pub reset_settings_label: Cow<'static, str>,
+    pub add_hotkey_label: Cow<'static, str>,
+    pub vcp_auto_label: Cow<'static, str>,
+    pub sun_fixed_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -168,6 +180,17 @@ impl Default for PanelStrings {
             check_updates_label: Cow::Borrowed("Check for updates"),
             update_available_label: Cow::Borrowed("Update available"),
             up_to_date_label: Cow::Borrowed("Up to date"),
+            sleep_action_label: Cow::Borrowed("Sleep Action"),
+            sleep_windows_label: Cow::Borrowed("Windows"),
+            sleep_ddc_label: Cow::Borrowed("DDC 0xD6"),
+            tray_style_label: Cow::Borrowed("Tray Icon"),
+            tray_sun_label: Cow::Borrowed("Sun"),
+            tray_percent_label: Cow::Borrowed("Percent"),
+            open_settings_label: Cow::Borrowed("Open settings.json"),
+            reset_settings_label: Cow::Borrowed("Reset settings"),
+            add_hotkey_label: Cow::Borrowed("+ Add Hotkey"),
+            vcp_auto_label: Cow::Borrowed("VCP: Auto"),
+            sun_fixed_label: Cow::Borrowed("Fixed"),
         }
     }
 }
@@ -255,7 +278,16 @@ pub enum SettingsHit {
     ToggleMock,
     ScrollMinus,
     ScrollPlus,
+    SleepActionWindows,
+    SleepActionDdc,
+    TrayStyleSun,
+    TrayStylePercent,
+    OpenSettingsFile,
+    ResetSettings,
     // Monitors
+    MonitorMoveUp(usize),
+    MonitorMoveDown(usize),
+    MonitorCycleVcp(usize),
     MonitorMinMinus(usize),
     MonitorMinPlus(usize),
     MonitorMaxMinus(usize),
@@ -275,11 +307,15 @@ pub enum SettingsHit {
     TimeRuleTimePlus(usize),
     TimeRuleBrightMinus(usize),
     TimeRuleBrightPlus(usize),
+    TimeRuleCycleSun(usize),
     TimeRuleToggle(usize),
     TimeRuleRemove(usize),
     TimeRuleAdd,
     // Hotkeys
     HotkeyToggle(usize),
+    HotkeyCycleAction(usize),
+    HotkeyRemove(usize),
+    HotkeyAdd,
     // Light Sensor
     ToggleLightSensor,
     SensorSourceWindows,
@@ -778,6 +814,9 @@ impl PanelLayout {
 #[derive(Debug, Clone)]
 pub struct MonitorCardLayout {
     pub card: D2D_RECT_F,
+    pub move_up: D2D_RECT_F,
+    pub move_down: D2D_RECT_F,
+    pub vcp_btn: D2D_RECT_F,
     pub min_minus: D2D_RECT_F,
     pub min_val: D2D_RECT_F,
     pub min_plus: D2D_RECT_F,
@@ -800,6 +839,7 @@ pub struct TimeRuleRowLayout {
     pub bright_minus: D2D_RECT_F,
     pub bright_val: D2D_RECT_F,
     pub bright_plus: D2D_RECT_F,
+    pub sun_btn: D2D_RECT_F,
     pub toggle: D2D_RECT_F,
     pub remove_btn: D2D_RECT_F,
 }
@@ -807,7 +847,9 @@ pub struct TimeRuleRowLayout {
 #[derive(Debug, Clone)]
 pub struct HotkeyRowLayout {
     pub row: D2D_RECT_F,
+    pub action_btn: D2D_RECT_F,
     pub toggle: D2D_RECT_F,
+    pub remove_btn: D2D_RECT_F,
 }
 
 #[derive(Debug, Clone)]
@@ -835,6 +877,10 @@ pub struct SettingsLayout {
     pub toggle_mock: D2D_RECT_F,
     pub scroll_minus: D2D_RECT_F,
     pub scroll_plus: D2D_RECT_F,
+    pub tray_style_btns: [D2D_RECT_F; 2],
+    pub sleep_action_btns: [D2D_RECT_F; 2],
+    pub open_settings_btn: D2D_RECT_F,
+    pub reset_settings_btn: D2D_RECT_F,
     // Monitors
     pub monitor_cards: Vec<MonitorCardLayout>,
     // Features
@@ -847,6 +893,7 @@ pub struct SettingsLayout {
     pub time_add_btn: D2D_RECT_F,
     // Hotkeys
     pub hotkey_rows: Vec<HotkeyRowLayout>,
+    pub hotkey_add_btn: D2D_RECT_F,
     // Light Sensor
     pub toggle_light_sensor: D2D_RECT_F,
     pub sensor_source_btns: [D2D_RECT_F; 2],
@@ -923,22 +970,36 @@ impl SettingsLayout {
             ]
         };
 
-        // General tab rows
-        let theme_btns = make_segs3(72.0);
-        let backdrop_btns = make_segs3(110.0);
-        let overlay_style_btns = make_segs2(148.0);
-        let toggle_auto_launch = rect(toggle_left, 222.0, content_right, 222.0 + toggle_h);
-        let toggle_linked = rect(toggle_left, 252.0, content_right, 252.0 + toggle_h);
-        let toggle_percentage = rect(toggle_left, 282.0, content_right, 282.0 + toggle_h);
-        let toggle_compact = rect(toggle_left, 312.0, content_right, 312.0 + toggle_h);
-        let toggle_hide_lid = rect(toggle_left, 342.0, content_right, 342.0 + toggle_h);
-        let toggle_mock = rect(toggle_left, 372.0, content_right, 372.0 + toggle_h);
-        let scroll_plus = rect(content_right - 26.0, 404.0, content_right, 404.0 + 24.0);
+        // General tab rows (tight clean spacing leaving room for bottom utility buttons)
+        let theme_btns = make_segs3(70.0);
+        let backdrop_btns = make_segs3(102.0);
+        let overlay_style_btns = make_segs2(134.0);
+        let tray_style_btns = make_segs2(166.0);
+        let sleep_action_btns = make_segs2(198.0);
+        let toggle_auto_launch = rect(toggle_left, 236.0, content_right, 236.0 + toggle_h);
+        let toggle_linked = rect(toggle_left, 264.0, content_right, 264.0 + toggle_h);
+        let toggle_percentage = rect(toggle_left, 292.0, content_right, 292.0 + toggle_h);
+        let toggle_compact = rect(toggle_left, 320.0, content_right, 320.0 + toggle_h);
+        let toggle_hide_lid = rect(toggle_left, 348.0, content_right, 348.0 + toggle_h);
+        let toggle_mock = rect(toggle_left, 376.0, content_right, 376.0 + toggle_h);
+        let scroll_plus = rect(content_right - 26.0, 408.0, content_right, 408.0 + 24.0);
         let scroll_minus = rect(
             scroll_plus.left - 56.0,
-            404.0,
+            408.0,
             scroll_plus.left - 30.0,
-            404.0 + 24.0,
+            408.0 + 24.0,
+        );
+        let open_settings_btn = rect(
+            content_left,
+            height - 44.0,
+            content_left + 144.0,
+            height - 14.0,
+        );
+        let reset_settings_btn = rect(
+            open_settings_btn.right + 8.0,
+            height - 44.0,
+            open_settings_btn.right + 122.0,
+            height - 14.0,
         );
 
         // Viewport for scrollable content (keeps cards cleanly above Close button)
@@ -975,7 +1036,7 @@ impl SettingsLayout {
             );
             let min_plus = rect(min_val.right, step_y, min_val.right + 24.0, step_y + step_h);
 
-            let x_max_m = min_plus.right + 72.0;
+            let x_max_m = min_plus.right + 52.0;
             let max_minus = rect(x_max_m, step_y, x_max_m + 24.0, step_y + step_h);
             let max_val = rect(
                 max_minus.right,
@@ -984,6 +1045,24 @@ impl SettingsLayout {
                 step_y + step_h,
             );
             let max_plus = rect(max_val.right, step_y, max_val.right + 24.0, step_y + step_h);
+            let vcp_btn = rect(
+                content_right - 98.0,
+                step_y,
+                content_right - 12.0,
+                step_y + step_h,
+            );
+            let move_down = rect(
+                content_right - 140.0,
+                my + 10.0,
+                content_right - 118.0,
+                my + 30.0,
+            );
+            let move_up = rect(
+                move_down.left - 24.0,
+                my + 10.0,
+                move_down.left - 2.0,
+                my + 30.0,
+            );
 
             let pill_h = 24.0;
             let row_y = my + 98.0;
@@ -993,6 +1072,9 @@ impl SettingsLayout {
             let x0 = content_left + 12.0;
             monitor_cards.push(MonitorCardLayout {
                 card,
+                move_up,
+                move_down,
+                vcp_btn,
                 min_minus,
                 min_val,
                 min_plus,
@@ -1045,9 +1127,15 @@ impl SettingsLayout {
             let time_val = rect(time_minus.right, sy, time_minus.right + 72.0, sy + sh);
             let time_plus = rect(time_val.right, sy, time_val.right + 24.0, sy + sh);
 
-            let bright_minus = rect(time_plus.right + 18.0, sy, time_plus.right + 42.0, sy + sh);
-            let bright_val = rect(bright_minus.right, sy, bright_minus.right + 46.0, sy + sh);
+            let bright_minus = rect(time_plus.right + 10.0, sy, time_plus.right + 34.0, sy + sh);
+            let bright_val = rect(bright_minus.right, sy, bright_minus.right + 40.0, sy + sh);
             let bright_plus = rect(bright_val.right, sy, bright_val.right + 24.0, sy + sh);
+            let sun_btn = rect(
+                bright_plus.right + 10.0,
+                sy,
+                bright_plus.right + 86.0,
+                sy + sh,
+            );
 
             let remove_btn = rect(content_right - 34.0, sy, content_right - 10.0, sy + sh);
             let toggle = rect(
@@ -1064,6 +1152,7 @@ impl SettingsLayout {
                 bright_minus,
                 bright_val,
                 bright_plus,
+                sun_btn,
                 toggle,
                 remove_btn,
             });
@@ -1081,15 +1170,38 @@ impl SettingsLayout {
         let mut hy = 76.0;
         for _ in 0..hotkeys_len.min(6) {
             let row = rect(content_left, hy, content_right, hy + 46.0);
+            let remove_btn = rect(
+                content_right - 34.0,
+                hy + 11.0,
+                content_right - 10.0,
+                hy + 35.0,
+            );
             let toggle = rect(
-                content_right - 12.0 - toggle_w,
+                remove_btn.left - 50.0,
                 hy + 12.5,
-                content_right - 12.0,
+                remove_btn.left - 8.0,
                 hy + 12.5 + toggle_h,
             );
-            hotkey_rows.push(HotkeyRowLayout { row, toggle });
+            let action_btn = rect(
+                content_left + 12.0,
+                hy + 24.0,
+                toggle.left - 116.0,
+                hy + 42.0,
+            );
+            hotkey_rows.push(HotkeyRowLayout {
+                row,
+                action_btn,
+                toggle,
+                remove_btn,
+            });
             hy += 54.0;
         }
+        let hotkey_add_btn = rect(
+            content_left,
+            (hy + 6.0).min(height - 96.0),
+            content_left + 128.0,
+            (hy + 36.0).min(height - 66.0),
+        );
 
         // Light Sensor tab
         let toggle_light_sensor = rect(toggle_left, 80.0, content_right, 80.0 + toggle_h);
@@ -1164,6 +1276,10 @@ impl SettingsLayout {
             toggle_mock,
             scroll_minus,
             scroll_plus,
+            tray_style_btns,
+            sleep_action_btns,
+            open_settings_btn,
+            reset_settings_btn,
             monitor_cards,
             toggle_feat_contrast,
             toggle_feat_volume,
@@ -1172,6 +1288,7 @@ impl SettingsLayout {
             time_rows,
             time_add_btn,
             hotkey_rows,
+            hotkey_add_btn,
             toggle_light_sensor,
             sensor_source_btns,
             sensor_min_lux_minus,
@@ -1246,12 +1363,39 @@ impl SettingsLayout {
                 if hit_rect(self.scroll_plus, x, y) {
                     return SettingsHit::ScrollPlus;
                 }
+                if hit_rect(self.tray_style_btns[0], x, y) {
+                    return SettingsHit::TrayStyleSun;
+                }
+                if hit_rect(self.tray_style_btns[1], x, y) {
+                    return SettingsHit::TrayStylePercent;
+                }
+                if hit_rect(self.sleep_action_btns[0], x, y) {
+                    return SettingsHit::SleepActionWindows;
+                }
+                if hit_rect(self.sleep_action_btns[1], x, y) {
+                    return SettingsHit::SleepActionDdc;
+                }
+                if hit_rect(self.open_settings_btn, x, y) {
+                    return SettingsHit::OpenSettingsFile;
+                }
+                if hit_rect(self.reset_settings_btn, x, y) {
+                    return SettingsHit::ResetSettings;
+                }
             }
             SettingsTab::Monitors => {
                 if !hit_rect(self.viewport, x, y) {
                     return SettingsHit::None;
                 }
                 for (i, c) in self.monitor_cards.iter().enumerate() {
+                    if hit_rect(c.move_up, x, y) {
+                        return SettingsHit::MonitorMoveUp(i);
+                    }
+                    if hit_rect(c.move_down, x, y) {
+                        return SettingsHit::MonitorMoveDown(i);
+                    }
+                    if hit_rect(c.vcp_btn, x, y) {
+                        return SettingsHit::MonitorCycleVcp(i);
+                    }
                     if hit_rect(c.min_minus, x, y) {
                         return SettingsHit::MonitorMinMinus(i);
                     }
@@ -1309,6 +1453,9 @@ impl SettingsLayout {
                     if hit_rect(row.bright_plus, x, y) {
                         return SettingsHit::TimeRuleBrightPlus(i);
                     }
+                    if hit_rect(row.sun_btn, x, y) {
+                        return SettingsHit::TimeRuleCycleSun(i);
+                    }
                     if hit_rect(row.remove_btn, x, y) {
                         return SettingsHit::TimeRuleRemove(i);
                     }
@@ -1322,9 +1469,18 @@ impl SettingsLayout {
             }
             SettingsTab::Hotkeys => {
                 for (i, row) in self.hotkey_rows.iter().enumerate() {
+                    if hit_rect(row.remove_btn, x, y) {
+                        return SettingsHit::HotkeyRemove(i);
+                    }
+                    if hit_rect(row.action_btn, x, y) {
+                        return SettingsHit::HotkeyCycleAction(i);
+                    }
                     if hit_rect(row.toggle, x, y) {
                         return SettingsHit::HotkeyToggle(i);
                     }
+                }
+                if hit_rect(self.hotkey_add_btn, x, y) {
+                    return SettingsHit::HotkeyAdd;
                 }
             }
             SettingsTab::LightSensor => {
@@ -2787,16 +2943,16 @@ unsafe fn draw_tab_general(
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
     text_brush: &ID2D1SolidColorBrush,
-    muted_brush: &ID2D1SolidColorBrush,
+    _muted_brush: &ID2D1SolidColorBrush,
 ) {
     let cl = layout.content_left;
-    let cr = layout.content_right;
+    let s = state.strings;
 
     draw_text(
         rt,
         "Theme",
         &res.fmt_body,
-        &rect(cl, 72.0, cl + 180.0, 100.0),
+        &rect(cl, 70.0, cl + 180.0, 98.0),
         text_brush,
     );
     let theme_labels = ["System", "Dark", "Light"];
@@ -2826,7 +2982,7 @@ unsafe fn draw_tab_general(
         rt,
         "Backdrop",
         &res.fmt_body,
-        &rect(cl, 110.0, cl + 180.0, 138.0),
+        &rect(cl, 102.0, cl + 180.0, 130.0),
         text_brush,
     );
     let bd_labels = ["Mica", "Acrylic", "Solid"];
@@ -2856,7 +3012,7 @@ unsafe fn draw_tab_general(
         rt,
         "Overlay Style",
         &res.fmt_body,
-        &rect(cl, 148.0, cl + 180.0, 176.0),
+        &rect(cl, 134.0, cl + 180.0, 162.0),
         text_brush,
     );
     draw_segment_button(
@@ -2880,17 +3036,59 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
-        "Language",
+        &s.tray_style_label,
         &res.fmt_body,
-        &rect(cl, 186.0, cl + 180.0, 214.0),
+        &rect(cl, 166.0, cl + 180.0, 194.0),
         text_brush,
     );
+    let is_percent = state
+        .settings
+        .tray_icon_style
+        .eq_ignore_ascii_case("percent");
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.tray_style_btns[0],
+        &s.tray_sun_label,
+        !is_percent,
+        state.hovered == SettingsHit::TrayStyleSun,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.tray_style_btns[1],
+        &s.tray_percent_label,
+        is_percent,
+        state.hovered == SettingsHit::TrayStylePercent,
+    );
+
     draw_text(
         rt,
-        &state.settings.language,
-        &res.fmt_overlay_val,
-        &rect(cl + 180.0, 186.0, cr, 214.0),
-        muted_brush,
+        &s.sleep_action_label,
+        &res.fmt_body,
+        &rect(cl, 198.0, cl + 180.0, 226.0),
+        text_brush,
+    );
+    let is_ddc_sleep = state.settings.sleep_action.eq_ignore_ascii_case("ddc");
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.sleep_action_btns[0],
+        &s.sleep_windows_label,
+        !is_ddc_sleep,
+        state.hovered == SettingsHit::SleepActionWindows,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.sleep_action_btns[1],
+        &s.sleep_ddc_label,
+        is_ddc_sleep,
+        state.hovered == SettingsHit::SleepActionDdc,
     );
 
     let toggles = [
@@ -2936,7 +3134,7 @@ unsafe fn draw_tab_general(
             rt,
             label,
             &res.fmt_body,
-            &rect(cl, tr.top - 4.0, tr.left - 12.0, tr.bottom + 4.0),
+            &rect(cl, tr.top - 3.0, tr.left - 12.0, tr.bottom + 3.0),
             text_brush,
         );
         draw_toggle(rt, palette, tr, on, state.hovered == hit);
@@ -2946,7 +3144,7 @@ unsafe fn draw_tab_general(
         rt,
         "Scroll step (%)",
         &res.fmt_body,
-        &rect(cl, 403.0, cl + 200.0, 429.0),
+        &rect(cl, 407.0, cl + 200.0, 433.0),
         text_brush,
     );
     draw_segment_button(
@@ -2964,9 +3162,9 @@ unsafe fn draw_tab_general(
         &res.fmt_button,
         &rect(
             layout.scroll_minus.right,
-            404.0,
+            408.0,
             layout.scroll_plus.left,
-            428.0,
+            432.0,
         ),
         text_brush,
     );
@@ -2978,6 +3176,26 @@ unsafe fn draw_tab_general(
         "+",
         false,
         state.hovered == SettingsHit::ScrollPlus,
+    );
+
+    // Bottom utility buttons
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.open_settings_btn,
+        &s.open_settings_label,
+        false,
+        state.hovered == SettingsHit::OpenSettingsFile,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.reset_settings_btn,
+        &s.reset_settings_label,
+        false,
+        state.hovered == SettingsHit::ResetSettings,
     );
 }
 
@@ -3023,10 +3241,28 @@ unsafe fn draw_tab_monitors(
             &rect(
                 card_l.card.left + 14.0,
                 card_l.card.top + 8.0,
-                card_l.card.right - 120.0,
+                card_l.move_up.left - 8.0,
                 card_l.card.top + 32.0,
             ),
             text_brush,
+        );
+        draw_segment_button(
+            rt,
+            res,
+            palette,
+            card_l.move_up,
+            "↑",
+            false,
+            state.hovered == SettingsHit::MonitorMoveUp(i),
+        );
+        draw_segment_button(
+            rt,
+            res,
+            palette,
+            card_l.move_down,
+            "↓",
+            false,
+            state.hovered == SettingsHit::MonitorMoveDown(i),
         );
         let badge_r = rect(
             card_l.card.right - 110.0,
@@ -3151,6 +3387,26 @@ unsafe fn draw_tab_monitors(
             "+",
             false,
             state.hovered == SettingsHit::MonitorMaxPlus(i),
+        );
+
+        let vcp_override = state
+            .settings
+            .user_vcp_overrides
+            .get(&m.id)
+            .or_else(|| state.settings.user_vcp_overrides.get(&m.key))
+            .copied();
+        let vcp_label = match vcp_override {
+            Some(code) => format!("VCP: 0x{code:02X}"),
+            None => s.vcp_auto_label.to_string(),
+        };
+        draw_segment_button(
+            rt,
+            res,
+            palette,
+            card_l.vcp_btn,
+            &vcp_label,
+            vcp_override.is_some(),
+            state.hovered == SettingsHit::MonitorCycleVcp(i),
         );
 
         let hidden = state
@@ -3408,6 +3664,21 @@ unsafe fn draw_tab_time(
                 state.hovered == SettingsHit::TimeRuleBrightPlus(i),
             );
 
+            let sun_lbl = rule
+                .sun_event
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(s.sun_fixed_label.as_ref());
+            draw_segment_button(
+                rt,
+                res,
+                palette,
+                row_l.sun_btn,
+                sun_lbl,
+                rule.sun_event.is_some(),
+                state.hovered == SettingsHit::TimeRuleCycleSun(i),
+            );
+
             draw_toggle(
                 rt,
                 palette,
@@ -3435,6 +3706,21 @@ unsafe fn draw_tab_time(
         false,
         state.hovered == SettingsHit::TimeRuleAdd,
     );
+    draw_text(
+        rt,
+        &format!(
+            "Lat {:.2} · Lon {:.2}",
+            state.settings.suncalc_lat, state.settings.suncalc_lon
+        ),
+        &res.fmt_caption,
+        &rect(
+            layout.time_add_btn.right + 16.0,
+            layout.time_add_btn.top,
+            layout.content_right,
+            layout.time_add_btn.bottom,
+        ),
+        muted_brush,
+    );
 }
 
 unsafe fn draw_tab_hotkeys(
@@ -3447,6 +3733,7 @@ unsafe fn draw_tab_hotkeys(
     sec_brush: &ID2D1SolidColorBrush,
     muted_brush: &ID2D1SolidColorBrush,
 ) {
+    let s = state.strings;
     if state.settings.hotkeys.is_empty() {
         draw_card_bg(
             rt,
@@ -3472,63 +3759,77 @@ unsafe fn draw_tab_hotkeys(
             &rect(layout.content_left + 14.0, 112.0, layout.content_right - 14.0, 146.0),
             muted_brush,
         );
-        return;
-    }
-
-    for (i, row_l) in layout.hotkey_rows.iter().enumerate() {
-        let Some(hk) = state.settings.hotkeys.get(i) else {
-            break;
-        };
-        draw_card_bg(rt, palette, row_l.row);
-        draw_text(
-            rt,
-            &hk.name,
-            &res.fmt_body_semibold,
-            &rect(
-                row_l.row.left + 14.0,
-                row_l.row.top + 4.0,
-                row_l.toggle.left - 120.0,
-                row_l.row.top + 26.0,
-            ),
-            text_brush,
-        );
-        draw_text(
-            rt,
-            &hk.action,
-            &res.fmt_caption,
-            &rect(
-                row_l.row.left + 14.0,
-                row_l.row.top + 24.0,
-                row_l.toggle.left - 120.0,
-                row_l.row.bottom - 4.0,
-            ),
-            muted_brush,
-        );
-        let key_r = rect(
-            row_l.toggle.left - 118.0,
-            row_l.row.top + 11.0,
-            row_l.toggle.left - 12.0,
-            row_l.row.bottom - 11.0,
-        );
-        if let Ok(bg) = rt.CreateSolidColorBrush(&palette.badge_bg, None) {
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: key_r,
-                    radiusX: 4.0,
-                    radiusY: 4.0,
-                },
-                &bg,
+    } else {
+        for (i, row_l) in layout.hotkey_rows.iter().enumerate() {
+            let Some(hk) = state.settings.hotkeys.get(i) else {
+                break;
+            };
+            draw_card_bg(rt, palette, row_l.row);
+            draw_text(
+                rt,
+                &hk.name,
+                &res.fmt_body_semibold,
+                &rect(
+                    row_l.row.left + 14.0,
+                    row_l.row.top + 4.0,
+                    row_l.toggle.left - 116.0,
+                    row_l.row.top + 26.0,
+                ),
+                text_brush,
+            );
+            let act_hovered = state.hovered == SettingsHit::HotkeyCycleAction(i);
+            draw_text(
+                rt,
+                &hk.action,
+                &res.fmt_caption,
+                &row_l.action_btn,
+                if act_hovered { text_brush } else { muted_brush },
+            );
+            let key_r = rect(
+                row_l.toggle.left - 110.0,
+                row_l.row.top + 11.0,
+                row_l.toggle.left - 10.0,
+                row_l.row.bottom - 11.0,
+            );
+            if let Ok(bg) = rt.CreateSolidColorBrush(&palette.badge_bg, None) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: key_r,
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    },
+                    &bg,
+                );
+            }
+            draw_text(rt, &hk.accelerator, &res.fmt_badge, &key_r, sec_brush);
+            draw_toggle(
+                rt,
+                palette,
+                row_l.toggle,
+                hk.enabled,
+                state.hovered == SettingsHit::HotkeyToggle(i),
+            );
+            draw_segment_button(
+                rt,
+                res,
+                palette,
+                row_l.remove_btn,
+                "×",
+                false,
+                state.hovered == SettingsHit::HotkeyRemove(i),
             );
         }
-        draw_text(rt, &hk.accelerator, &res.fmt_badge, &key_r, sec_brush);
-        draw_toggle(
-            rt,
-            palette,
-            row_l.toggle,
-            hk.enabled,
-            state.hovered == SettingsHit::HotkeyToggle(i),
-        );
     }
+
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.hotkey_add_btn,
+        &s.add_hotkey_label,
+        false,
+        state.hovered == SettingsHit::HotkeyAdd,
+    );
 }
 
 unsafe fn draw_tab_sensor(

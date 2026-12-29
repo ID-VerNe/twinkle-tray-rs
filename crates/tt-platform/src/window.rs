@@ -1,5 +1,11 @@
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +48,59 @@ pub fn is_tray_window_class(class_name: &str) -> bool {
             | "NotifyIconOverflowWindow"
             | "TopLevelWindowForOverflowXamlIsland"
     )
+}
+
+/// Returns true if `(x, y)` falls inside the half-open screen rectangle `[left, right) x [top, bottom)`.
+pub fn point_in_rect(x: i32, y: i32, left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    x >= left && x < right && y >= top && y < bottom
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Returns true if screen coordinates `(x, y)` lie over the primary taskbar
+/// (`Shell_TrayWnd`) or any secondary monitor taskbar (`Shell_SecondaryTrayWnd`).
+pub fn is_point_over_taskbar(x: i32, y: i32) -> bool {
+    let primary_class = to_wide_null("Shell_TrayWnd");
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(primary_class.as_ptr()), PCWSTR::null()) } {
+        if !hwnd.0.is_null() {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+                && point_in_rect(x, y, rect.left, rect.top, rect.right, rect.bottom)
+            {
+                return true;
+            }
+        }
+    }
+
+    let secondary_class = to_wide_null("Shell_SecondaryTrayWnd");
+    let mut prev = HWND::default();
+    loop {
+        let next = unsafe {
+            FindWindowExW(
+                HWND::default(),
+                prev,
+                PCWSTR(secondary_class.as_ptr()),
+                PCWSTR::null(),
+            )
+        };
+        let Ok(hwnd) = next else {
+            break;
+        };
+        if hwnd.0.is_null() {
+            break;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+            && point_in_rect(x, y, rect.left, rect.top, rect.right, rect.bottom)
+        {
+            return true;
+        }
+        prev = hwnd;
+    }
+
+    false
 }
 
 pub fn get_foreground_window_info() -> Option<ActiveWindowInfo> {

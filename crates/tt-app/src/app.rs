@@ -8,18 +8,20 @@ use std::time::{Duration, Instant};
 use tt_automation::light_sensor::{
     FakeLightSensor, LightSensorBackend, LuxCurvePoint, WindowsAmbientLightSensor,
 };
+use tt_automation::power::{decode_power_broadcast, PowerEvent, PowerNotificationGuard};
 use tt_automation::scheduler::{AdjustmentEvent, SchedulerConfig, TimeScheduler};
 use tt_core::{
-    apply_linked_delta_with_settings, default_settings_path, format_tray_tooltip,
-    load_settings_or_default, remap_from_hardware, remap_to_hardware, resolve_remap, save_settings,
-    set_monitor_remap, split_extended_minimum, AdjustmentTimeRule, AppSettings, BackdropMode,
-    HotkeyBinding, MonitorInfo, OverlayStyle, StoragePaths, ThemeMode,
+    apply_linked_delta_with_settings, average_tray_brightness, default_settings_path,
+    format_tray_tooltip, load_settings_or_default, remap_from_hardware, remap_to_hardware,
+    resolve_remap, save_settings, set_monitor_remap, split_extended_minimum, AdjustmentTimeRule,
+    AppSettings, BackdropMode, HotkeyBinding, MonitorInfo, OverlayStyle, StoragePaths, ThemeMode,
     EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
 use tt_platform::cli::{BrightnessOp, CliArgs};
 use tt_platform::hotkey::{parse_accelerator, register_hotkey, unregister_hotkey};
+use tt_platform::pipe::{NamedPipeServer, PipeRequest};
 use tt_platform::single_instance::decode_copydata;
 use tt_updater::{
     check_for_updates, download_and_verify, select_portable_asset, write_apply_script,
@@ -45,17 +47,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE,
     TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_UP,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
-    WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    RegisterClassExW, SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG,
+    SC_MONITORPOWER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU,
 };
 
 use crate::ipc::{IpcClient, IpcMessage, WorkerStatus, WM_APP_IPC};
@@ -76,6 +81,7 @@ use crate::tray::{
 };
 
 const WM_APP_UPDATE: u32 = 0x8000 + 3; // WM_APP + 3
+const WM_APP_PIPE: u32 = 0x8000 + 4; // WM_APP + 4
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
 const WM_RBUTTONUP_MSG: u32 = 0x0205;
@@ -172,6 +178,9 @@ struct AppState {
     storage_label: String,
     update_status: UpdateStatus,
     update_rx: Option<Receiver<UpdateStatus>>,
+    pipe_server: Option<NamedPipeServer>,
+    pipe_rx: Option<Receiver<PipeRequest>>,
+    _power_guard: Option<PowerNotificationGuard>,
 }
 
 impl AppState {
@@ -226,6 +235,8 @@ impl AppState {
         if let Some(tray) = self.tray.as_mut() {
             let tip = format_tray_tooltip(&self.monitors, &self.settings, false);
             tray.update_tooltip(&tip);
+            let avg = average_tray_brightness(&self.monitors, &self.settings);
+            tray.update_style_and_percent(&self.settings.tray_icon_style, avg);
         }
     }
 
@@ -762,6 +773,9 @@ impl AppState {
 
     fn apply_cli_command(&mut self, cli: &CliArgs) -> Vec<DeferredAction> {
         let mut actions = Vec::new();
+        if cli.use_time {
+            actions.extend(self.run_automation_tick());
+        }
         if cli.settings {
             actions.push(DeferredAction::ShowSettings);
         }
@@ -951,15 +965,79 @@ impl AppState {
     }
 
     fn sleep_all_displays(&mut self) {
-        if let Some(ipc) = self.ipc.as_ref() {
-            for m in &mut self.monitors {
-                if m.supports_power {
-                    m.power_on = false;
-                    ipc.set_power(m.id.clone(), false);
+        if self.settings.sleep_action == "ddc" {
+            if let Some(ipc) = self.ipc.as_ref() {
+                for m in &mut self.monitors {
+                    if m.supports_power {
+                        m.power_on = false;
+                        ipc.set_power(m.id.clone(), false);
+                    }
                 }
             }
+            self.render_panel();
+        } else {
+            unsafe {
+                let _ = SendNotifyMessageW(
+                    HWND_BROADCAST,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_MONITORPOWER as usize),
+                    LPARAM(2),
+                );
+            }
         }
-        self.render_panel();
+    }
+
+    fn drain_pipe(&mut self) -> Vec<DeferredAction> {
+        let mut reqs = Vec::new();
+        if let Some(rx) = self.pipe_rx.as_ref() {
+            while let Ok(req) = rx.try_recv() {
+                reqs.push(req);
+            }
+        }
+        let mut actions = Vec::new();
+        for req in reqs {
+            if req.args.list {
+                let json = serde_json::to_string(&self.monitors).unwrap_or_else(|_| "[]".into());
+                let _ = req.reply.try_send(json);
+                continue;
+            }
+            actions.extend(self.apply_cli_command(&req.args));
+            let _ = req.reply.try_send("ok".into());
+        }
+        actions
+    }
+
+    fn open_settings_file(&self) {
+        let path = default_settings_path();
+        let wide_path: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide_path.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    fn reset_settings(&mut self) -> Vec<DeferredAction> {
+        let keep_mock = self.settings.use_mock_monitors;
+        self.settings = AppSettings::default();
+        self.settings.use_mock_monitors = keep_mock;
+        self.settings_scroll_y = 0.0;
+        self.save_settings();
+        let mut acts = self.refresh_palette();
+        self.update_tray_tooltip();
+        acts.push(DeferredAction::SyncAutomationTimer);
+        acts.push(DeferredAction::ReregisterHotkeys);
+        acts.push(DeferredAction::ResizePanelIfVisible);
+        acts
     }
 
     fn handle_hotkey_delta(&mut self, sign: i32) -> Vec<DeferredAction> {
@@ -1332,6 +1410,21 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         check_updates_label: fixed("Check for updates", "检查更新"),
         update_available_label: fixed("Update available", "发现新版本"),
         up_to_date_label: fixed("Up to date", "已是最新"),
+        sleep_action_label: fixed("Sleep action", "休眠方式"),
+        sleep_windows_label: fixed("Windows", "Windows"),
+        sleep_ddc_label: fixed("DDC 0xD6", "DDC 0xD6"),
+        tray_style_label: fixed("Tray icon", "托盘图标"),
+        tray_sun_label: fixed("Sun", "太阳"),
+        tray_percent_label: fixed("Percent", "百分比"),
+        open_settings_label: fixed("Open settings.json", "打开配置文件"),
+        reset_settings_label: pick(
+            "SETTINGS_GENERAL_RESET_BUTTON",
+            "Reset settings",
+            "重置设置",
+        ),
+        add_hotkey_label: pick("SETTINGS_HOTKEYS_ADD", "+ Add Hotkey", "添加快捷键"),
+        vcp_auto_label: fixed("Auto", "自动"),
+        sun_fixed_label: fixed("Fixed", "固定"),
     }
 }
 
@@ -1717,6 +1810,9 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             storage_label,
             update_status: UpdateStatus::Idle,
             update_rx: None,
+            pipe_server: None,
+            pipe_rx: None,
+            _power_guard: None,
         }));
 
         let state_ptr_panel = Rc::into_raw(state.clone());
@@ -1792,6 +1888,13 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             s.tray = Some(TrayIcon::new(panel_hwnd, taskbar_uses_dark_theme()));
             s.ipc = Some(IpcClient::start(panel_hwnd, s.settings.use_mock_monitors));
             s.registered_hotkeys = register_configured_hotkeys(panel_hwnd, &s.settings.hotkeys);
+            if let Ok((srv, rx)) =
+                NamedPipeServer::start_default(panel_hwnd.0 as isize, WM_APP_PIPE)
+            {
+                s.pipe_server = Some(srv);
+                s.pipe_rx = Some(rx);
+            }
+            s._power_guard = PowerNotificationGuard::register(panel_hwnd).ok();
         }
 
         let mut startup_actions = vec![DeferredAction::SyncAutomationTimer];
@@ -1811,6 +1914,11 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
 
         if let Ok(mut s) = state.try_borrow_mut() {
             unregister_all_hotkeys(panel_hwnd, &mut s.registered_hotkeys);
+            if let Some(mut pipe) = s.pipe_server.take() {
+                pipe.shutdown();
+            }
+            s.pipe_rx = None;
+            s._power_guard = None;
             if let Some(ipc) = s.ipc.take() {
                 ipc.shutdown();
             }
@@ -2274,6 +2382,45 @@ unsafe extern "system" fn panel_wnd_proc(
             execute_actions(state, acts);
             LRESULT(0)
         }
+        WM_APP_PIPE => {
+            let acts = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.drain_pipe())
+                .unwrap_or_default();
+            execute_actions(state, acts);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if let Ok(s) = state.try_borrow() {
+                if let Some(ipc) = s.ipc.as_ref() {
+                    ipc.refresh();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if let Some(ev) = decode_power_broadcast(wparam.0, lparam.0) {
+                if matches!(ev, PowerEvent::ResumeAutomatic | PowerEvent::ResumeSuspend) {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            if let Some(ipc) = s.ipc.as_ref() {
+                                ipc.refresh();
+                            }
+                            if s.settings.check_time_at_startup_after_sleep {
+                                s.run_automation_tick()
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                }
+            }
+            LRESULT(1)
+        }
         WM_SETTINGCHANGE => {
             let mut acts = state
                 .try_borrow_mut()
@@ -2705,9 +2852,115 @@ unsafe extern "system" fn settings_wnd_proc(
                             changed = true;
                         }
                     }
+                    SettingsHit::SleepActionWindows => {
+                        s.settings.sleep_action = "ps".into();
+                        changed = true;
+                    }
+                    SettingsHit::SleepActionDdc => {
+                        s.settings.sleep_action = "ddc".into();
+                        changed = true;
+                    }
+                    SettingsHit::TrayStyleSun => {
+                        s.settings.tray_icon_style = "sun".into();
+                        s.update_tray_tooltip();
+                        changed = true;
+                    }
+                    SettingsHit::TrayStylePercent => {
+                        s.settings.tray_icon_style = "percent".into();
+                        s.update_tray_tooltip();
+                        changed = true;
+                    }
+                    SettingsHit::OpenSettingsFile => {
+                        s.open_settings_file();
+                    }
+                    SettingsHit::ResetSettings => {
+                        acts.extend(s.reset_settings());
+                        changed = false;
+                        acts.push(DeferredAction::RenderSettings);
+                        acts.push(DeferredAction::RenderPanel);
+                    }
+                    SettingsHit::MonitorMoveUp(i) => {
+                        if i > 0 && i < s.monitors.len() {
+                            s.monitors.swap(i, i - 1);
+                            s.settings.display_order =
+                                s.monitors.iter().map(|m| m.key.clone()).collect();
+                            acts.push(DeferredAction::ResizePanelIfVisible);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorMoveDown(i) => {
+                        if i + 1 < s.monitors.len() {
+                            s.monitors.swap(i, i + 1);
+                            s.settings.display_order =
+                                s.monitors.iter().map(|m| m.key.clone()).collect();
+                            acts.push(DeferredAction::ResizePanelIfVisible);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::MonitorCycleVcp(i) => {
+                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                            let cur = s.settings.user_vcp_overrides.get(&key).copied();
+                            let next = match cur {
+                                None => Some(0x10),
+                                Some(0x10) => Some(0x13),
+                                Some(0x13) => Some(0x6B),
+                                Some(0x6B) => Some(0x12),
+                                _ => None,
+                            };
+                            if let Some(code) = next {
+                                s.settings.user_vcp_overrides.insert(key, code);
+                            } else {
+                                s.settings.user_vcp_overrides.remove(&key);
+                            }
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::TimeRuleCycleSun(i) => {
+                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                            r.sun_event = match r.sun_event.as_deref() {
+                                None => Some("sunrise".into()),
+                                Some("sunrise") => Some("sunset".into()),
+                                Some("sunset") => Some("goldenHour".into()),
+                                Some("goldenHour") => Some("dusk".into()),
+                                _ => None,
+                            };
+                            changed = true;
+                        }
+                    }
                     SettingsHit::HotkeyToggle(i) => {
                         if let Some(hk) = s.settings.hotkeys.get_mut(i) {
                             hk.enabled = !hk.enabled;
+                            acts.push(DeferredAction::ReregisterHotkeys);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::HotkeyRemove(i) => {
+                        if i < s.settings.hotkeys.len() {
+                            s.settings.hotkeys.remove(i);
+                            acts.push(DeferredAction::ReregisterHotkeys);
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::HotkeyCycleAction(i) => {
+                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                            hk.action = match hk.action.as_str() {
+                                "brightness_up" => "brightness_down".into(),
+                                "brightness_down" => "toggle_panel".into(),
+                                _ => "brightness_up".into(),
+                            };
+                            changed = true;
+                        }
+                    }
+                    SettingsHit::HotkeyAdd => {
+                        if s.settings.hotkeys.len() < 6 {
+                            let idx = s.settings.hotkeys.len() + 1;
+                            s.settings.hotkeys.push(HotkeyBinding {
+                                id: format!("hk_{idx}"),
+                                name: format!("Shortcut {idx}"),
+                                accelerator: "Ctrl+Alt+B".into(),
+                                action: "toggle_panel".into(),
+                                enabled: true,
+                            });
                             acts.push(DeferredAction::ReregisterHotkeys);
                             changed = true;
                         }

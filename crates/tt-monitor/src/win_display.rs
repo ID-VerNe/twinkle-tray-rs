@@ -14,13 +14,14 @@ use tt_core::{
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::{
     CapabilitiesRequestAndCapabilitiesReply, DestroyPhysicalMonitors, DisplayConfigGetDeviceInfo,
-    GetCapabilitiesStringLength, GetDisplayConfigBufferSizes, GetMonitorBrightness,
-    GetMonitorContrast, GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR,
-    GetVCPFeatureAndVCPFeatureReply, QueryDisplayConfig, SetMonitorBrightness, SetMonitorContrast,
-    SetVCPFeature, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DisplayConfigSetDeviceInfo, GetCapabilitiesStringLength, GetDisplayConfigBufferSizes,
+    GetMonitorBrightness, GetMonitorContrast, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, QueryDisplayConfig,
+    SetMonitorBrightness, SetMonitorContrast, SetVCPFeature,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
@@ -70,14 +71,39 @@ extern "system" {
     fn SetDeviceGammaRamp(hdc: HDC, lp_ramp: *const c_void) -> i32;
 }
 
+/// Internal DisplayConfig device info types matching `src/modules/windows-hdr/windows-hdr.cc`.
+const DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL: i32 = 0xFFFF_FFEEu32 as i32;
+const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: i32 = 15;
+const ADVANCED_COLOR_MODE_HDR: u32 = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct DisplayConfigSetSdrWhiteLevel {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    sdr_white_level: u32,
+    final_value: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DisplayConfigGetAdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    value: u32,
+    color_encoding: u32,
+    bits_per_color_channel: u32,
+    active_color_mode: u32,
+}
+
 /// Internal tracking info for an enumerated Windows monitor.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct MonitorTarget {
     gdi_name: String,
     info: MonitorInfo,
     vcp_code: Option<u8>,
     use_high_level_ddc: bool,
     use_lcd_ioctl: bool,
+    use_wmi_com: bool,
+    path: DISPLAYCONFIG_PATH_INFO,
 }
 
 /// Cached DDC/CI capabilities per monitor ID so slow I2C queries (especially
@@ -236,6 +262,7 @@ impl MonitorBackend for WindowsBackend {
             let mut vcp_code = None;
             let mut use_high_level_ddc = false;
             let mut use_lcd_ioctl = false;
+            let mut use_wmi_com = false;
 
             if is_internal {
                 if let Some(level) = lcd_brightness {
@@ -245,10 +272,17 @@ impl MonitorBackend for WindowsBackend {
                     info.brightness_max = 100;
                     info.monitor_type = MonitorType::Wmi;
                     use_lcd_ioctl = true;
+                } else if let Some(level) = crate::wmi::query_wmi_brightness() {
+                    info.brightness = level;
+                    info.brightness_raw = u32::from(level);
+                    info.brightness_min = 0;
+                    info.brightness_max = 100;
+                    info.monitor_type = MonitorType::Wmi;
+                    use_wmi_com = true;
                 }
             }
 
-            if !use_lcd_ioctl {
+            if !use_lcd_ioctl && !use_wmi_com {
                 if let Some(&hmonitor) = hmonitors.get(&gdi_name) {
                     let cached_caps = self.caps_cache.get(&info.id);
                     let probe = probe_ddc_monitor(
@@ -321,6 +355,8 @@ impl MonitorBackend for WindowsBackend {
                 vcp_code,
                 use_high_level_ddc,
                 use_lcd_ioctl,
+                use_wmi_com,
+                path,
             });
         }
 
@@ -334,6 +370,9 @@ impl MonitorBackend for WindowsBackend {
 
         let (applied, raw) = if target.use_lcd_ioctl {
             set_lcd_brightness(clamped)?;
+            (clamped, u32::from(clamped))
+        } else if target.use_wmi_com {
+            crate::wmi::set_wmi_brightness(clamped).map_err(BackendError::io)?;
             (clamped, u32::from(clamped))
         } else {
             let raw = percent_to_raw(
@@ -525,10 +564,34 @@ impl MonitorBackend for WindowsBackend {
             )));
         }
         let clamped = clamp_percent(i32::from(percent));
-        let nits = percent_to_sdr_nits(clamped);
-        Err(BackendError::unsupported(format!(
-            "setting SDR white level ({nits:.0} nits) is not supported on this Windows build"
-        )))
+        let mut nits = percent_to_sdr_nits(clamped).round() as i32;
+        nits = nits.clamp(80, 480);
+        if nits % 4 != 0 {
+            nits += 4 - (nits % 4);
+        }
+        let sdr_white_level = (nits as u32) * 1000 / 80;
+        let mut req = DisplayConfigSetSdrWhiteLevel {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(
+                    DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL,
+                ),
+                size: size_of::<DisplayConfigSetSdrWhiteLevel>() as u32,
+                adapterId: target.path.targetInfo.adapterId,
+                id: target.path.targetInfo.id,
+            },
+            sdr_white_level,
+            final_value: 1,
+        };
+        let res = unsafe { DisplayConfigSetDeviceInfo(&mut req.header) };
+        if res != 0 {
+            return Err(BackendError::io(format!(
+                "DisplayConfigSetDeviceInfo(SET_SDR_WHITE_LEVEL) failed with status {res}"
+            )));
+        }
+        if let Some(t) = self.find_target_mut(id) {
+            t.info.sdr_white_level_nits = Some(nits as f32);
+        }
+        Ok((clamped, nits as u32))
     }
 
     fn set_gamma_brightness(&mut self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
@@ -920,6 +983,25 @@ fn get_target_device_info(path: &DISPLAYCONFIG_PATH_INFO) -> Option<TargetDevice
 }
 
 fn query_hdr_active(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    // Prefer Win11 24H2+ GET_ADVANCED_COLOR_INFO_2 (type 15) which distinguishes
+    // true HDR from SDR with Auto Color Management.
+    let mut req2 = DisplayConfigGetAdvancedColorInfo2 {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(
+                DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
+            ),
+            size: size_of::<DisplayConfigGetAdvancedColorInfo2>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        ..Default::default()
+    };
+    let res2 = unsafe { DisplayConfigGetDeviceInfo(&mut req2.header) };
+    if res2 == 0 {
+        return req2.active_color_mode == ADVANCED_COLOR_MODE_HDR;
+    }
+
+    // Fallback to legacy DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO on older Windows builds.
     let mut req = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,

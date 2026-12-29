@@ -154,6 +154,13 @@ fn settings_defaults_roundtrip_and_compat() {
     assert_eq!(defaults.scroll_amount, 2);
     assert_eq!(defaults.hotkey_percent, 10);
     assert!(!defaults.use_mock_monitors);
+    assert_eq!(defaults.tray_icon_style, "sun");
+    assert_eq!(defaults.override_taskbar_position, None);
+    assert_eq!(defaults.override_taskbar_gap, None);
+    assert_eq!(defaults.suncalc_lat, 0.0);
+    assert_eq!(defaults.suncalc_lon, 0.0);
+    assert!(!defaults.udp_enabled);
+    assert_eq!(defaults.udp_port, 14715);
     assert_eq!(defaults.sleep_action, "ps");
     assert_eq!(defaults.ddc_power_off_value, 5);
     assert!(defaults.enable_contrast);
@@ -187,8 +194,17 @@ fn settings_defaults_roundtrip_and_compat() {
         adjustment_times: vec![AdjustmentTimeRule {
             time: "22:00".to_string(),
             brightness: 25,
+            sun_event: Some("sunset".to_string()),
+            offset_minutes: -15,
             ..Default::default()
         }],
+        suncalc_lat: 39.9042,
+        suncalc_lon: 116.4074,
+        tray_icon_style: "percent".to_string(),
+        override_taskbar_position: Some("bottom".to_string()),
+        override_taskbar_gap: Some(12),
+        udp_enabled: true,
+        udp_port: 14720,
         ..AppSettings::default()
     };
     save_settings(&path, &custom).unwrap();

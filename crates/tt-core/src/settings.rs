@@ -59,6 +59,8 @@ pub struct AdjustmentTimeRule {
     pub brightness: u8,
     pub individual_monitors: BTreeMap<String, u8>,
     pub enabled: bool,
+    pub sun_event: Option<String>,
+    pub offset_minutes: i32,
 }
 
 impl Default for AdjustmentTimeRule {
@@ -68,6 +70,8 @@ impl Default for AdjustmentTimeRule {
             brightness: 80,
             individual_monitors: BTreeMap::new(),
             enabled: true,
+            sun_event: None,
+            offset_minutes: 0,
         }
     }
 }
@@ -128,6 +132,13 @@ pub struct AppSettings {
     pub scroll_amount: u8,
     pub hotkey_percent: u8,
     pub use_mock_monitors: bool,
+    pub tray_icon_style: String,
+    pub override_taskbar_position: Option<String>,
+    pub override_taskbar_gap: Option<i32>,
+    pub suncalc_lat: f64,
+    pub suncalc_lon: f64,
+    pub udp_enabled: bool,
+    pub udp_port: u16,
     pub sleep_action: String,
     pub ddc_power_off_value: u8,
     pub enable_contrast: bool,
@@ -171,6 +182,13 @@ impl Default for AppSettings {
             scroll_amount: 2,
             hotkey_percent: 10,
             use_mock_monitors: false,
+            tray_icon_style: "sun".to_string(),
+            override_taskbar_position: None,
+            override_taskbar_gap: None,
+            suncalc_lat: 0.0,
+            suncalc_lon: 0.0,
+            udp_enabled: false,
+            udp_port: 14715,
             sleep_action: "ps".to_string(),
             ddc_power_off_value: 5,
             enable_contrast: true,

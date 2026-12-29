@@ -46,6 +46,9 @@ pub struct TrayIcon {
     hwnd: HWND,
     icon: HICON,
     added: bool,
+    dark_taskbar: bool,
+    icon_style: String,
+    percent: Option<u8>,
 }
 
 impl TrayIcon {
@@ -55,13 +58,42 @@ impl TrayIcon {
             hwnd,
             icon,
             added: false,
+            dark_taskbar,
+            icon_style: "sun".to_string(),
+            percent: None,
         };
         tray.add();
         tray
     }
 
     pub fn update_theme(&mut self, dark_taskbar: bool) {
-        let new_icon = create_sun_icon(32, dark_taskbar);
+        if self.dark_taskbar == dark_taskbar {
+            return;
+        }
+        self.dark_taskbar = dark_taskbar;
+        self.rebuild_icon();
+    }
+
+    pub fn update_style_and_percent(&mut self, style: &str, percent: Option<u8>) {
+        let changed = self.icon_style != style || self.percent != percent;
+        if !changed {
+            return;
+        }
+        self.icon_style = style.to_string();
+        self.percent = percent;
+        self.rebuild_icon();
+    }
+
+    fn rebuild_icon(&mut self) {
+        let new_icon = if self.icon_style == "percent" {
+            if let Some(p) = self.percent {
+                create_percent_icon(32, self.dark_taskbar, p)
+            } else {
+                create_sun_icon(32, self.dark_taskbar)
+            }
+        } else {
+            create_sun_icon(32, self.dark_taskbar)
+        };
         if !new_icon.is_invalid() {
             if !self.icon.is_invalid() {
                 unsafe {
@@ -261,6 +293,103 @@ fn create_sun_icon(size: i32, dark_taskbar: bool) -> HICON {
         }
     }
 
+    create_hicon_from_bgra(size, &bgra)
+}
+
+/// Renders a crisp numeric brightness percentage (0..=100) directly inside a 32x32 taskbar icon.
+fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
+    let w = size as usize;
+    let h = size as usize;
+    let mut bgra = vec![0u8; w * h * 4];
+
+    let (cr, cg, cb): (u8, u8, u8) = if dark_taskbar {
+        (248, 248, 248)
+    } else {
+        (24, 24, 24)
+    };
+
+    // Subtle rounded badge border
+    let mut plot = |x: i32, y: i32, a: f32| {
+        if x < 0 || y < 0 || x >= size || y >= size {
+            return;
+        }
+        let idx = (y as usize * w + x as usize) * 4;
+        let cur_a = bgra[idx + 3] as f32 / 255.0;
+        let next_a = cur_a.max(a.clamp(0.0, 1.0));
+        bgra[idx] = (cb as f32 * next_a) as u8;
+        bgra[idx + 1] = (cg as f32 * next_a) as u8;
+        bgra[idx + 2] = (cr as f32 * next_a) as u8;
+        bgra[idx + 3] = (255.0 * next_a) as u8;
+    };
+
+    // 4x7 crisp bitmap digits scaled 2x or 3x to fill 32x32 legibly
+    let text = if percent >= 100 {
+        "99".to_string() // 2-digit fit for max legibility at 16px tray size
+    } else {
+        format!("{percent}")
+    };
+    let digits: Vec<char> = text.chars().collect();
+    let scale: i32 = if digits.len() == 1 { 3 } else { 3 };
+    let glyph_w = 4 * scale;
+    let glyph_h = 7 * scale;
+    let gap = if digits.len() == 2 { 2 } else { 0 };
+    let total_w = (digits.len() as i32) * glyph_w + ((digits.len() as i32 - 1) * gap);
+    let start_x = (size - total_w) / 2;
+    let start_y = (size - glyph_h) / 2;
+
+    for (di, ch) in digits.iter().enumerate() {
+        let bits = glyph_4x7(*ch);
+        let gx = start_x + (di as i32) * (glyph_w + gap);
+        for row in 0..7 {
+            let mask = bits[row];
+            for col in 0..4 {
+                if (mask & (1 << (3 - col))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            plot(
+                                gx + col * scale + sx,
+                                start_y + row as i32 * scale + sy,
+                                1.0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtle brightness underline bar along bottom edge
+    let bar_max_w = size - 4;
+    let bar_w = ((percent.min(100) as i32) * bar_max_w) / 100;
+    for y in (size - 4)..(size - 2) {
+        for x in 2..(2 + bar_max_w) {
+            let a = if x < 2 + bar_w { 0.95 } else { 0.25 };
+            plot(x, y, a);
+        }
+    }
+
+    create_hicon_from_bgra(size, &bgra)
+}
+
+fn glyph_4x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b0110, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b0110],
+        '1' => [0b0010, 0b0110, 0b0010, 0b0010, 0b0010, 0b0010, 0b0111],
+        '2' => [0b0110, 0b1001, 0b0001, 0b0010, 0b0100, 0b1000, 0b1111],
+        '3' => [0b0110, 0b1001, 0b0001, 0b0110, 0b0001, 0b1001, 0b0110],
+        '4' => [0b0001, 0b0011, 0b0101, 0b1001, 0b1111, 0b0001, 0b0001],
+        '5' => [0b1111, 0b1000, 0b1110, 0b0001, 0b0001, 0b1001, 0b0110],
+        '6' => [0b0110, 0b1000, 0b1110, 0b1001, 0b1001, 0b1001, 0b0110],
+        '7' => [0b1111, 0b0001, 0b0010, 0b0010, 0b0100, 0b0100, 0b0100],
+        '8' => [0b0110, 0b1001, 0b1001, 0b0110, 0b1001, 0b1001, 0b0110],
+        '9' => [0b0110, 0b1001, 0b1001, 0b0111, 0b0001, 0b0010, 0b0100],
+        _ => [0; 7],
+    }
+}
+
+fn create_hicon_from_bgra(size: i32, bgra: &[u8]) -> HICON {
+    let w = size as usize;
+    let h = size as usize;
     unsafe {
         let color_bmp = CreateBitmap(size, size, 1, 32, Some(bgra.as_ptr().cast()));
         let mask_bytes = vec![0u8; w * h / 8];

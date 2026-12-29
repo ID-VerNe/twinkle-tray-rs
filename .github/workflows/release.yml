@@ -70,6 +70,19 @@ jobs:
           TWINKLE_TRAY_RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: cargo build --release --workspace --locked
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 --allow-downgrade -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          & $iscc 'installer\twinkle-tray-rs.iss' "/DAppVersion=${{ steps.version.outputs.version }}" "/DWinVersion=${{ steps.version.outputs.win_version }}"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
       - name: Package portable build
         shell: pwsh
         run: |
@@ -139,6 +152,7 @@ jobs:
           body_path: dist/release-notes.md
           fail_on_unmatched_files: false
           files: |
+            dist/twinkle-tray-rs-${{ needs.build.outputs.version }}-setup.exe
             dist/twinkle-tray-rs-${{ needs.build.outputs.version }}-portable-x64.zip
             dist/SHA256SUMS
             dist/SHA256SUMS.sig
