@@ -3336,7 +3336,7 @@ unsafe fn draw_tab_general(
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
     text_brush: &ID2D1SolidColorBrush,
-    _muted_brush: &ID2D1SolidColorBrush,
+    muted_brush: &ID2D1SolidColorBrush,
 ) {
     let cl = layout.content_left;
     let s = state.strings;
