@@ -15,7 +15,7 @@ pub struct LanguageInfo {
 pub const LANGUAGES: &[LanguageInfo] = &[
     LanguageInfo {
         code: "ar",
-        name: "إنجليزي",
+        name: "العربية",
         is_rtl: true,
     },
     LanguageInfo {
@@ -25,7 +25,7 @@ pub const LANGUAGES: &[LanguageInfo] = &[
     },
     LanguageInfo {
         code: "bn",
-        name: "ইংরেজি",
+        name: "বাংলা",
         is_rtl: false,
     },
     LanguageInfo {
@@ -140,7 +140,7 @@ pub const LANGUAGES: &[LanguageInfo] = &[
     },
     LanguageInfo {
         code: "pt-BR",
-        name: "Inglês",
+        name: "Português (Brasil)",
         is_rtl: false,
     },
     LanguageInfo {
@@ -170,7 +170,7 @@ pub const LANGUAGES: &[LanguageInfo] = &[
     },
     LanguageInfo {
         code: "ta",
-        name: "ஆங்கிலம்",
+        name: "தமிழ்",
         is_rtl: false,
     },
     LanguageInfo {

@@ -82,16 +82,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, BS_DEFPUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    GWLP_USERDATA, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
-    PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_QUIT, WM_SETFOCUS, WM_SETFONT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    GWLP_USERDATA, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MINMAXINFO, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_GETOBJECT, WM_HOTKEY, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_QUIT, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_LAYOUTRTL,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 use crate::a11y_tree::{
@@ -108,16 +109,17 @@ use crate::memory::{
 };
 use crate::renderer::{
     clamp_panel_focus, clamp_settings_focus, compute_scroll_for_rect, draw_brightness_panel,
-    draw_overlay, draw_settings_window, footer_tooltip_text, hotkey_action_has_preset,
+    draw_overlay_with_rtl, draw_settings_window, footer_tooltip_text, hotkey_action_has_preset,
     hotkey_action_has_target, is_scrollable_settings_hit, overlay_dimensions,
-    resolve_active_footer_tooltip, step_focus_index, BannerSeverity, BrushCache, HotkeyRegStatus,
-    PanelBanner, PanelHit, PanelLayout, PanelLayoutCache, PanelRenderState, PanelStrings,
-    RenderResources, SettingsHit, SettingsLayout, SettingsLayoutCache, SettingsRenderState,
-    SettingsTab, SliderKind, UpdateViewState, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP,
-    SETTINGS_WIDTH_DIP,
+    panel_width_for_text_scale, resolve_active_footer_tooltip, step_focus_index, BannerSeverity,
+    BrushCache, HotkeyRegStatus, PanelBanner, PanelHit, PanelLayout, PanelLayoutCache,
+    PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsLayout,
+    SettingsLayoutCache, SettingsRenderState, SettingsTab, SliderKind, UpdateViewState,
+    MIN_SETTINGS_HEIGHT_DIP, MIN_SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{
-    apply_dwm_styling, build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark,
+    apply_dwm_styling, build_high_contrast_palette, build_palette, is_high_contrast_active,
+    is_windows_11, read_text_scale_factor, read_windows_accent_color, resolve_is_dark,
     taskbar_uses_dark_theme, Palette,
 };
 use crate::tray::{
@@ -325,10 +327,12 @@ struct HotkeyCaptureState {
 struct AppState {
     res: Option<RenderResources>,
     settings: AppSettings,
+    catalog: Catalog,
     panel_strings: PanelStrings,
     tray_labels: TrayMenuLabels,
     rename_dialog_strings: RenameDialogStrings,
     is_rtl: bool,
+    text_scale: f32,
     is_win11: bool,
     accent_rgb: (u8, u8, u8),
     palette: Palette,
@@ -342,6 +346,9 @@ struct AppState {
     settings_rt: RenderTargetSlot,
     panel_layout_cache: PanelLayoutCache,
     settings_layout_cache: SettingsLayoutCache,
+    panel_scroll_y: f32,
+    panel_max_height_dip: Option<f32>,
+    language_dropdown_open: bool,
 
     tray: Option<TrayIcon>,
     ipc: Option<IpcClient>,
@@ -521,7 +528,9 @@ impl AppState {
     }
 
     fn effective_backdrop(&self) -> BackdropMode {
-        if self.is_win11 && self.settings.backdrop != BackdropMode::Solid {
+        if self.palette.is_high_contrast {
+            BackdropMode::Solid
+        } else if self.is_win11 && self.settings.backdrop != BackdropMode::Solid {
             self.settings.backdrop
         } else {
             BackdropMode::Solid
@@ -535,7 +544,12 @@ impl AppState {
 
     fn ensure_res(&mut self) -> Option<&RenderResources> {
         if self.res.is_none() {
-            self.res = RenderResources::new().ok();
+            self.res = RenderResources::new_with_options(
+                self.text_scale,
+                self.catalog.code(),
+                self.is_rtl,
+            )
+            .ok();
         }
         self.res.as_ref()
     }
@@ -560,11 +574,70 @@ impl AppState {
 
     fn refresh_palette(&mut self) -> Vec<DeferredAction> {
         self.accent_rgb = read_windows_accent_color();
-        self.palette = build_palette(self.is_dark(), self.is_win11, self.accent_rgb);
+        self.palette = if is_high_contrast_active() {
+            build_high_contrast_palette()
+        } else {
+            build_palette(self.is_dark(), self.is_win11, self.accent_rgb)
+        };
         if let Some(tray) = self.tray.as_mut() {
             tray.update_theme(taskbar_uses_dark_theme());
         }
         vec![DeferredAction::RefreshDwmOnVisible]
+    }
+
+    fn reload_system_metrics_and_theme(&mut self) -> Vec<DeferredAction> {
+        let next_scale = read_text_scale_factor();
+        let scale_changed = (next_scale - self.text_scale).abs() > 0.001;
+        if scale_changed {
+            self.text_scale = next_scale;
+            if let Some(res) = self.res.as_mut() {
+                let _ = res.rebuild_text_formats(self.text_scale, self.catalog.code(), self.is_rtl);
+            }
+            self.panel_layout_cache.invalidate();
+            self.settings_layout_cache.invalidate();
+        }
+        let mut acts = self.refresh_palette();
+        if scale_changed {
+            acts.push(DeferredAction::ResizePanelIfVisible);
+        }
+        acts.push(DeferredAction::RenderPanel);
+        acts.push(DeferredAction::RenderSettings);
+        acts
+    }
+
+    fn apply_language_change(&mut self, next_lang: String) -> Vec<DeferredAction> {
+        self.settings.language = next_lang;
+        self.catalog = Catalog::load_for_setting(&self.settings.language);
+        self.is_rtl = self.catalog.is_rtl();
+        self.panel_strings = build_panel_strings(&self.catalog);
+        self.tray_labels = build_tray_labels(&self.catalog);
+        self.rename_dialog_strings = build_rename_dialog_strings(&self.catalog);
+        if let Some(res) = self.res.as_mut() {
+            let _ = res.rebuild_text_formats(self.text_scale, self.catalog.code(), self.is_rtl);
+        }
+        self.panel_layout_cache.invalidate();
+        self.settings_layout_cache.invalidate();
+        self.save_settings();
+        vec![
+            DeferredAction::ResizePanelIfVisible,
+            DeferredAction::RenderPanel,
+            DeferredAction::RenderSettings,
+        ]
+    }
+
+    fn settings_client_dip(&self) -> (f32, f32) {
+        if self.settings_hwnd.0.is_null() {
+            return (SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP);
+        }
+        let mut rc = RECT::default();
+        let ok = unsafe { GetClientRect(self.settings_hwnd, &mut rc).is_ok() };
+        if !ok || rc.right <= rc.left || rc.bottom <= rc.top {
+            return (SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP);
+        }
+        let scale = (window_dpi(self.settings_hwnd) / 96.0).max(0.5);
+        let w = ((rc.right - rc.left) as f32 / scale).max(MIN_SETTINGS_WIDTH_DIP);
+        let h = ((rc.bottom - rc.top) as f32 / scale).max(MIN_SETTINGS_HEIGHT_DIP);
+        (w, h)
     }
 
     fn worker_config(&self) -> WorkerConfig {
@@ -677,13 +750,18 @@ impl AppState {
     }
 
     fn panel_layout_cached(&mut self) -> (&PanelLayout, &[usize]) {
-        let (indices, layout) = self.panel_layout_cache.get_or_compute(
-            PANEL_WIDTH_DIP,
+        let width = panel_width_for_text_scale(self.text_scale);
+        let (indices, layout) = self.panel_layout_cache.get_or_compute_with_options(
+            width,
             &self.monitors,
             &self.expanded_features,
             &self.settings,
             self.lid_closed,
             self.panel_banner.as_ref(),
+            self.text_scale,
+            self.panel_max_height_dip,
+            self.panel_scroll_y,
+            self.is_rtl,
         );
         (layout, indices)
     }
@@ -719,11 +797,12 @@ impl AppState {
     }
 
     fn settings_layout_cached(&mut self) -> &SettingsLayout {
+        let (w, h) = self.settings_client_dip();
         let has_warning = self.active_settings_warning().is_some();
         let conflicts = self.hotkey_conflict_flags();
-        self.settings_layout_cache.get_or_compute(
-            SETTINGS_WIDTH_DIP,
-            SETTINGS_HEIGHT_DIP,
+        self.settings_layout_cache.get_or_compute_with_options(
+            w,
+            h,
             self.settings_tab,
             self.monitors.len(),
             self.settings.adjustment_times.len(),
@@ -732,6 +811,9 @@ impl AppState {
             self.settings_scroll_y,
             self.reset_confirm_pending,
             has_warning,
+            self.text_scale,
+            self.is_rtl,
+            self.language_dropdown_open,
         )
     }
 
@@ -816,10 +898,15 @@ impl AppState {
             return;
         }
         if self.res.is_none() {
-            self.res = RenderResources::new().ok();
+            self.res = RenderResources::new_with_options(
+                self.text_scale,
+                self.catalog.code(),
+                self.is_rtl,
+            )
+            .ok();
         }
         let dpi = window_dpi(self.panel_hwnd);
-        let backdrop_transparent = self.is_win11 && self.settings.backdrop != BackdropMode::Solid;
+        let backdrop_transparent = self.effective_backdrop() != BackdropMode::Solid;
         let hw = self.settings.hardware_rendering;
 
         let rt = {
@@ -831,13 +918,18 @@ impl AppState {
                 None => return,
             }
         };
-        let (visible_indices, layout) = self.panel_layout_cache.get_or_compute(
-            PANEL_WIDTH_DIP,
+        let panel_w = panel_width_for_text_scale(self.text_scale);
+        let (visible_indices, layout) = self.panel_layout_cache.get_or_compute_with_options(
+            panel_w,
             &self.monitors,
             &self.expanded_features,
             &self.settings,
             self.lid_closed,
             self.panel_banner.as_ref(),
+            self.text_scale,
+            self.panel_max_height_dip,
+            self.panel_scroll_y,
+            self.is_rtl,
         );
         let Some(res) = self.res.as_ref() else {
             return;
@@ -886,7 +978,12 @@ impl AppState {
             return;
         }
         if self.res.is_none() {
-            self.res = RenderResources::new().ok();
+            self.res = RenderResources::new_with_options(
+                self.text_scale,
+                self.catalog.code(),
+                self.is_rtl,
+            )
+            .ok();
         }
         let dpi = window_dpi(self.overlay_hwnd);
         let classic = self.settings.overlay_style == OverlayStyle::Classic;
@@ -907,7 +1004,7 @@ impl AppState {
         unsafe {
             rt.BeginDraw();
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
-                draw_overlay(
+                draw_overlay_with_rtl(
                     &base,
                     res,
                     &mut self.overlay_rt.brushes,
@@ -916,6 +1013,7 @@ impl AppState {
                     width,
                     height,
                     classic,
+                    self.is_rtl,
                 );
             }
             if rt.EndDraw(None, None).is_err() {
@@ -930,10 +1028,15 @@ impl AppState {
             return;
         }
         if self.res.is_none() {
-            self.res = RenderResources::new().ok();
+            self.res = RenderResources::new_with_options(
+                self.text_scale,
+                self.catalog.code(),
+                self.is_rtl,
+            )
+            .ok();
         }
         let dpi = window_dpi(self.settings_hwnd);
-        let backdrop_transparent = self.is_win11 && self.settings.backdrop != BackdropMode::Solid;
+        let backdrop_transparent = self.effective_backdrop() != BackdropMode::Solid;
         let hw = self.settings.hardware_rendering;
         let rt = {
             let Some(res) = self.res.as_ref() else {
@@ -944,11 +1047,12 @@ impl AppState {
                 None => return,
             }
         };
+        let (sw, sh) = self.settings_client_dip();
         let has_warning = self.active_settings_warning().is_some();
         let conflicts = self.hotkey_conflict_flags();
-        let layout = self.settings_layout_cache.get_or_compute(
-            SETTINGS_WIDTH_DIP,
-            SETTINGS_HEIGHT_DIP,
+        let layout = self.settings_layout_cache.get_or_compute_with_options(
+            sw,
+            sh,
             self.settings_tab,
             self.monitors.len(),
             self.settings.adjustment_times.len(),
@@ -957,6 +1061,9 @@ impl AppState {
             self.settings_scroll_y,
             self.reset_confirm_pending,
             has_warning,
+            self.text_scale,
+            self.is_rtl,
+            self.language_dropdown_open,
         );
         let Some(res) = self.res.as_ref() else {
             return;
@@ -970,12 +1077,10 @@ impl AppState {
                     None,
                     true,
                 ),
-                UpdateStatus::Checking => (
-                    "Checking...".to_string(),
-                    "Checking...".to_string(),
-                    None,
-                    false,
-                ),
+                UpdateStatus::Checking => {
+                    let lbl = self.catalog.t("TT_UPDATE_CHECKING").to_string();
+                    (lbl.clone(), lbl, None, false)
+                }
                 UpdateStatus::UpToDate { current } => (
                     format!("{} (v{current})", self.panel_strings.up_to_date_label),
                     self.panel_strings.check_updates_label.to_string(),
@@ -987,24 +1092,32 @@ impl AppState {
                         "{} v{}",
                         self.panel_strings.update_available_label, manifest.version
                     ),
-                    "Download & Install".to_string(),
+                    self.catalog.t("TT_UPDATE_DOWNLOAD_INSTALL").to_string(),
                     None,
                     true,
                 ),
-                UpdateStatus::Downloading { version, percent } => (
-                    format!("Downloading v{version}... {percent}%"),
-                    format!("{percent}%"),
-                    Some(*percent),
-                    false,
-                ),
+                UpdateStatus::Downloading { version, percent } => {
+                    let pct_s = percent.to_string();
+                    (
+                        self.catalog.t_fmt(
+                            "TT_UPDATE_DOWNLOADING",
+                            &[("version", version.as_str()), ("percent", pct_s.as_str())],
+                        ),
+                        format!("{percent}%"),
+                        Some(*percent),
+                        false,
+                    )
+                }
                 UpdateStatus::ReadyToInstall { version, .. } => (
-                    format!("Installing v{version}..."),
-                    "Restarting...".to_string(),
+                    self.catalog
+                        .t_fmt("TT_UPDATE_INSTALLING", &[("version", version.as_str())]),
+                    self.catalog.t("TT_UPDATE_RESTARTING").to_string(),
                     Some(100),
                     false,
                 ),
                 UpdateStatus::Error(err) => (
-                    format!("Error: {err}"),
+                    self.catalog
+                        .t_fmt("TT_UPDATE_ERROR", &[("error", err.as_str())]),
                     self.panel_strings.check_updates_label.to_string(),
                     None,
                     true,
@@ -1058,16 +1171,11 @@ impl AppState {
     }
 
     fn compute_panel_rect(&mut self) -> (HWND, i32, i32, i32, i32) {
-        let (layout, _) = self.panel_layout_cached();
-        let layout_width = layout.width;
-        let layout_height = layout.height;
         let dpi = window_dpi(self.panel_hwnd);
         let scale = dpi / 96.0;
-        let w = (layout_width * scale).round() as i32;
-        let h = (layout_height * scale).round() as i32;
 
         let mut cursor = POINT::default();
-        unsafe {
+        let (work, mon) = unsafe {
             let _ = GetCursorPos(&mut cursor);
             let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
@@ -1075,42 +1183,50 @@ impl AppState {
                 ..Default::default()
             };
             let _ = GetMonitorInfoW(hmon, &mut mi);
-            let work = mi.rcWork;
-            let mon = mi.rcMonitor;
-            let gap = self
-                .settings
-                .override_taskbar_gap
-                .map(|g| (g as f32 * scale).round() as i32)
-                .unwrap_or_else(|| (12.0 * scale).round() as i32);
+            (mi.rcWork, mi.rcMonitor)
+        };
+        let work_h_dip = ((work.bottom - work.top) as f32 / scale - 24.0).max(160.0);
+        self.panel_max_height_dip = Some(work_h_dip);
 
-            let pos_override = self.settings.override_taskbar_position.as_deref();
-            let (x, y) = match pos_override {
-                Some("top") => ((work.right - w - gap).max(work.left + gap), work.top + gap),
-                Some("left") => (work.left + gap, (work.bottom - h - gap).max(work.top + gap)),
-                Some("right") => (
-                    (work.right - w - gap).max(work.left + gap),
-                    (work.bottom - h - gap).max(work.top + gap),
-                ),
-                Some("bottom") => (
-                    (work.right - w - gap).max(work.left + gap),
-                    (work.bottom - h - gap).max(work.top + gap),
-                ),
-                _ => {
-                    let x = if work.left > mon.left {
-                        work.left + gap
-                    } else {
-                        (work.right - w - gap).max(work.left + gap)
-                    };
-                    let y = if work.top > mon.top {
-                        work.top + gap
-                    } else {
-                        (work.bottom - h - gap).max(work.top + gap)
-                    };
-                    (x, y)
-                }
-            };
-            (self.panel_hwnd, x, y, w, h)
-        }
+        let (layout, _) = self.panel_layout_cached();
+        let layout_width = layout.width;
+        let layout_height = layout.height;
+        self.panel_scroll_y = layout.scroll_y;
+        let w = (layout_width * scale).round() as i32;
+        let h = (layout_height * scale).round() as i32;
+        let gap = self
+            .settings
+            .override_taskbar_gap
+            .map(|g| (g as f32 * scale).round() as i32)
+            .unwrap_or_else(|| (12.0 * scale).round() as i32);
+
+        let pos_override = self.settings.override_taskbar_position.as_deref();
+        let (x, y) = match pos_override {
+            Some("top") => ((work.right - w - gap).max(work.left + gap), work.top + gap),
+            Some("left") => (work.left + gap, (work.bottom - h - gap).max(work.top + gap)),
+            Some("right") => (
+                (work.right - w - gap).max(work.left + gap),
+                (work.bottom - h - gap).max(work.top + gap),
+            ),
+            Some("bottom") => (
+                (work.right - w - gap).max(work.left + gap),
+                (work.bottom - h - gap).max(work.top + gap),
+            ),
+            _ => {
+                let x = if work.left > mon.left {
+                    work.left + gap
+                } else {
+                    (work.right - w - gap).max(work.left + gap)
+                };
+                let y = if work.top > mon.top {
+                    work.top + gap
+                } else {
+                    (work.bottom - h - gap).max(work.top + gap)
+                };
+                (x, y)
+            }
+        };
+        (self.panel_hwnd, x, y, w, h)
     }
 
     fn compute_overlay_rect(&self) -> Option<(HWND, i32, i32, i32, i32, u32)> {
@@ -1672,11 +1788,12 @@ impl AppState {
         }
         let current = self.settings_focus;
         let next = {
+            let (sw, sh) = self.settings_client_dip();
             let has_warning = self.active_settings_warning().is_some();
             let conflicts = self.hotkey_conflict_flags();
-            let layout = self.settings_layout_cache.get_or_compute(
-                SETTINGS_WIDTH_DIP,
-                SETTINGS_HEIGHT_DIP,
+            let layout = self.settings_layout_cache.get_or_compute_with_options(
+                sw,
+                sh,
                 self.settings_tab,
                 self.monitors.len(),
                 self.settings.adjustment_times.len(),
@@ -1685,6 +1802,9 @@ impl AppState {
                 self.settings_scroll_y,
                 self.reset_confirm_pending,
                 has_warning,
+                self.text_scale,
+                self.is_rtl,
+                self.language_dropdown_open,
             );
             clamp_settings_focus(current, layout, &self.settings)
         };
@@ -1700,7 +1820,7 @@ impl AppState {
         }
         match &self.update_status {
             UpdateStatus::Idle => String::new(),
-            UpdateStatus::Checking => "Checking for updates...".to_string(),
+            UpdateStatus::Checking => self.catalog.t("TT_UPDATE_CHECKING").to_string(),
             UpdateStatus::UpToDate { current } => {
                 format!("{} (v{current})", self.panel_strings.up_to_date_label)
             }
@@ -1709,22 +1829,35 @@ impl AppState {
                 self.panel_strings.update_available_label, manifest.version
             ),
             UpdateStatus::Downloading { version, percent } => {
-                format!("Downloading v{version}... {percent}%")
+                let pct_s = percent.to_string();
+                self.catalog.t_fmt(
+                    "TT_UPDATE_DOWNLOADING",
+                    &[("version", version.as_str()), ("percent", pct_s.as_str())],
+                )
             }
-            UpdateStatus::ReadyToInstall { version, .. } => format!("Installing v{version}..."),
-            UpdateStatus::Error(err) => format!("Update error: {err}"),
+            UpdateStatus::ReadyToInstall { version, .. } => self
+                .catalog
+                .t_fmt("TT_UPDATE_INSTALLING", &[("version", version.as_str())]),
+            UpdateStatus::Error(err) => self
+                .catalog
+                .t_fmt("TT_UPDATE_ERROR", &[("error", err.as_str())]),
         }
     }
 
     fn sync_panel_a11y(&mut self) -> Option<A11yQueuedEvents> {
         let dpi = window_dpi(self.panel_hwnd);
-        let (_, layout) = self.panel_layout_cache.get_or_compute(
-            PANEL_WIDTH_DIP,
+        let panel_w = panel_width_for_text_scale(self.text_scale);
+        let (_, layout) = self.panel_layout_cache.get_or_compute_with_options(
+            panel_w,
             &self.monitors,
             &self.expanded_features,
             &self.settings,
             self.lid_closed,
             self.panel_banner.as_ref(),
+            self.text_scale,
+            self.panel_max_height_dip,
+            self.panel_scroll_y,
+            self.is_rtl,
         );
         let layout_clone = layout.clone();
         let monitors = &self.monitors;
@@ -1756,13 +1889,14 @@ impl AppState {
 
     fn sync_settings_a11y(&mut self) -> Option<A11yQueuedEvents> {
         let dpi = window_dpi(self.settings_hwnd);
+        let (sw, sh) = self.settings_client_dip();
         let has_warning = self.active_settings_warning().is_some();
         let conflicts = self.hotkey_conflict_flags();
         let layout_clone = self
             .settings_layout_cache
-            .get_or_compute(
-                SETTINGS_WIDTH_DIP,
-                SETTINGS_HEIGHT_DIP,
+            .get_or_compute_with_options(
+                sw,
+                sh,
                 self.settings_tab,
                 self.monitors.len(),
                 self.settings.adjustment_times.len(),
@@ -1771,6 +1905,9 @@ impl AppState {
                 self.settings_scroll_y,
                 self.reset_confirm_pending,
                 has_warning,
+                self.text_scale,
+                self.is_rtl,
+                self.language_dropdown_open,
             )
             .clone();
         let live_status = self.settings_live_status_text();
@@ -2010,12 +2147,13 @@ impl AppState {
         if !is_scrollable_settings_hit(self.settings_tab, self.settings_focus) {
             return;
         }
+        let (sw, sh) = self.settings_client_dip();
         let has_warning = self.active_settings_warning().is_some();
         let conflicts = self.hotkey_conflict_flags();
         let (viewport, max_scroll, target_rect) = {
-            let layout = self.settings_layout_cache.get_or_compute(
-                SETTINGS_WIDTH_DIP,
-                SETTINGS_HEIGHT_DIP,
+            let layout = self.settings_layout_cache.get_or_compute_with_options(
+                sw,
+                sh,
                 self.settings_tab,
                 self.monitors.len(),
                 self.settings.adjustment_times.len(),
@@ -2024,6 +2162,9 @@ impl AppState {
                 self.settings_scroll_y,
                 self.reset_confirm_pending,
                 has_warning,
+                self.text_scale,
+                self.is_rtl,
+                self.language_dropdown_open,
             );
             let target_rect = layout
                 .focus_order(&self.settings)
@@ -3048,273 +3189,178 @@ fn generate_diagnostic_report_file(
 }
 
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
-    let is_zh = catalog.code().starts_with("zh");
-    let is_hant = catalog.code().eq_ignore_ascii_case("zh-Hant")
-        || catalog.code().eq_ignore_ascii_case("zh_Hant")
-        || catalog.code().eq_ignore_ascii_case("zh-TW")
-        || catalog.code().eq_ignore_ascii_case("zh-HK");
-    let pick = |key: &str, en: &'static str, zh: &'static str| -> Cow<'static, str> {
+    let pick = |key: &str, fallback: &'static str| -> Cow<'static, str> {
         let s = catalog.t(key);
         if !s.is_empty() {
             Cow::Owned(s.to_string())
-        } else if is_zh {
-            Cow::Borrowed(zh)
         } else {
-            Cow::Borrowed(en)
-        }
-    };
-    let fixed = |en: &'static str, hans: &'static str, hant: &'static str| -> Cow<'static, str> {
-        if is_hant {
-            Cow::Borrowed(hant)
-        } else if is_zh {
-            Cow::Borrowed(hans)
-        } else {
-            Cow::Borrowed(en)
+            Cow::Borrowed(fallback)
         }
     };
     PanelStrings {
-        title: pick("PANEL_TITLE", "Twinkle Tray", "Twinkle Tray"),
-        no_monitors: pick(
-            "PANEL_LABEL_NO_MONITORS",
-            "No monitors detected",
-            "未检测到显示器",
+        title: pick("PANEL_TITLE", "Twinkle Tray"),
+        no_monitors: pick("PANEL_LABEL_NO_MONITORS", "No monitors detected"),
+        retry: pick("GENERIC_REFRESH", "Retry"),
+        mock_suffix: pick("TT_STATUS_MOCK", "Mock"),
+        connecting_suffix: pick("TT_STATUS_CONNECTING", "Connecting"),
+        offline_suffix: pick("TT_STATUS_OFFLINE", "Offline"),
+        contrast_label: pick("PANEL_LABEL_CONTRAST", "Contrast"),
+        volume_label: pick("GENERIC_VOLUME", "Volume"),
+        sdr_label: pick("SETTINGS_FEATURES_SDR_BRIGHTNESS", "SDR White"),
+        inputs_label: pick("GENERIC_INPUT", "Inputs"),
+        sleep_tooltip: pick("GENERIC_TURN_OFF_DISPLAYS", "Sleep displays"),
+        link_tooltip: pick("PANEL_BUTTON_LINK_LEVELS", "Link brightness"),
+        refresh_tooltip: pick("GENERIC_REFRESH", "Refresh monitors"),
+        settings_tooltip: pick("SETTINGS_TITLE", "Settings"),
+        nav_general: pick("SETTINGS_SIDEBAR_GENERAL", "General"),
+        nav_monitors: pick("SETTINGS_SIDEBAR_MONITORS", "Monitors"),
+        nav_features: pick("SETTINGS_SIDEBAR_FEATURES", "Features"),
+        nav_time: pick("SETTINGS_SIDEBAR_TIME", "Time Adjustments"),
+        nav_hotkeys: pick("SETTINGS_SIDEBAR_HOTKEYS", "Hotkeys"),
+        nav_sensor: pick("SETTINGS_SIDEBAR_LIGHT_SENSOR", "Light Sensor"),
+        nav_about: pick("TT_NAV_ABOUT", "About & Memory"),
+        close_label: pick("GENERIC_CLOSE", "Close"),
+        brightness_label: pick("PANEL_LABEL_BRIGHTNESS", "Brightness"),
+        min_label: pick("GENERIC_MINIMUM", "Min"),
+        max_label: pick("GENERIC_MAXIMUM", "Max"),
+        raw_label: pick("TT_RAW", "Raw"),
+        hide_label: pick("TT_HIDE", "Hide"),
+        hidden_label: pick("TT_HIDDEN", "Hidden"),
+        ddc_on_label: pick("TT_DDC_ON", "DDC On"),
+        ddc_off_label: pick("TT_DDC_OFF", "DDC Off"),
+        hdr_sdr_label: pick("TT_HDR_SDR", "HDR SDR"),
+        gamma_label: pick("TT_GAMMA", "Gamma"),
+        extend_min_label: pick("SETTINGS_MONITORS_EXTEND_MINIMUM_TITLE", "Extend Min"),
+        add_rule_label: pick("SETTINGS_TIME_ADD", "Add Rule"),
+        enable_sensor_label: pick("SETTINGS_LIGHT_SENSOR_ENABLE", "Enable sensor"),
+        sensor_source_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_TITLE", "Sensor source"),
+        sensor_windows_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_WINDOWS", "Windows"),
+        sensor_fake_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_FAKE", "Simulated"),
+        min_lux_label: pick("TT_MIN_LUX", "Min Lux"),
+        max_lux_label: pick("TT_MAX_LUX", "Max Lux"),
+        min_bright_label: pick("TT_MIN_BRIGHT", "Min Bright"),
+        max_bright_label: pick("TT_MAX_BRIGHT", "Max Bright"),
+        no_monitors_settings: pick("PANEL_LABEL_NO_MONITORS", "No monitors detected"),
+        no_rules_hint: pick("TT_NO_RULES_HINT", "No time rules configured."),
+        about_subtitle: pick(
+            "TT_ABOUT_SUBTITLE",
+            "Native Windows display brightness controller",
         ),
-        retry: pick("GENERIC_REFRESH", "Retry", "重试"),
-        mock_suffix: fixed("Mock", "模拟", "模擬"),
-        connecting_suffix: fixed("Connecting", "连接中", "連線中"),
-        offline_suffix: fixed("Offline", "离线", "離線"),
-        contrast_label: pick("PANEL_LABEL_CONTRAST", "Contrast", "对比度"),
-        volume_label: pick("GENERIC_VOLUME", "Volume", "音量"),
-        sdr_label: pick("SETTINGS_FEATURES_SDR_BRIGHTNESS", "SDR White", "SDR 亮度"),
-        inputs_label: pick("GENERIC_INPUT", "Inputs", "输入源"),
-        sleep_tooltip: pick("GENERIC_TURN_OFF_DISPLAYS", "Sleep displays", "关闭显示器"),
-        link_tooltip: pick("PANEL_BUTTON_LINK_LEVELS", "Link brightness", "联动亮度"),
-        refresh_tooltip: pick("GENERIC_REFRESH", "Refresh monitors", "刷新显示器"),
-        settings_tooltip: pick("SETTINGS_TITLE", "Settings", "设置"),
-        nav_general: pick("SETTINGS_SIDEBAR_GENERAL", "General", "通用"),
-        nav_monitors: pick("SETTINGS_SIDEBAR_MONITORS", "Monitors", "显示器设置"),
-        nav_features: pick("SETTINGS_SIDEBAR_FEATURES", "Features", "DDC/CI 功能"),
-        nav_time: pick("SETTINGS_SIDEBAR_TIME", "Time Adjustments", "定时调整"),
-        nav_hotkeys: pick("SETTINGS_SIDEBAR_HOTKEYS", "Hotkeys", "快捷键"),
-        nav_sensor: pick(
-            "SETTINGS_SIDEBAR_LIGHT_SENSOR",
-            "Light Sensor",
-            "光照传感器",
-        ),
-        nav_about: fixed("About & Memory", "关于与内存", "關於與記憶體"),
-        close_label: pick("GENERIC_CLOSE", "Close", "关闭"),
-        brightness_label: pick("PANEL_LABEL_BRIGHTNESS", "Brightness", "亮度"),
-        min_label: pick("GENERIC_MINIMUM", "Min", "最小值"),
-        max_label: pick("GENERIC_MAXIMUM", "Max", "最大值"),
-        raw_label: fixed("Raw", "原始值", "原始值"),
-        hide_label: fixed("Hide", "隐藏", "隱藏"),
-        hidden_label: fixed("Hidden", "已隐藏", "已隱藏"),
-        ddc_on_label: fixed("DDC On", "DDC 开", "DDC 開"),
-        ddc_off_label: fixed("DDC Off", "DDC 关", "DDC 關"),
-        hdr_sdr_label: fixed("HDR SDR", "HDR SDR", "HDR SDR"),
-        gamma_label: fixed("Gamma", "Gamma", "Gamma"),
-        extend_min_label: pick(
-            "SETTINGS_MONITORS_EXTEND_MINIMUM_TITLE",
-            "Extend Min",
-            "扩展最低亮度",
-        ),
-        add_rule_label: pick("SETTINGS_TIME_ADD", "Add Rule", "添加时间点"),
-        enable_sensor_label: pick(
-            "SETTINGS_LIGHT_SENSOR_ENABLE",
-            "Enable sensor",
-            "启用传感器",
-        ),
-        sensor_source_label: pick(
-            "SETTINGS_LIGHT_SENSOR_TYPE_TITLE",
-            "Sensor source",
-            "传感器来源",
-        ),
-        sensor_windows_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_WINDOWS", "Windows", "Windows"),
-        sensor_fake_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_FAKE", "Fake", "模拟"),
-        min_lux_label: fixed("Min Lux", "最低照度", "最低照度"),
-        max_lux_label: fixed("Max Lux", "最高照度", "最高照度"),
-        min_bright_label: fixed("Min Bright", "最低亮度", "最低亮度"),
-        max_bright_label: fixed("Max Bright", "最高亮度", "最高亮度"),
-        no_monitors_settings: pick(
-            "PANEL_LABEL_NO_MONITORS",
-            "No monitors detected",
-            "未检测到显示器",
-        ),
-        no_rules_hint: fixed(
-            "No time rules configured.",
-            "尚未配置定时规则。",
-            "尚未設定定時規則。",
-        ),
-        about_subtitle: fixed(
-            "Native Rust Win32 + Direct2D prototype",
-            "原生 Rust Win32 + Direct2D 轻量实现",
-            "原生 Rust Win32 + Direct2D 輕量實作",
-        ),
-        memory_title: fixed("Memory Footprint (Live)", "实时内存占用", "即時記憶體佔用"),
-        current_reading_label: fixed("Current lux", "当前照度", "目前照度"),
-        unavailable_label: fixed("unavailable", "不可用", "不可用"),
-        storage_label: fixed("Storage", "数据目录", "資料目錄"),
-        updates_title: fixed("Software Updates", "软件更新", "軟體更新"),
-        check_updates_label: fixed("Check for updates", "检查更新", "檢查更新"),
-        update_available_label: fixed("Update available", "发现新版本", "發現新版本"),
-        up_to_date_label: fixed("Up to date", "已是最新", "已是最新"),
-        sleep_action_label: fixed("Sleep action", "休眠方式", "休眠方式"),
-        sleep_windows_label: fixed("Windows", "Windows", "Windows"),
-        sleep_ddc_label: fixed("DDC 0xD6", "DDC 0xD6", "DDC 0xD6"),
-        tray_style_label: fixed("Tray icon", "托盘图标", "工作列圖示"),
-        tray_sun_label: fixed("Sun", "太阳", "太陽"),
-        tray_percent_label: fixed("Percent", "百分比", "百分比"),
-        open_settings_label: fixed("Open settings.json", "打开配置文件", "開啟設定檔"),
-        reset_settings_label: pick(
-            "SETTINGS_GENERAL_RESET_BUTTON",
-            "Reset settings",
-            "重置设置",
-        ),
-        add_hotkey_label: pick("SETTINGS_HOTKEYS_ADD", "+ Add Hotkey", "添加快捷键"),
-        vcp_auto_label: fixed("Auto", "自动", "自動"),
-        sun_fixed_label: fixed("Fixed", "固定", "固定"),
-        hotkey_step_label: fixed("Hotkey step", "快捷键步进", "快捷鍵步進"),
-        overlay_timeout_label: fixed("Overlay", "悬浮条时长", "懸浮條時長"),
-        taskbar_pos_label: fixed("Taskbar", "任务栏位置", "工作列位置"),
-        lat_label: fixed("Lat", "纬度", "緯度"),
-        lon_label: fixed("Lon", "经度", "經度"),
-        rename_label: fixed("Rename", "重命名", "重新命名"),
-        // Full Settings localization
-        theme_label: pick("SETTINGS_GENERAL_THEME_TITLE", "Theme", "主题"),
-        theme_system_label: fixed("System", "跟随系统", "跟隨系統"),
-        theme_dark_label: fixed("Dark", "深色", "深色"),
-        theme_light_label: fixed("Light", "浅色", "淺色"),
-        backdrop_label: fixed("Backdrop", "背景材质", "背景材質"),
-        backdrop_mica_label: fixed("Mica", "云母", "雲母"),
-        backdrop_acrylic_label: fixed("Acrylic", "亚克力", "壓克力"),
-        backdrop_solid_label: fixed("Solid", "纯色", "純色"),
-        overlay_style_label: fixed("Overlay style", "悬浮条样式", "懸浮條樣式"),
-        overlay_win11_label: fixed("Win11", "Win11", "Win11"),
-        overlay_classic_label: fixed("Classic", "经典", "經典"),
-        taskbar_auto_label: fixed("Auto", "自动", "自動"),
-        taskbar_bottom_label: fixed("Bottom", "底部", "底部"),
-        taskbar_top_label: fixed("Top", "顶部", "頂部"),
-        taskbar_left_label: fixed("Left", "左侧", "左側"),
-        taskbar_right_label: fixed("Right", "右侧", "右側"),
+        memory_title: pick("TT_MEMORY_TITLE", "Memory Usage (Live)"),
+        current_reading_label: pick("TT_CURRENT_LUX", "Current lux"),
+        unavailable_label: pick("TT_UNAVAILABLE", "unavailable"),
+        storage_label: pick("TT_STORAGE", "Storage"),
+        updates_title: pick("TT_UPDATES_TITLE", "Software Updates"),
+        check_updates_label: pick("TT_CHECK_UPDATES", "Check for updates"),
+        update_available_label: pick("TT_UPDATE_AVAILABLE", "Update available"),
+        up_to_date_label: pick("TT_UP_TO_DATE", "Up to date"),
+        sleep_action_label: pick("TT_SLEEP_ACTION", "Sleep action"),
+        sleep_windows_label: pick("TT_SLEEP_WINDOWS", "Windows"),
+        sleep_ddc_label: pick("TT_SLEEP_DDC", "Display standby"),
+        tray_style_label: pick("TT_TRAY_ICON", "Tray icon"),
+        tray_sun_label: pick("TT_TRAY_SUN", "Sun"),
+        tray_percent_label: pick("TT_TRAY_PERCENT", "Percent"),
+        open_settings_label: pick("TT_OPEN_SETTINGS", "Open settings folder"),
+        reset_settings_label: pick("SETTINGS_GENERAL_RESET_BUTTON", "Reset settings"),
+        add_hotkey_label: pick("SETTINGS_HOTKEYS_ADD", "+ Add Hotkey"),
+        vcp_auto_label: pick("TT_VCP_AUTO", "Auto"),
+        sun_fixed_label: pick("TT_SUN_FIXED", "Fixed"),
+        hotkey_step_label: pick("TT_HOTKEY_STEP", "Hotkey step"),
+        overlay_timeout_label: pick("TT_OVERLAY_TIMEOUT", "Overlay"),
+        taskbar_pos_label: pick("TT_TASKBAR_POS", "Taskbar"),
+        lat_label: pick("TT_LAT", "Lat"),
+        lon_label: pick("TT_LON", "Lon"),
+        rename_label: pick("TT_RENAME", "Rename"),
+        theme_label: pick("SETTINGS_GENERAL_THEME_TITLE", "Theme"),
+        theme_system_label: pick("TT_THEME_SYSTEM", "System"),
+        theme_dark_label: pick("TT_THEME_DARK", "Dark"),
+        theme_light_label: pick("TT_THEME_LIGHT", "Light"),
+        backdrop_label: pick("TT_BACKDROP", "Backdrop"),
+        backdrop_mica_label: pick("TT_BACKDROP_MICA", "Mica"),
+        backdrop_acrylic_label: pick("TT_BACKDROP_ACRYLIC", "Acrylic"),
+        backdrop_solid_label: pick("TT_BACKDROP_SOLID", "Solid"),
+        overlay_style_label: pick("TT_OVERLAY_STYLE", "Overlay style"),
+        overlay_win11_label: pick("TT_OVERLAY_WIN11", "Win11"),
+        overlay_classic_label: pick("TT_OVERLAY_CLASSIC", "Classic"),
+        taskbar_auto_label: pick("TT_TASKBAR_AUTO", "Auto"),
+        taskbar_bottom_label: pick("TT_TASKBAR_BOTTOM", "Bottom"),
+        taskbar_top_label: pick("TT_TASKBAR_TOP", "Top"),
+        taskbar_left_label: pick("TT_TASKBAR_LEFT", "Left"),
+        taskbar_right_label: pick("TT_TASKBAR_RIGHT", "Right"),
         auto_launch_label: pick(
             "SETTINGS_GENERAL_AUTOSTART_TITLE",
             "Launch at Windows startup",
-            "开机自动启动",
         ),
-        linked_brightness_label: pick("PANEL_BUTTON_LINK_LEVELS", "Linked brightness", "联动亮度"),
-        show_percentage_label: fixed(
-            "Show numeric percentage",
-            "显示亮度百分比",
-            "顯示亮度百分比",
+        linked_brightness_label: pick("PANEL_BUTTON_LINK_LEVELS", "Linked brightness"),
+        show_percentage_label: pick("TT_SHOW_PERCENTAGE", "Show numeric percentage"),
+        compact_panel_label: pick("TT_COMPACT_PANEL", "Compact panel layout"),
+        hide_closed_lid_label: pick("TT_HIDE_CLOSED_LID", "Hide closed laptop lid"),
+        hardware_rendering_label: pick("TT_HARDWARE_RENDERING", "Hardware rendering (GPU)"),
+        use_mock_label: pick("TT_USE_MOCK", "Use mock monitors"),
+        scroll_step_label: pick("TT_SCROLL_STEP", "Scroll step (%)"),
+        feat_contrast_title: pick("PANEL_LABEL_CONTRAST", "Contrast"),
+        feat_contrast_desc: pick(
+            "TT_FEAT_CONTRAST_DESC",
+            "Show expandable contrast slider for external displays",
         ),
-        compact_panel_label: fixed("Compact panel layout", "紧凑面板布局", "緊湊面板配置"),
-        hide_closed_lid_label: fixed(
-            "Hide closed laptop lid",
-            "合盖时隐藏内置屏",
-            "闔蓋時隱藏內建螢幕",
+        feat_volume_title: pick("GENERIC_VOLUME", "Volume"),
+        feat_volume_desc: pick(
+            "TT_FEAT_VOLUME_DESC",
+            "Control monitor speaker volume and mute toggle",
         ),
-        hardware_rendering_label: fixed(
-            "Hardware rendering (GPU)",
-            "硬件渲染 (GPU)",
-            "硬體渲染 (GPU)",
+        feat_input_title: pick("GENERIC_INPUT", "Input sources"),
+        feat_input_desc: pick(
+            "TT_FEAT_INPUT_DESC",
+            "Show HDMI, DisplayPort, and USB-C input selector pills",
         ),
-        use_mock_label: fixed("Use mock monitors", "使用模拟显示器", "使用模擬顯示器"),
-        scroll_step_label: fixed("Scroll step (%)", "滚轮步进 (%)", "滾輪步進 (%)"),
-        feat_contrast_title: pick("PANEL_LABEL_CONTRAST", "Contrast (0x12)", "对比度 (0x12)"),
-        feat_contrast_desc: fixed(
-            "Show expandable contrast slider for DDC/CI displays",
-            "为 DDC/CI 显示器显示可展开的对比度滑块",
-            "為 DDC/CI 顯示器顯示可展開的對比度滑桿",
-        ),
-        feat_volume_title: pick("GENERIC_VOLUME", "Volume (0x62)", "音量 (0x62)"),
-        feat_volume_desc: fixed(
-            "Control monitor speaker volume & mute toggle (0x8D)",
-            "控制显示器扬声器音量与静音开关 (0x8D)",
-            "控制顯示器揚聲器音量與靜音開關 (0x8D)",
-        ),
-        feat_input_title: pick("GENERIC_INPUT", "Input sources (0x60)", "输入源切换 (0x60)"),
-        feat_input_desc: fixed(
-            "Show HDMI / DisplayPort / USB-C input selector pills",
-            "显示 HDMI / DisplayPort / USB-C 输入源切换按钮",
-            "顯示 HDMI / DisplayPort / USB-C 輸入源切換按鈕",
-        ),
-        feat_power_title: pick(
-            "GENERIC_TURN_OFF_DISPLAYS",
-            "Power / Sleep (0xD6)",
-            "电源与休眠 (0xD6)",
-        ),
-        feat_power_desc: fixed(
+        feat_power_title: pick("GENERIC_TURN_OFF_DISPLAYS", "Power & Sleep"),
+        feat_power_desc: pick(
+            "TT_FEAT_POWER_DESC",
             "Show per-monitor and footer power-off buttons",
-            "在显示器卡片与底栏显示电源/休眠按钮",
-            "在顯示器卡片與底欄顯示電源/休眠按鈕",
         ),
-        sun_sunrise_label: fixed("Sunrise", "日出", "日出"),
-        sun_sunset_label: fixed("Sunset", "日落", "日落"),
-        sun_golden_hour_label: fixed("Golden hr", "黄金时刻", "黃金時刻"),
-        sun_dusk_label: fixed("Dusk", "黄昏", "黃昏"),
-        default_hotkeys_title: fixed("Default Global Hotkeys", "默认全局快捷键", "預設全域快捷鍵"),
-        default_hotkeys_desc: fixed(
+        sun_sunrise_label: pick("TT_SUN_SUNRISE", "Sunrise"),
+        sun_sunset_label: pick("TT_SUN_SUNSET", "Sunset"),
+        sun_golden_hour_label: pick("TT_SUN_GOLDEN_HOUR", "Golden hr"),
+        sun_dusk_label: pick("TT_SUN_DUSK", "Dusk"),
+        default_hotkeys_title: pick("TT_DEFAULT_HOTKEYS_TITLE", "Default Global Hotkeys"),
+        default_hotkeys_desc: pick(
+            "TT_DEFAULT_HOTKEYS_DESC",
             "Adjusts all visible monitors with compact overlay",
-            "调整所有可见显示器并显示悬浮亮度条",
-            "調整所有可見顯示器並顯示懸浮亮度條",
         ),
-        sensor_poll_label: fixed("Poll", "轮询", "輪詢"),
-        mem_ui_label: fixed(
-            "UI (twinkle-tray-rs)",
-            "界面进程 (twinkle-tray-rs)",
-            "介面程序 (twinkle-tray-rs)",
-        ),
-        mem_worker_label: fixed(
-            "Worker (tt-monitor)",
-            "监控进程 (tt-monitor)",
-            "監控程序 (tt-monitor)",
-        ),
-        mem_total_label: fixed("Total", "合计", "合計"),
-        mem_ws_unit: fixed("WS", "工作集", "工作集"),
-        mem_private_unit: fixed("priv", "专用", "專用"),
-        worker_mock_label: fixed("fallback", "模拟回退", "模擬回退"),
-        worker_connecting_label: fixed("offline", "离线", "離線"),
-        generate_report_label: pick(
-            "SETTINGS_GENERAL_REPORT_TITLE",
-            "Generate Report",
-            "生成诊断报告",
-        ),
-        reenable_ddc_label: fixed("Re-enable DDC/CI", "重新启用 DDC/CI", "重新啟用 DDC/CI"),
-        dismiss_label: fixed("Dismiss", "忽略", "忽略"),
+        sensor_poll_label: pick("TT_SENSOR_POLL", "Poll"),
+        mem_ui_label: pick("TT_MEM_UI", "App interface"),
+        mem_worker_label: pick("TT_MEM_WORKER", "Display service"),
+        mem_total_label: pick("TT_MEM_TOTAL", "Total"),
+        mem_ws_unit: pick("TT_MEM_WS_UNIT", "MB active"),
+        mem_private_unit: pick("TT_MEM_PRIV_UNIT", "MB private"),
+        worker_mock_label: pick("TT_WORKER_MOCK", "simulated"),
+        worker_connecting_label: pick("TT_WORKER_OFFLINE", "offline"),
+        generate_report_label: pick("SETTINGS_GENERAL_REPORT_TITLE", "Generate Report"),
+        reenable_ddc_label: pick("TT_REENABLE_DDC", "Re-enable display control"),
+        dismiss_label: pick("TT_DISMISS", "Dismiss"),
+        language_label: pick("TT_LANGUAGE", "Language"),
+        language_system_label: pick("TT_LANGUAGE_SYSTEM", "System language"),
+        confirm_reset_label: pick("TT_CONFIRM_RESET", "Confirm reset"),
+        cancel_label: pick("TT_CANCEL", "Cancel"),
     }
 }
 
 fn build_tray_labels(catalog: &Catalog) -> TrayMenuLabels {
-    let is_zh = catalog.code().starts_with("zh");
-    let pick = |key: &str, en: &str, zh: &str| -> String {
+    let pick = |key: &str, fallback: &str| -> String {
         let s = catalog.t(key);
         if !s.is_empty() {
             s.to_string()
-        } else if is_zh {
-            zh.to_string()
         } else {
-            en.to_string()
+            fallback.to_string()
         }
     };
     TrayMenuLabels {
-        show_panel: if is_zh {
-            "显示亮度面板".to_string()
-        } else {
-            "Show Brightness Panel".to_string()
-        },
-        hide_panel: if is_zh {
-            "隐藏亮度面板".to_string()
-        } else {
-            "Hide Brightness Panel".to_string()
-        },
-        refresh: pick("GENERIC_REFRESH", "Refresh Monitors", "刷新显示器"),
-        sleep_monitors: pick(
-            "GENERIC_TURN_OFF_DISPLAYS",
-            "Turn Off Displays",
-            "关闭显示器",
-        ),
-        settings: pick("SETTINGS_TITLE", "Settings...", "设置..."),
-        quit: pick("GENERIC_QUIT", "Quit Twinkle Tray", "退出 Twinkle Tray"),
+        show_panel: pick("TT_TRAY_SHOW_PANEL", "Show Brightness Panel"),
+        hide_panel: pick("TT_TRAY_HIDE_PANEL", "Hide Brightness Panel"),
+        refresh: pick("GENERIC_REFRESH", "Refresh Monitors"),
+        sleep_monitors: pick("GENERIC_TURN_OFF_DISPLAYS", "Turn Off Displays"),
+        settings: pick("SETTINGS_TITLE", "Settings..."),
+        quit: pick("GENERIC_QUIT", "Quit Twinkle Tray"),
     }
 }
 
@@ -3420,7 +3466,7 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                             y,
                             w,
                             h,
-                            s.is_dark(),
+                            s.palette.is_dark,
                             s.effective_backdrop(),
                             s.is_win11,
                         )
@@ -3533,7 +3579,7 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         let _ = s.ensure_res();
                         (
                             s.settings_hwnd,
-                            s.is_dark(),
+                            s.palette.is_dark,
                             s.effective_backdrop(),
                             s.is_win11,
                             s.settings_tab,
@@ -3590,7 +3636,7 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     (
                         s.panel_hwnd,
                         s.settings_hwnd,
-                        s.is_dark(),
+                        s.palette.is_dark,
                         s.effective_backdrop(),
                         s.is_win11,
                     )
@@ -3799,10 +3845,15 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         let tray_labels = build_tray_labels(&catalog);
         let rename_dialog_strings = build_rename_dialog_strings(&catalog);
         let is_rtl = catalog.is_rtl();
+        let text_scale = read_text_scale_factor();
 
         let is_win11 = is_windows_11();
         let accent_rgb = read_windows_accent_color();
-        let palette = build_palette(resolve_is_dark(settings.theme), is_win11, accent_rgb);
+        let palette = if is_high_contrast_active() {
+            build_high_contrast_palette()
+        } else {
+            build_palette(resolve_is_dark(settings.theme), is_win11, accent_rgb)
+        };
         let storage_paths = StoragePaths::default_paths();
         let storage_label = format!(
             "{} ({})",
@@ -3825,10 +3876,12 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         let state = Rc::new(RefCell::new(AppState {
             res: None,
             settings,
+            catalog,
             panel_strings,
             tray_labels,
             rename_dialog_strings,
             is_rtl,
+            text_scale,
             is_win11,
             accent_rgb,
             palette,
@@ -3840,6 +3893,9 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             settings_rt: RenderTargetSlot::default(),
             panel_layout_cache: PanelLayoutCache::new(),
             settings_layout_cache: SettingsLayoutCache::new(),
+            panel_scroll_y: 0.0,
+            panel_max_height_dip: None,
+            language_dropdown_open: false,
             tray: None,
             ipc: None,
             ipc_reaper: None,
@@ -3940,7 +3996,12 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         )?;
         let _ = SetLayeredWindowAttributes(overlay_hwnd, COLORREF(0), 245, LWA_ALPHA);
 
-        let settings_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let settings_style = WS_OVERLAPPED
+            | WS_CAPTION
+            | WS_SYSMENU
+            | WS_MINIMIZEBOX
+            | WS_THICKFRAME
+            | WS_MAXIMIZEBOX;
         let dpi = window_dpi(panel_hwnd);
         let scale = dpi / 96.0;
         let mut wr = RECT {
@@ -4541,7 +4602,17 @@ unsafe extern "system" fn panel_wnd_proc(
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        let max_scroll = s.panel_layout_cached().0.max_scroll;
+                        if max_scroll > 0.0 {
+                            let scroll_step = if delta > 0 { -36.0 } else { 36.0 };
+                            let next = (s.panel_scroll_y + scroll_step).clamp(0.0, max_scroll);
+                            if (next - s.panel_scroll_y).abs() > 0.5 {
+                                s.panel_scroll_y = next;
+                                s.render_panel();
+                            }
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -4781,15 +4852,13 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(1)
         }
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             TASKBAR_RECT_CACHE.refresh();
-            let mut acts = state
+            let acts = state
                 .try_borrow_mut()
                 .ok()
-                .map(|mut s| s.refresh_palette())
+                .map(|mut s| s.reload_system_metrics_and_theme())
                 .unwrap_or_default();
-            acts.push(DeferredAction::RenderPanel);
-            acts.push(DeferredAction::RenderSettings);
             execute_actions(state, acts);
             LRESULT(0)
         }
@@ -4925,9 +4994,64 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                let dpi = window_dpi(hwnd);
+                let scale = dpi / 96.0;
+                let style = WS_OVERLAPPED
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | WS_MINIMIZEBOX
+                    | WS_THICKFRAME
+                    | WS_MAXIMIZEBOX;
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (MIN_SETTINGS_WIDTH_DIP * scale).round() as i32,
+                    bottom: (MIN_SETTINGS_HEIGHT_DIP * scale).round() as i32,
+                };
+                let _ =
+                    AdjustWindowRectExForDpi(&mut rc, style, false, Default::default(), dpi as u32);
+                mmi.ptMinTrackSize.x = rc.right - rc.left;
+                mmi.ptMinTrackSize.y = rc.bottom - rc.top;
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.settings_rt.clear();
+                s.settings_layout_cache.invalidate();
+                s.render_settings();
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            let acts = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.reload_system_metrics_and_theme())
+                .unwrap_or_default();
+            execute_actions(state, acts);
+            LRESULT(0)
+        }
         WM_SIZE => {
             if let Ok(mut s) = state.try_borrow_mut() {
                 resize_rt(&mut s.settings_rt, hwnd);
+                s.settings_layout_cache.invalidate();
+                s.render_settings();
             }
             LRESULT(0)
         }
@@ -5315,11 +5439,28 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             s.settings_scroll_y = 0.0;
             s.settings_hover = SettingsHit::None;
             s.reset_confirm_pending = false;
+            s.language_dropdown_open = false;
             if tab == SettingsTab::About {
                 let _ = s.update_memory_stats();
             }
             acts.push(DeferredAction::SyncMemoryTimer);
             acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::LanguageSelector => {
+            s.language_dropdown_open = !s.language_dropdown_open;
+            s.settings_layout_cache.invalidate();
+            acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::LanguageOption(idx) => {
+            s.language_dropdown_open = false;
+            let next_lang = if idx == 0 {
+                "system".to_string()
+            } else if let Some(lang) = tt_i18n::LANGUAGES.get(idx - 1) {
+                lang.code.to_string()
+            } else {
+                "system".to_string()
+            };
+            acts.extend(s.apply_language_change(next_lang));
         }
         SettingsHit::ThemeSystem => {
             s.settings.theme = ThemeMode::System;

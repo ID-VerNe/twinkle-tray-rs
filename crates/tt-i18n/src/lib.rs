@@ -227,6 +227,48 @@ mod tests {
     }
 
     #[test]
+    fn non_english_locale_names_are_unique_and_not_english_translations() {
+        let mut seen = std::collections::HashSet::new();
+        let forbidden_english_translations = [
+            "english",
+            "إنجليزي",
+            "ইংরেজি",
+            "inglês",
+            "ingles",
+            "ஆங்கிலம்",
+            "englisch",
+            "anglais",
+            "inglese",
+            "inglés",
+            "английский",
+            "英語",
+            "英语",
+            "영어",
+        ];
+        for info in LANGUAGES {
+            assert!(
+                seen.insert(info.name),
+                "duplicate language display name '{}' for {}",
+                info.name,
+                info.code
+            );
+            if !info.code.starts_with("en") {
+                let lower = info.name.trim().to_lowercase();
+                assert!(
+                    !forbidden_english_translations.contains(&lower.as_str()),
+                    "locale {} has English-translation endonym '{}'",
+                    info.code,
+                    info.name
+                );
+            }
+        }
+        assert_eq!(language_info("ar").unwrap().name, "العربية");
+        assert_eq!(language_info("bn").unwrap().name, "বাংলা");
+        assert_eq!(language_info("pt-BR").unwrap().name, "Português (Brasil)");
+        assert_eq!(language_info("ta").unwrap().name, "தமிழ்");
+    }
+
+    #[test]
     fn chinese_script_resolution_matches_original_tests() {
         for tag in [
             "zh",

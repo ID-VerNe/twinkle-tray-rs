@@ -22,22 +22,70 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_LIGHT,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 
 use crate::ipc::WorkerStatus;
 use crate::memory::MemoryStats;
-use crate::theme::{with_alpha, Palette};
+use crate::theme::{best_on_accent_fg, with_alpha, Palette};
 
 pub const PANEL_WIDTH_DIP: f32 = 356.0;
 pub const OVERLAY_WIDTH_DIP: f32 = 216.0;
 pub const SETTINGS_WIDTH_DIP: f32 = 720.0;
 pub const SETTINGS_HEIGHT_DIP: f32 = 500.0;
+pub const MIN_SETTINGS_WIDTH_DIP: f32 = 560.0;
+pub const MIN_SETTINGS_HEIGHT_DIP: f32 = 400.0;
 pub const SETTINGS_SIDEBAR_WIDTH_DIP: f32 = 188.0;
 pub const MIN_TARGET_SIZE_DIP: f32 = 24.0;
 pub const TOGGLE_WIDTH_DIP: f32 = 44.0;
 pub const TOGGLE_HEIGHT_DIP: f32 = 24.0;
+
+/// Normalizes a locale identifier (e.g. `"zh_Hans"`) to a BCP-47 hyphen tag (`"zh-Hans"`).
+pub fn normalize_bcp47_locale(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return "en-US".to_string();
+    }
+    trimmed.replace('_', "-")
+}
+
+/// Mirrors an x-coordinate horizontally inside `[0, container_width]` when `is_rtl` is true.
+#[inline]
+pub fn mirror_x(x: f32, container_width: f32, is_rtl: bool) -> f32 {
+    if is_rtl {
+        container_width - x
+    } else {
+        x
+    }
+}
+
+/// Mirrors a rectangle horizontally inside `[0, container_width]` when `is_rtl` is true.
+#[inline]
+pub fn mirror_rect(r: D2D_RECT_F, container_width: f32, is_rtl: bool) -> D2D_RECT_F {
+    if is_rtl {
+        D2D_RECT_F {
+            left: container_width - r.right,
+            top: r.top,
+            right: container_width - r.left,
+            bottom: r.bottom,
+        }
+    } else {
+        r
+    }
+}
+
+/// Mirrors a point horizontally inside `[0, container_width]` when `is_rtl` is true.
+#[inline]
+pub fn mirror_point(p: D2D_POINT_2F, container_width: f32, is_rtl: bool) -> D2D_POINT_2F {
+    D2D_POINT_2F {
+        x: mirror_x(p.x, container_width, is_rtl),
+        y: p.y,
+    }
+}
 
 /// Shared overlay window dimensions `(width_dip, height_dip)` for live windows and PNG previews.
 pub fn overlay_dimensions(monitor_count: usize, classic: bool) -> (f32, f32) {
@@ -263,6 +311,10 @@ pub struct PanelStrings {
     pub reenable_ddc_label: Cow<'static, str>,
     pub dismiss_label: Cow<'static, str>,
     pub hardware_rendering_label: Cow<'static, str>,
+    pub language_label: Cow<'static, str>,
+    pub language_system_label: Cow<'static, str>,
+    pub confirm_reset_label: Cow<'static, str>,
+    pub cancel_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -327,13 +379,13 @@ impl Default for PanelStrings {
             check_updates_label: Cow::Borrowed("Check for updates"),
             update_available_label: Cow::Borrowed("Update available"),
             up_to_date_label: Cow::Borrowed("Up to date"),
-            sleep_action_label: Cow::Borrowed("Sleep Action"),
+            sleep_action_label: Cow::Borrowed("Sleep action"),
             sleep_windows_label: Cow::Borrowed("Windows"),
-            sleep_ddc_label: Cow::Borrowed("DDC 0xD6"),
-            tray_style_label: Cow::Borrowed("Tray Icon"),
+            sleep_ddc_label: Cow::Borrowed("Monitor power"),
+            tray_style_label: Cow::Borrowed("Tray icon"),
             tray_sun_label: Cow::Borrowed("Sun"),
             tray_percent_label: Cow::Borrowed("Percent"),
-            open_settings_label: Cow::Borrowed("Open settings.json"),
+            open_settings_label: Cow::Borrowed("Open settings file"),
             reset_settings_label: Cow::Borrowed("Reset settings"),
             add_hotkey_label: Cow::Borrowed("+ Add Hotkey"),
             vcp_auto_label: Cow::Borrowed("VCP: Auto"),
@@ -367,34 +419,38 @@ impl Default for PanelStrings {
             hide_closed_lid_label: Cow::Borrowed("Hide closed laptop lid"),
             use_mock_label: Cow::Borrowed("Use mock monitors"),
             scroll_step_label: Cow::Borrowed("Scroll step (%)"),
-            feat_contrast_title: Cow::Borrowed("Contrast Control (VCP 0x12)"),
-            feat_contrast_desc: Cow::Borrowed("Show contrast slider in expanded monitor drawer"),
-            feat_volume_title: Cow::Borrowed("Volume & Mute (VCP 0x62 / 0x8D)"),
-            feat_volume_desc: Cow::Borrowed("Show hardware audio controls for DDC/CI displays"),
-            feat_input_title: Cow::Borrowed("Input Source Switch (VCP 0x60)"),
-            feat_input_desc: Cow::Borrowed("Show HDMI / DisplayPort / USB-C pill buttons"),
-            feat_power_title: Cow::Borrowed("Monitor Power Control (VCP 0xD6)"),
-            feat_power_desc: Cow::Borrowed("Show sleep/power buttons on rows and footer"),
-            sun_sunrise_label: Cow::Borrowed("sunrise"),
-            sun_sunset_label: Cow::Borrowed("sunset"),
-            sun_golden_hour_label: Cow::Borrowed("goldenHour"),
-            sun_dusk_label: Cow::Borrowed("dusk"),
-            default_hotkeys_title: Cow::Borrowed("Default Global Hotkeys Active"),
+            feat_contrast_title: Cow::Borrowed("Contrast"),
+            feat_contrast_desc: Cow::Borrowed("Show expandable contrast slider for external displays"),
+            feat_volume_title: Cow::Borrowed("Volume and Mute"),
+            feat_volume_desc: Cow::Borrowed("Control monitor speaker volume and mute toggle"),
+            feat_input_title: Cow::Borrowed("Input Source"),
+            feat_input_desc: Cow::Borrowed("Show HDMI, DisplayPort, and USB-C input selector pills"),
+            feat_power_title: Cow::Borrowed("Monitor Power"),
+            feat_power_desc: Cow::Borrowed("Show per-monitor and footer power-off buttons"),
+            sun_sunrise_label: Cow::Borrowed("Sunrise"),
+            sun_sunset_label: Cow::Borrowed("Sunset"),
+            sun_golden_hour_label: Cow::Borrowed("Golden hr"),
+            sun_dusk_label: Cow::Borrowed("Dusk"),
+            default_hotkeys_title: Cow::Borrowed("Default Global Hotkeys"),
             default_hotkeys_desc: Cow::Borrowed(
-                "Ctrl + Alt + Up   →   Increase brightness (+10%)\nCtrl + Alt + Down   →   Decrease brightness (−10%)",
+                "Adjusts all visible monitors with compact overlay",
             ),
             sensor_poll_label: Cow::Borrowed("Poll"),
-            mem_ui_label: Cow::Borrowed("twinkle-tray-rs.exe (UI)"),
-            mem_worker_label: Cow::Borrowed("tt-monitor.exe (Worker)"),
-            mem_total_label: Cow::Borrowed("Combined Total"),
-            mem_ws_unit: Cow::Borrowed("MB WS"),
-            mem_private_unit: Cow::Borrowed("MB Private"),
-            worker_mock_label: Cow::Borrowed("fallback mock"),
-            worker_connecting_label: Cow::Borrowed("starting…"),
+            mem_ui_label: Cow::Borrowed("App interface"),
+            mem_worker_label: Cow::Borrowed("Monitor service"),
+            mem_total_label: Cow::Borrowed("Total"),
+            mem_ws_unit: Cow::Borrowed("MB active"),
+            mem_private_unit: Cow::Borrowed("MB private"),
+            worker_mock_label: Cow::Borrowed("fallback"),
+            worker_connecting_label: Cow::Borrowed("offline"),
             generate_report_label: Cow::Borrowed("Generate Report"),
             reenable_ddc_label: Cow::Borrowed("Re-enable DDC/CI"),
             dismiss_label: Cow::Borrowed("Dismiss"),
-            hardware_rendering_label: Cow::Borrowed("Hardware acceleration (Direct2D)"),
+            hardware_rendering_label: Cow::Borrowed("Hardware rendering (GPU)"),
+            language_label: Cow::Borrowed("Language"),
+            language_system_label: Cow::Borrowed("System language"),
+            confirm_reset_label: Cow::Borrowed("Confirm reset"),
+            cancel_label: Cow::Borrowed("Cancel"),
         }
     }
 }
@@ -502,6 +558,8 @@ pub enum SettingsHit {
     None,
     Tab(SettingsTab),
     // General
+    LanguageSelector,
+    LanguageOption(usize),
     ThemeSystem,
     ThemeDark,
     ThemeLight,
@@ -602,13 +660,33 @@ pub struct SliderRect {
     pub track_left: f32,
     pub track_right: f32,
     pub center_y: f32,
+    pub is_rtl: bool,
 }
 
 impl SliderRect {
     pub fn value_from_x(&self, x: f32) -> u8 {
         let span = (self.track_right - self.track_left).max(1.0);
-        let t = ((x - self.track_left) / span).clamp(0.0, 1.0);
+        let t = if self.is_rtl {
+            ((self.track_right - x) / span).clamp(0.0, 1.0)
+        } else {
+            ((x - self.track_left) / span).clamp(0.0, 1.0)
+        };
         (t * 100.0).round() as u8
+    }
+
+    pub fn mirrored(&self, container_width: f32, is_rtl: bool) -> Self {
+        if !is_rtl {
+            return *self;
+        }
+        let new_left = container_width - self.track_right;
+        let new_right = container_width - self.track_left;
+        Self {
+            hit: mirror_rect(self.hit, container_width, true),
+            track_left: new_left,
+            track_right: new_right,
+            center_y: self.center_y,
+            is_rtl: true,
+        }
     }
 }
 
@@ -647,6 +725,10 @@ pub struct PanelLayout {
     pub width: f32,
     pub height: f32,
     pub compact: bool,
+    pub is_rtl: bool,
+    pub viewport: D2D_RECT_F,
+    pub scroll_y: f32,
+    pub max_scroll: f32,
     pub banner_rect: Option<D2D_RECT_F>,
     pub banner_retry_rect: Option<D2D_RECT_F>,
     pub banner_reenable_rect: Option<D2D_RECT_F>,
@@ -658,6 +740,33 @@ pub struct PanelLayout {
     pub link_btn: D2D_RECT_F,
     pub refresh_btn: D2D_RECT_F,
     pub settings_btn: D2D_RECT_F,
+}
+
+/// Computes the Brightness Panel DIP width scaled smoothly for Windows `TextScaleFactor`.
+pub fn panel_width_for_text_scale(text_scale: f32) -> f32 {
+    let ts = text_scale.clamp(1.0, 2.25);
+    (PANEL_WIDTH_DIP * (1.0 + (ts - 1.0) * 0.35)).min(500.0)
+}
+
+fn offset_rect_y(r: D2D_RECT_F, dy: f32) -> D2D_RECT_F {
+    rect(r.left, r.top + dy, r.right, r.bottom + dy)
+}
+
+fn offset_slider_y(s: SliderRect, dy: f32) -> SliderRect {
+    SliderRect {
+        hit: offset_rect_y(s.hit, dy),
+        track_left: s.track_left,
+        track_right: s.track_right,
+        center_y: s.center_y + dy,
+        is_rtl: s.is_rtl,
+    }
+}
+
+fn offset_point_y(p: D2D_POINT_2F, dy: f32) -> D2D_POINT_2F {
+    D2D_POINT_2F {
+        x: p.x,
+        y: p.y + dy,
+    }
 }
 
 impl PanelLayout {
@@ -716,6 +825,34 @@ impl PanelLayout {
         settings: &AppSettings,
         banner: Option<&PanelBanner>,
     ) -> Self {
+        Self::compute_for_indices_with_options(
+            width,
+            monitors,
+            visible_indices,
+            expanded_features,
+            settings,
+            banner,
+            1.0,
+            None,
+            0.0,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_for_indices_with_options(
+        width: f32,
+        monitors: &[MonitorInfo],
+        visible_indices: &[usize],
+        expanded_features: &HashSet<String>,
+        settings: &AppSettings,
+        banner: Option<&PanelBanner>,
+        text_scale: f32,
+        max_height: Option<f32>,
+        scroll_y: f32,
+        is_rtl: bool,
+    ) -> Self {
+        let ts = text_scale.clamp(1.0, 2.25);
         let compact = settings.compact_panel;
         let show_percentage = settings.show_percentage;
         let mut y = if compact { 12.0 } else { PANEL_PAD_TOP };
@@ -729,7 +866,7 @@ impl PanelLayout {
         let mut banner_dismiss_rect = None;
 
         if let Some(b) = banner {
-            let banner_h = 78.0;
+            let banner_h = (78.0 * (1.0 + (ts - 1.0) * 0.45)).round();
             let br = rect(content_left, y, content_right, y + banner_h);
             let btn_top = br.bottom - (MIN_TARGET_SIZE_DIP + 6.0);
             let btn_bottom = br.bottom - 6.0;
@@ -852,15 +989,18 @@ impl PanelLayout {
                     track_left,
                     track_right,
                     center_y: slider_cy,
+                    is_rtl: false,
                 };
                 let value_rect = rect(
                     content_right - val_w + 2.0,
-                    slider_cy - 16.0,
+                    slider_cy - 16.0 * ts.min(1.5),
                     content_right + 4.0,
-                    slider_cy + 16.0,
+                    slider_cy + 16.0 * ts.min(1.5),
                 );
 
-                let mut fy = y + base_row_h;
+                let scaled_base_row_h = base_row_h * (1.0 + (ts - 1.0) * 0.35);
+                let scaled_feat_row_h = MONITOR_FEATURE_ROW_HEIGHT * (1.0 + (ts - 1.0) * 0.3);
+                let mut fy = y + scaled_base_row_h;
                 let mut contrast_slider = None;
                 let mut contrast_value_rect = None;
                 let mut contrast_icon_center = None;
@@ -875,7 +1015,7 @@ impl PanelLayout {
 
                 if expanded {
                     if has_contrast {
-                        let cy = fy + MONITOR_FEATURE_ROW_HEIGHT * 0.5 - 2.0;
+                        let cy = fy + scaled_feat_row_h * 0.5 - 2.0;
                         let c_track_left = content_left + 32.0;
                         contrast_slider = Some(SliderRect {
                             hit: rect(
@@ -887,6 +1027,7 @@ impl PanelLayout {
                             track_left: c_track_left,
                             track_right,
                             center_y: cy,
+                            is_rtl: false,
                         });
                         contrast_value_rect = Some(rect(
                             content_right - val_w,
@@ -898,11 +1039,11 @@ impl PanelLayout {
                             x: content_left + 11.0,
                             y: cy,
                         });
-                        fy += MONITOR_FEATURE_ROW_HEIGHT;
+                        fy += scaled_feat_row_h;
                     }
 
                     if has_volume {
-                        let cy = fy + MONITOR_FEATURE_ROW_HEIGHT * 0.5 - 2.0;
+                        let cy = fy + scaled_feat_row_h * 0.5 - 2.0;
                         let v_track_left = content_left + 32.0;
                         mute_btn_rect = Some(rect(
                             content_left - 1.0,
@@ -920,6 +1061,7 @@ impl PanelLayout {
                             track_left: v_track_left,
                             track_right,
                             center_y: cy,
+                            is_rtl: false,
                         });
                         volume_value_rect = Some(rect(
                             content_right - val_w,
@@ -927,11 +1069,11 @@ impl PanelLayout {
                             content_right + 2.0,
                             cy + 12.0,
                         ));
-                        fy += MONITOR_FEATURE_ROW_HEIGHT;
+                        fy += scaled_feat_row_h;
                     }
 
                     if has_sdr {
-                        let cy = fy + MONITOR_FEATURE_ROW_HEIGHT * 0.5 - 2.0;
+                        let cy = fy + scaled_feat_row_h * 0.5 - 2.0;
                         let s_track_left = content_left + 32.0;
                         sdr_slider = Some(SliderRect {
                             hit: rect(
@@ -943,6 +1085,7 @@ impl PanelLayout {
                             track_left: s_track_left,
                             track_right,
                             center_y: cy,
+                            is_rtl: false,
                         });
                         sdr_value_rect = Some(rect(
                             content_right - val_w - 6.0,
@@ -954,7 +1097,7 @@ impl PanelLayout {
                             x: content_left + 11.0,
                             y: cy,
                         });
-                        fy += MONITOR_FEATURE_ROW_HEIGHT;
+                        fy += scaled_feat_row_h;
                     }
 
                     if has_inputs {
@@ -1031,42 +1174,123 @@ impl PanelLayout {
             None
         };
 
-        let footer_top = y + if compact { 8.0 } else { PANEL_PAD_BOTTOM };
-        let total_height = footer_top + FOOTER_HEIGHT_DIP;
+        let unclamped_content_h = y + if compact { 8.0 } else { PANEL_PAD_BOTTOM };
+        let unclamped_total_h = unclamped_content_h + FOOTER_HEIGHT_DIP;
+        let total_height = match max_height {
+            Some(mh) if mh > FOOTER_HEIGHT_DIP + 40.0 => unclamped_total_h.min(mh),
+            _ => unclamped_total_h,
+        };
+        let footer_top = total_height - FOOTER_HEIGHT_DIP;
+        let viewport = rect(0.0, 0.0, width, footer_top);
+        let max_scroll = (unclamped_content_h - footer_top).max(0.0);
+        let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
+        if clamped_scroll > 0.0 {
+            let dy = -clamped_scroll;
+            banner_rect = banner_rect.map(|r| offset_rect_y(r, dy));
+            banner_retry_rect = banner_retry_rect.map(|r| offset_rect_y(r, dy));
+            banner_reenable_rect = banner_reenable_rect.map(|r| offset_rect_y(r, dy));
+            banner_dismiss_rect = banner_dismiss_rect.map(|r| offset_rect_y(r, dy));
+            for row in &mut rows {
+                row.icon_center = offset_point_y(row.icon_center, dy);
+                row.name_rect = offset_rect_y(row.name_rect, dy);
+                row.badge_rect = offset_rect_y(row.badge_rect, dy);
+                row.power_btn_rect = row.power_btn_rect.map(|r| offset_rect_y(r, dy));
+                row.features_toggle_rect = row.features_toggle_rect.map(|r| offset_rect_y(r, dy));
+                row.brightness_slider = offset_slider_y(row.brightness_slider, dy);
+                row.value_rect = offset_rect_y(row.value_rect, dy);
+                row.contrast_slider = row.contrast_slider.map(|s| offset_slider_y(s, dy));
+                row.contrast_value_rect = row.contrast_value_rect.map(|r| offset_rect_y(r, dy));
+                row.contrast_icon_center = row.contrast_icon_center.map(|p| offset_point_y(p, dy));
+                row.volume_slider = row.volume_slider.map(|s| offset_slider_y(s, dy));
+                row.volume_value_rect = row.volume_value_rect.map(|r| offset_rect_y(r, dy));
+                row.mute_btn_rect = row.mute_btn_rect.map(|r| offset_rect_y(r, dy));
+                row.sdr_slider = row.sdr_slider.map(|s| offset_slider_y(s, dy));
+                row.sdr_value_rect = row.sdr_value_rect.map(|r| offset_rect_y(r, dy));
+                row.sdr_icon_center = row.sdr_icon_center.map(|p| offset_point_y(p, dy));
+                row.inputs_label_rect = row.inputs_label_rect.map(|r| offset_rect_y(r, dy));
+                for pill in &mut row.input_pills {
+                    pill.rect = offset_rect_y(pill.rect, dy);
+                }
+            }
+        }
         let footer_rect = rect(0.0, footer_top, width, total_height);
 
         let btn_size = 30.0;
         let btn_gap = 4.0;
         let btn_top = footer_top + (FOOTER_HEIGHT_DIP - btn_size) * 0.5;
-        let settings_btn = rect(
+        let mut settings_btn = rect(
             width - 14.0 - btn_size,
             btn_top,
             width - 14.0,
             btn_top + btn_size,
         );
-        let refresh_btn = rect(
+        let mut refresh_btn = rect(
             settings_btn.left - btn_gap - btn_size,
             btn_top,
             settings_btn.left - btn_gap,
             btn_top + btn_size,
         );
-        let link_btn = rect(
+        let mut link_btn = rect(
             refresh_btn.left - btn_gap - btn_size,
             btn_top,
             refresh_btn.left - btn_gap,
             btn_top + btn_size,
         );
-        let power_btn = rect(
+        let mut power_btn = rect(
             link_btn.left - btn_gap - btn_size,
             btn_top,
             link_btn.left - btn_gap,
             btn_top + btn_size,
         );
 
+        let mut empty_retry_rect = empty_retry_rect;
+        if is_rtl {
+            banner_rect = banner_rect.map(|r| mirror_rect(r, width, true));
+            banner_retry_rect = banner_retry_rect.map(|r| mirror_rect(r, width, true));
+            banner_reenable_rect = banner_reenable_rect.map(|r| mirror_rect(r, width, true));
+            banner_dismiss_rect = banner_dismiss_rect.map(|r| mirror_rect(r, width, true));
+            empty_retry_rect = empty_retry_rect.map(|r| mirror_rect(r, width, true));
+            settings_btn = mirror_rect(settings_btn, width, true);
+            refresh_btn = mirror_rect(refresh_btn, width, true);
+            link_btn = mirror_rect(link_btn, width, true);
+            power_btn = mirror_rect(power_btn, width, true);
+            for row in &mut rows {
+                row.icon_center = mirror_point(row.icon_center, width, true);
+                row.name_rect = mirror_rect(row.name_rect, width, true);
+                row.badge_rect = mirror_rect(row.badge_rect, width, true);
+                row.power_btn_rect = row.power_btn_rect.map(|r| mirror_rect(r, width, true));
+                row.features_toggle_rect = row
+                    .features_toggle_rect
+                    .map(|r| mirror_rect(r, width, true));
+                row.brightness_slider = row.brightness_slider.mirrored(width, true);
+                row.value_rect = mirror_rect(row.value_rect, width, true);
+                row.contrast_slider = row.contrast_slider.map(|s| s.mirrored(width, true));
+                row.contrast_value_rect =
+                    row.contrast_value_rect.map(|r| mirror_rect(r, width, true));
+                row.contrast_icon_center = row
+                    .contrast_icon_center
+                    .map(|p| mirror_point(p, width, true));
+                row.volume_slider = row.volume_slider.map(|s| s.mirrored(width, true));
+                row.volume_value_rect = row.volume_value_rect.map(|r| mirror_rect(r, width, true));
+                row.mute_btn_rect = row.mute_btn_rect.map(|r| mirror_rect(r, width, true));
+                row.sdr_slider = row.sdr_slider.map(|s| s.mirrored(width, true));
+                row.sdr_value_rect = row.sdr_value_rect.map(|r| mirror_rect(r, width, true));
+                row.sdr_icon_center = row.sdr_icon_center.map(|p| mirror_point(p, width, true));
+                row.inputs_label_rect = row.inputs_label_rect.map(|r| mirror_rect(r, width, true));
+                for pill in &mut row.input_pills {
+                    pill.rect = mirror_rect(pill.rect, width, true);
+                }
+            }
+        }
+
         Self {
             width,
             height: total_height,
             compact,
+            is_rtl,
+            viewport,
+            scroll_y: clamped_scroll,
+            max_scroll,
             banner_rect,
             banner_retry_rect,
             banner_reenable_rect,
@@ -1413,54 +1637,24 @@ pub fn compute_scroll_for_rect(
 }
 
 pub fn is_scrollable_settings_hit(tab: SettingsTab, hit: SettingsHit) -> bool {
-    match tab {
-        SettingsTab::Monitors => matches!(
-            hit,
-            SettingsHit::MonitorMoveUp(_)
-                | SettingsHit::MonitorMoveDown(_)
-                | SettingsHit::MonitorRename(_)
-                | SettingsHit::MonitorCycleVcp(_)
-                | SettingsHit::MonitorMinMinus(_)
-                | SettingsHit::MonitorMinPlus(_)
-                | SettingsHit::MonitorMaxMinus(_)
-                | SettingsHit::MonitorMaxPlus(_)
-                | SettingsHit::MonitorToggleHide(_)
-                | SettingsHit::MonitorToggleDisableDdc(_)
-                | SettingsHit::MonitorToggleHdrSdr(_)
-                | SettingsHit::MonitorToggleGamma(_)
-                | SettingsHit::MonitorToggleExtendMin(_)
-        ),
-        SettingsTab::TimeAdjustments => matches!(
-            hit,
-            SettingsHit::TimeRuleTimeMinus(_)
-                | SettingsHit::TimeRuleTimePlus(_)
-                | SettingsHit::TimeRuleBrightMinus(_)
-                | SettingsHit::TimeRuleBrightPlus(_)
-                | SettingsHit::TimeRuleCycleSun(_)
-                | SettingsHit::TimeRuleToggle(_)
-                | SettingsHit::TimeRuleRemove(_)
-                | SettingsHit::TimeRuleAdd
-                | SettingsHit::SunCalcLatMinus
-                | SettingsHit::SunCalcLatPlus
-                | SettingsHit::SunCalcLonMinus
-                | SettingsHit::SunCalcLonPlus
-                | SettingsHit::TimeSpeedCycle
-                | SettingsHit::TimeToggleAnimate
-                | SettingsHit::TimeToggleWakeCatchup
-                | SettingsHit::TimePriorityCycle
-        ),
-        SettingsTab::Hotkeys => matches!(
-            hit,
-            SettingsHit::HotkeyBadge(_)
-                | SettingsHit::HotkeyToggle(_)
-                | SettingsHit::HotkeyCycleAction(_)
-                | SettingsHit::HotkeyCycleTarget(_)
-                | SettingsHit::HotkeyPresetMinus(_)
-                | SettingsHit::HotkeyPresetPlus(_)
-                | SettingsHit::HotkeyRemove(_)
-        ),
-        _ => false,
+    if matches!(
+        hit,
+        SettingsHit::None
+            | SettingsHit::Tab(_)
+            | SettingsHit::CloseButton
+            | SettingsHit::OpenSettingsFile
+            | SettingsHit::ResetSettings
+            | SettingsHit::ConfirmResetSettings
+            | SettingsHit::CancelResetSettings
+            | SettingsHit::GenerateReport
+            | SettingsHit::HotkeyAdd
+            | SettingsHit::HotkeyStepMinus
+            | SettingsHit::HotkeyStepPlus
+    ) {
+        return false;
     }
+    let _ = tab;
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -1553,6 +1747,8 @@ pub struct HotkeyRowLayout {
 pub struct SettingsLayout {
     pub width: f32,
     pub height: f32,
+    pub is_rtl: bool,
+    pub text_scale: f32,
     pub active_tab: SettingsTab,
     pub sidebar_rect: D2D_RECT_F,
     pub tab_rects: [D2D_RECT_F; 7],
@@ -1564,6 +1760,8 @@ pub struct SettingsLayout {
     // General
     pub warning_banner_rect: Option<D2D_RECT_F>,
     pub warning_dismiss_btn: Option<D2D_RECT_F>,
+    pub language_btn: D2D_RECT_F,
+    pub language_option_rects: Vec<D2D_RECT_F>,
     pub theme_btns: [D2D_RECT_F; 3],
     pub backdrop_btns: [D2D_RECT_F; 3],
     pub overlay_style_btns: [D2D_RECT_F; 2],
@@ -1640,23 +1838,62 @@ impl SettingsLayout {
         reset_confirm_pending: bool,
         has_warning_banner: bool,
     ) -> Self {
-        let sb_w = SETTINGS_SIDEBAR_WIDTH_DIP;
-        let sidebar_rect = rect(0.0, 0.0, sb_w, height);
+        Self::compute_with_options(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            rules_len,
+            hotkeys_len,
+            hotkey_conflicts,
+            scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+            1.0,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_options(
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        rules_len: usize,
+        hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
+        scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
+    ) -> Self {
+        let ts = text_scale.clamp(1.0, 2.25);
+        let row_scale = 1.0 + (ts - 1.0) * 0.45;
+        let sb_w = (SETTINGS_SIDEBAR_WIDTH_DIP * (1.0 + (ts - 1.0) * 0.25)).min(240.0);
+        let mut sidebar_rect = rect(0.0, 0.0, sb_w, height);
         let mut tab_rects = [rect(0.0, 0.0, 0.0, 0.0); 7];
+        let tab_h = (32.0 * row_scale).round();
+        let tab_step = (38.0 * row_scale).round();
         for (i, r) in tab_rects.iter_mut().enumerate() {
-            let top = 62.0 + i as f32 * 38.0;
-            *r = rect(10.0, top, sb_w - 10.0, top + 32.0);
+            let top = 62.0 + i as f32 * tab_step;
+            *r = rect(10.0, top, sb_w - 10.0, top + tab_h);
         }
 
-        let content_left = sb_w + 26.0;
-        let content_right = width - 26.0;
+        let mut content_left = sb_w + 26.0;
+        let mut content_right = (width - 26.0).max(content_left + 120.0);
         let toggle_w = TOGGLE_WIDTH_DIP;
         let toggle_h = TOGGLE_HEIGHT_DIP;
         let toggle_left = content_right - toggle_w;
-        let seg_h = MIN_TARGET_SIZE_DIP;
+        let seg_h = (MIN_TARGET_SIZE_DIP * row_scale)
+            .round()
+            .max(MIN_TARGET_SIZE_DIP);
 
         let make_segs3 = |y: f32| {
-            let seg_w = 64.0;
+            let seg_w = (64.0 * (1.0 + (ts - 1.0) * 0.25)).round();
             let seg_gap = 4.0;
             let left = content_right - (seg_w * 3.0 + seg_gap * 2.0);
             [
@@ -1677,7 +1914,7 @@ impl SettingsLayout {
         };
 
         let make_segs2 = |y: f32| {
-            let seg_w = 78.0;
+            let seg_w = (82.0 * (1.0 + (ts - 1.0) * 0.25)).round();
             let seg_gap = 4.0;
             let left = content_right - (seg_w * 2.0 + seg_gap);
             [
@@ -1691,145 +1928,67 @@ impl SettingsLayout {
             ]
         };
 
-        // Optional recovery / save warning banner at top of General tab
-        let (warning_banner_rect, warning_dismiss_btn) = if has_warning_banner {
-            let br = rect(content_left, 58.0, content_right, 88.0);
-            let dismiss = rect(
-                br.right - 68.0,
-                br.top + 3.0,
-                br.right - 6.0,
-                br.top + 3.0 + MIN_TARGET_SIZE_DIP,
-            );
-            (Some(br), Some(dismiss))
-        } else {
-            (None, None)
-        };
-
-        // General tab rows (all interactive controls >= 24x24 DIP, non-overlapping inside 500 DIP height)
-        let (seg_y0, seg_step, tog_y0, tog_step, step_y) = if has_warning_banner {
-            (92.0, 26.0, 250.0, 25.0, 428.0)
-        } else {
-            (62.0, 27.0, 228.0, 27.0, 422.0)
-        };
-        let theme_btns = make_segs3(seg_y0);
-        let backdrop_btns = make_segs3(seg_y0 + seg_step);
-        let overlay_style_btns = make_segs2(seg_y0 + seg_step * 2.0);
-        let tray_style_btns = make_segs2(seg_y0 + seg_step * 3.0);
-        let sleep_action_btns = make_segs2(seg_y0 + seg_step * 4.0);
-        let tb_y = seg_y0 + seg_step * 5.0;
-        let taskbar_pos_btn = rect(content_right - 118.0, tb_y, content_right, tb_y + seg_h);
-        let toggle_auto_launch = rect(toggle_left, tog_y0, content_right, tog_y0 + toggle_h);
-        let toggle_linked = rect(
-            toggle_left,
-            tog_y0 + tog_step,
-            content_right,
-            tog_y0 + tog_step + toggle_h,
+        // Viewport for scrollable content on ALL tabs (keeps footer anchored cleanly below)
+        let mut viewport = rect(
+            content_left - 2.0,
+            62.0,
+            content_right + 2.0,
+            (height - 52.0).max(120.0),
         );
-        let toggle_percentage = rect(
-            toggle_left,
-            tog_y0 + tog_step * 2.0,
-            content_right,
-            tog_y0 + tog_step * 2.0 + toggle_h,
-        );
-        let toggle_compact = rect(
-            toggle_left,
-            tog_y0 + tog_step * 3.0,
-            content_right,
-            tog_y0 + tog_step * 3.0 + toggle_h,
-        );
-        let toggle_hide_lid = rect(
-            toggle_left,
-            tog_y0 + tog_step * 4.0,
-            content_right,
-            tog_y0 + tog_step * 4.0 + toggle_h,
-        );
-        let toggle_hardware_rendering = rect(
-            toggle_left,
-            tog_y0 + tog_step * 5.0,
-            content_right,
-            tog_y0 + tog_step * 5.0 + toggle_h,
-        );
-        let toggle_mock = rect(
-            toggle_left,
-            tog_y0 + tog_step * 6.0,
-            content_right,
-            tog_y0 + tog_step * 6.0 + toggle_h,
-        );
-        let scroll_minus = rect(
-            content_left + 114.0,
-            step_y,
-            content_left + 138.0,
-            step_y + 24.0,
-        );
-        let scroll_plus = rect(
-            scroll_minus.right + 30.0,
-            step_y,
-            scroll_minus.right + 54.0,
-            step_y + 24.0,
-        );
-        let overlay_timeout_plus = rect(content_right - 24.0, step_y, content_right, step_y + 24.0);
-        let overlay_timeout_minus = rect(
-            overlay_timeout_plus.left - 70.0,
-            step_y,
-            overlay_timeout_plus.left - 46.0,
-            step_y + 24.0,
-        );
-        let open_settings_btn = rect(
-            content_left,
-            height - 44.0,
-            content_left + 132.0,
-            height - 14.0,
-        );
-        let reset_settings_btn = rect(
-            open_settings_btn.right + 8.0,
-            height - 44.0,
-            open_settings_btn.right + 120.0,
-            height - 14.0,
-        );
-        let (reset_confirm_btn, reset_cancel_btn, generate_report_btn) = if reset_confirm_pending {
-            let confirm = rect(
-                open_settings_btn.right + 8.0,
-                height - 44.0,
-                open_settings_btn.right + 120.0,
-                height - 14.0,
-            );
-            let cancel = rect(
-                confirm.right + 6.0,
-                height - 44.0,
-                confirm.right + 72.0,
-                height - 14.0,
-            );
-            (Some(confirm), Some(cancel), None)
-        } else {
-            let report = rect(
-                reset_settings_btn.right + 8.0,
-                height - 44.0,
-                reset_settings_btn.right + 134.0,
-                height - 14.0,
-            );
-            (None, None, Some(report))
-        };
-
-        // Viewport for scrollable content (keeps cards cleanly above Close button)
-        let viewport = rect(content_left - 2.0, 66.0, content_right + 2.0, height - 52.0);
         let vp_h = (viewport.bottom - viewport.top).max(1.0);
-        let card_h = 136.0;
+
+        // Compute total content height for every tab so all 7 tabs scroll when overflowing
+        let lang_opt_count = if language_dropdown_open {
+            tt_i18n::LANGUAGES.len() + 1
+        } else {
+            0
+        };
+        let lang_opt_h = (26.0 * row_scale).round().max(MIN_TARGET_SIZE_DIP);
+        let lang_dropdown_h = if lang_opt_count > 0 {
+            lang_opt_count as f32 * lang_opt_h + 8.0
+        } else {
+            0.0
+        };
+        let seg_step = (26.0 * row_scale).round().max(seg_h + 2.0);
+        let tog_step = (26.0 * row_scale).round().max(toggle_h + 2.0);
+        let warn_h = if has_warning_banner {
+            (34.0 * row_scale).round() + 6.0
+        } else {
+            0.0
+        };
+        let total_general_h = 4.0
+            + warn_h
+            + seg_step // Language row
+            + lang_dropdown_h
+            + seg_step * 6.0 // Theme, Backdrop, Overlay, Tray, Sleep, Taskbar
+            + 4.0
+            + tog_step * 7.0 // 7 toggles
+            + 6.0
+            + seg_h
+            + 12.0;
+
+        let card_h = (136.0 * row_scale).round();
         let card_gap = 10.0;
         let total_mon_h = if monitors_len == 0 {
-            0.0
+            80.0 * row_scale
         } else {
             monitors_len as f32 * card_h + (monitors_len - 1) as f32 * card_gap + 8.0
         };
+
+        let feat_card_step = (54.0 * row_scale).round();
+        let total_features_h = 16.0 + feat_card_step * 4.0 + 12.0;
+
         let total_time_h = {
             let rules_h = if rules_len == 0 {
-                44.0
+                44.0 * row_scale
             } else {
                 rules_len as f32 * 52.0
             };
             rules_h + 6.0 + 30.0 + 10.0 + 74.0 + 12.0
         };
+
         let total_hotkeys_h = if hotkeys_len == 0 {
-            84.0
+            84.0 * row_scale
         } else {
             let mut h = 8.0;
             for i in 0..hotkeys_len {
@@ -1841,17 +2000,158 @@ impl SettingsLayout {
             }
             h + 8.0
         };
+
+        let total_sensor_h = (220.0 * row_scale).round() + 24.0;
+        let total_about_h = (360.0 * row_scale).round() + 24.0;
+
         let max_scroll = match active_tab {
+            SettingsTab::General => (total_general_h - vp_h).max(0.0),
             SettingsTab::Monitors => (total_mon_h - vp_h).max(0.0),
+            SettingsTab::Features => (total_features_h - vp_h).max(0.0),
             SettingsTab::TimeAdjustments => (total_time_h - vp_h).max(0.0),
             SettingsTab::Hotkeys => (total_hotkeys_h - vp_h).max(0.0),
-            _ => 0.0,
+            SettingsTab::LightSensor => (total_sensor_h - vp_h).max(0.0),
+            SettingsTab::About => (total_about_h - vp_h).max(0.0),
         };
         let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
+        let gen_scroll = if active_tab == SettingsTab::General {
+            clamped_scroll
+        } else {
+            0.0
+        };
+
+        // Optional recovery / save warning banner at top of General tab
+        let mut gy = viewport.top + 4.0 - gen_scroll;
+        let (mut warning_banner_rect, mut warning_dismiss_btn) = if has_warning_banner {
+            let bh = (30.0 * row_scale).round();
+            let br = rect(content_left, gy, content_right, gy + bh);
+            let dismiss = rect(
+                br.right - 68.0,
+                br.top + 3.0,
+                br.right - 6.0,
+                br.top + 3.0 + MIN_TARGET_SIZE_DIP,
+            );
+            gy += bh + 6.0;
+            (Some(br), Some(dismiss))
+        } else {
+            (None, None)
+        };
+
+        // Language selector row (top of General tab)
+        let lang_btn_w = (176.0 * (1.0 + (ts - 1.0) * 0.25)).round();
+        let mut language_btn = rect(content_right - lang_btn_w, gy, content_right, gy + seg_h);
+        gy += seg_step;
+
+        let mut language_option_rects = Vec::with_capacity(lang_opt_count);
+        if language_dropdown_open {
+            gy += 2.0;
+            for _ in 0..lang_opt_count {
+                language_option_rects.push(rect(
+                    content_left + 12.0,
+                    gy,
+                    content_right,
+                    gy + lang_opt_h - 2.0,
+                ));
+                gy += lang_opt_h;
+            }
+            gy += 6.0;
+        }
+
+        // General tab rows (all interactive controls >= 24x24 DIP, scrollable inside viewport)
+        let mut theme_btns = make_segs3(gy);
+        gy += seg_step;
+        let mut backdrop_btns = make_segs3(gy);
+        gy += seg_step;
+        let mut overlay_style_btns = make_segs2(gy);
+        gy += seg_step;
+        let mut tray_style_btns = make_segs2(gy);
+        gy += seg_step;
+        let mut sleep_action_btns = make_segs2(gy);
+        gy += seg_step;
+        let mut taskbar_pos_btn = rect(content_right - 118.0, gy, content_right, gy + seg_h);
+        gy += seg_step + 4.0;
+
+        let mut toggle_auto_launch = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut toggle_linked = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut toggle_percentage = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut toggle_compact = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut toggle_hide_lid = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut toggle_hardware_rendering = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut toggle_mock = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step + 6.0;
+
+        let step_y = gy;
+        let mut scroll_minus = rect(
+            content_left + 114.0,
+            step_y,
+            content_left + 138.0,
+            step_y + 24.0,
+        );
+        let mut scroll_plus = rect(
+            scroll_minus.right + 30.0,
+            step_y,
+            scroll_minus.right + 54.0,
+            step_y + 24.0,
+        );
+        let mut overlay_timeout_plus =
+            rect(content_right - 24.0, step_y, content_right, step_y + 24.0);
+        let mut overlay_timeout_minus = rect(
+            overlay_timeout_plus.left - 70.0,
+            step_y,
+            overlay_timeout_plus.left - 46.0,
+            step_y + 24.0,
+        );
+        let mut open_settings_btn = rect(
+            content_left,
+            height - 44.0,
+            content_left + 132.0,
+            height - 14.0,
+        );
+        let mut reset_settings_btn = rect(
+            open_settings_btn.right + 8.0,
+            height - 44.0,
+            open_settings_btn.right + 120.0,
+            height - 14.0,
+        );
+        let (mut reset_confirm_btn, mut reset_cancel_btn, mut generate_report_btn) =
+            if reset_confirm_pending {
+                let confirm = rect(
+                    open_settings_btn.right + 8.0,
+                    height - 44.0,
+                    open_settings_btn.right + 120.0,
+                    height - 14.0,
+                );
+                let cancel = rect(
+                    confirm.right + 6.0,
+                    height - 44.0,
+                    confirm.right + 72.0,
+                    height - 14.0,
+                );
+                (Some(confirm), Some(cancel), None)
+            } else {
+                let report = rect(
+                    reset_settings_btn.right + 8.0,
+                    height - 44.0,
+                    reset_settings_btn.right + 134.0,
+                    height - 14.0,
+                );
+                (None, None, Some(report))
+            };
 
         // Monitors tab cards (all monitors supported via vertical scroll)
+        let mon_scroll = if active_tab == SettingsTab::Monitors {
+            clamped_scroll
+        } else {
+            0.0
+        };
         let mut monitor_cards = Vec::with_capacity(monitors_len);
-        let mut my = viewport.top + 4.0 - clamped_scroll;
+        let mut my = viewport.top + 4.0 - mon_scroll;
         for _ in 0..monitors_len {
             let card = rect(content_left, my, content_right, my + card_h);
             let step_y = my + 60.0;
@@ -1947,11 +2247,32 @@ impl SettingsLayout {
             my += card_h + card_gap;
         }
 
-        // Features tab toggles
-        let toggle_feat_contrast = rect(toggle_left, 82.0, content_right, 82.0 + toggle_h);
-        let toggle_feat_volume = rect(toggle_left, 134.0, content_right, 134.0 + toggle_h);
-        let toggle_feat_input = rect(toggle_left, 186.0, content_right, 186.0 + toggle_h);
-        let toggle_feat_power = rect(toggle_left, 238.0, content_right, 238.0 + toggle_h);
+        // Features tab toggles (scrollable)
+        let feat_scroll = if active_tab == SettingsTab::Features {
+            clamped_scroll
+        } else {
+            0.0
+        };
+        let fy0 = viewport.top + 18.0 - feat_scroll;
+        let mut toggle_feat_contrast = rect(toggle_left, fy0, content_right, fy0 + toggle_h);
+        let mut toggle_feat_volume = rect(
+            toggle_left,
+            fy0 + feat_card_step,
+            content_right,
+            fy0 + feat_card_step + toggle_h,
+        );
+        let mut toggle_feat_input = rect(
+            toggle_left,
+            fy0 + feat_card_step * 2.0,
+            content_right,
+            fy0 + feat_card_step * 2.0 + toggle_h,
+        );
+        let mut toggle_feat_power = rect(
+            toggle_left,
+            fy0 + feat_card_step * 3.0,
+            content_right,
+            fy0 + feat_card_step * 3.0 + toggle_h,
+        );
 
         // Time Adjustments tab
         let time_scroll = if active_tab == SettingsTab::TimeAdjustments {
@@ -2005,41 +2326,41 @@ impl SettingsLayout {
         } else {
             ty + 6.0
         };
-        let time_add_btn = rect(content_left, add_top, content_left + 116.0, add_top + 30.0);
+        let mut time_add_btn = rect(content_left, add_top, content_left + 116.0, add_top + 30.0);
         let coord_y = time_add_btn.top + 3.0;
-        let lon_plus = rect(content_right - 24.0, coord_y, content_right, coord_y + 24.0);
-        let lon_minus = rect(
+        let mut lon_plus = rect(content_right - 24.0, coord_y, content_right, coord_y + 24.0);
+        let mut lon_minus = rect(
             lon_plus.left - 70.0,
             coord_y,
             lon_plus.left - 46.0,
             coord_y + 24.0,
         );
-        let lat_plus = rect(
+        let mut lat_plus = rect(
             lon_minus.left - 56.0,
             coord_y,
             lon_minus.left - 32.0,
             coord_y + 24.0,
         );
-        let lat_minus = rect(
+        let mut lat_minus = rect(
             lat_plus.left - 70.0,
             coord_y,
             lat_plus.left - 46.0,
             coord_y + 24.0,
         );
         let opt_top = time_add_btn.bottom + 10.0;
-        let time_options_card = rect(content_left, opt_top, content_right, opt_top + 74.0);
+        let mut time_options_card = rect(content_left, opt_top, content_right, opt_top + 74.0);
         let mid_x = content_left + (content_right - content_left) * 0.54;
         let opt_r1_y = opt_top + 10.0;
         let opt_r2_y = opt_top + 42.0;
-        let time_speed_btn = rect(mid_x - 102.0, opt_r1_y, mid_x - 12.0, opt_r1_y + 24.0);
-        let time_animate_toggle = rect(
+        let mut time_speed_btn = rect(mid_x - 102.0, opt_r1_y, mid_x - 12.0, opt_r1_y + 24.0);
+        let mut time_animate_toggle = rect(
             content_right - 12.0 - toggle_w,
             opt_r1_y,
             content_right - 12.0,
             opt_r1_y + toggle_h,
         );
-        let time_priority_btn = rect(mid_x - 144.0, opt_r2_y, mid_x - 12.0, opt_r2_y + 24.0);
-        let time_wake_toggle = rect(
+        let mut time_priority_btn = rect(mid_x - 144.0, opt_r2_y, mid_x - 12.0, opt_r2_y + 24.0);
+        let mut time_wake_toggle = rect(
             content_right - 12.0 - toggle_w,
             opt_r2_y,
             content_right - 12.0,
@@ -2121,80 +2442,221 @@ impl SettingsLayout {
         // Pinned footer controls aligned with Close button (height - 44.0 .. height - 14.0)
         let footer_top = height - 44.0;
         let footer_bottom = height - 14.0;
-        let hotkey_add_btn = rect(
+        let mut hotkey_add_btn = rect(
             content_left,
             footer_top,
             content_left + 116.0,
             footer_bottom,
         );
         let hs_y = footer_top + 3.0;
-        let hotkey_step_plus = rect(
+        let mut hotkey_step_plus = rect(
             content_right - 82.0 - 12.0 - 24.0,
             hs_y,
             content_right - 82.0 - 12.0,
             hs_y + 24.0,
         );
-        let hotkey_step_minus = rect(
+        let mut hotkey_step_minus = rect(
             hotkey_step_plus.left - 62.0,
             hs_y,
             hotkey_step_plus.left - 38.0,
             hs_y + 24.0,
         );
 
-        // Light Sensor tab
-        let toggle_light_sensor = rect(toggle_left, 80.0, content_right, 80.0 + toggle_h);
-        let sensor_source_btns = make_segs2(118.0);
+        // Light Sensor tab (scrollable)
+        let sensor_scroll = if active_tab == SettingsTab::LightSensor {
+            clamped_scroll
+        } else {
+            0.0
+        };
+        let sy0 = viewport.top + 18.0 - sensor_scroll;
+        let mut toggle_light_sensor = rect(toggle_left, sy0, content_right, sy0 + toggle_h);
+        let mut sensor_source_btns = make_segs2(sy0 + (38.0 * row_scale).round());
         let col2_right = content_right;
         let col1_right = content_left + (content_right - content_left) * 0.48;
-        let sr1_y = 160.0;
-        let sr2_y = 194.0;
+        let sr1_y = sy0 + (80.0 * row_scale).round();
+        let sr2_y = sy0 + (114.0 * row_scale).round();
         let sbtn_w = 24.0;
         let sbtn_h = 24.0;
-        let sensor_min_lux_plus = rect(col1_right - sbtn_w, sr1_y, col1_right, sr1_y + sbtn_h);
-        let sensor_min_lux_minus = rect(
+        let mut sensor_min_lux_plus = rect(col1_right - sbtn_w, sr1_y, col1_right, sr1_y + sbtn_h);
+        let mut sensor_min_lux_minus = rect(
             sensor_min_lux_plus.left - 76.0,
             sr1_y,
             sensor_min_lux_plus.left - 52.0,
             sr1_y + sbtn_h,
         );
-        let sensor_max_lux_plus = rect(col2_right - sbtn_w, sr1_y, col2_right, sr1_y + sbtn_h);
-        let sensor_max_lux_minus = rect(
+        let mut sensor_max_lux_plus = rect(col2_right - sbtn_w, sr1_y, col2_right, sr1_y + sbtn_h);
+        let mut sensor_max_lux_minus = rect(
             sensor_max_lux_plus.left - 76.0,
             sr1_y,
             sensor_max_lux_plus.left - 52.0,
             sr1_y + sbtn_h,
         );
-        let sensor_min_bright_plus = rect(col1_right - sbtn_w, sr2_y, col1_right, sr2_y + sbtn_h);
-        let sensor_min_bright_minus = rect(
+        let mut sensor_min_bright_plus =
+            rect(col1_right - sbtn_w, sr2_y, col1_right, sr2_y + sbtn_h);
+        let mut sensor_min_bright_minus = rect(
             sensor_min_bright_plus.left - 76.0,
             sr2_y,
             sensor_min_bright_plus.left - 52.0,
             sr2_y + sbtn_h,
         );
-        let sensor_max_bright_plus = rect(col2_right - sbtn_w, sr2_y, col2_right, sr2_y + sbtn_h);
-        let sensor_max_bright_minus = rect(
+        let mut sensor_max_bright_plus =
+            rect(col2_right - sbtn_w, sr2_y, col2_right, sr2_y + sbtn_h);
+        let mut sensor_max_bright_minus = rect(
             sensor_max_bright_plus.left - 76.0,
             sr2_y,
             sensor_max_bright_plus.left - 52.0,
             sr2_y + sbtn_h,
         );
 
-        let update_btn = rect(
+        // About tab (scrollable)
+        let about_scroll = if active_tab == SettingsTab::About {
+            clamped_scroll
+        } else {
+            0.0
+        };
+        let ay0 = viewport.top + 12.0 - about_scroll;
+        let upd_y = ay0 + (126.0 * row_scale).round();
+        let mut update_btn = rect(
             content_right - 14.0 - 148.0,
-            200.0,
+            upd_y,
             content_right - 14.0,
-            230.0,
+            upd_y + (30.0 * row_scale).round().max(MIN_TARGET_SIZE_DIP),
         );
-        let close_btn = rect(
+        let mut close_btn = rect(
             content_right - 82.0,
             height - 44.0,
             content_right,
             height - 14.0,
         );
 
+        if is_rtl {
+            let m = |r: D2D_RECT_F| mirror_rect(r, width, true);
+            sidebar_rect = m(sidebar_rect);
+            for r in &mut tab_rects {
+                *r = m(*r);
+            }
+            let new_cl = width - content_right;
+            let new_cr = width - content_left;
+            content_left = new_cl;
+            content_right = new_cr;
+            viewport = m(viewport);
+            warning_banner_rect = warning_banner_rect.map(m);
+            warning_dismiss_btn = warning_dismiss_btn.map(m);
+            language_btn = m(language_btn);
+            for r in &mut language_option_rects {
+                *r = m(*r);
+            }
+            for r in &mut theme_btns {
+                *r = m(*r);
+            }
+            for r in &mut backdrop_btns {
+                *r = m(*r);
+            }
+            for r in &mut overlay_style_btns {
+                *r = m(*r);
+            }
+            toggle_auto_launch = m(toggle_auto_launch);
+            toggle_linked = m(toggle_linked);
+            toggle_percentage = m(toggle_percentage);
+            toggle_compact = m(toggle_compact);
+            toggle_hide_lid = m(toggle_hide_lid);
+            toggle_hardware_rendering = m(toggle_hardware_rendering);
+            toggle_mock = m(toggle_mock);
+            scroll_minus = m(scroll_minus);
+            scroll_plus = m(scroll_plus);
+            overlay_timeout_minus = m(overlay_timeout_minus);
+            overlay_timeout_plus = m(overlay_timeout_plus);
+            taskbar_pos_btn = m(taskbar_pos_btn);
+            for r in &mut tray_style_btns {
+                *r = m(*r);
+            }
+            for r in &mut sleep_action_btns {
+                *r = m(*r);
+            }
+            open_settings_btn = m(open_settings_btn);
+            reset_settings_btn = m(reset_settings_btn);
+            reset_confirm_btn = reset_confirm_btn.map(m);
+            reset_cancel_btn = reset_cancel_btn.map(m);
+            generate_report_btn = generate_report_btn.map(m);
+            for c in &mut monitor_cards {
+                c.card = m(c.card);
+                c.move_up = m(c.move_up);
+                c.move_down = m(c.move_down);
+                c.rename_btn = m(c.rename_btn);
+                c.vcp_btn = m(c.vcp_btn);
+                c.min_minus = m(c.min_minus);
+                c.min_val = m(c.min_val);
+                c.min_plus = m(c.min_plus);
+                c.max_minus = m(c.max_minus);
+                c.max_val = m(c.max_val);
+                c.max_plus = m(c.max_plus);
+                c.toggle_hide = m(c.toggle_hide);
+                c.toggle_disable_ddc = m(c.toggle_disable_ddc);
+                c.toggle_hdr_sdr = m(c.toggle_hdr_sdr);
+                c.toggle_gamma = m(c.toggle_gamma);
+                c.toggle_extend_min = m(c.toggle_extend_min);
+            }
+            toggle_feat_contrast = m(toggle_feat_contrast);
+            toggle_feat_volume = m(toggle_feat_volume);
+            toggle_feat_input = m(toggle_feat_input);
+            toggle_feat_power = m(toggle_feat_power);
+            for row in &mut time_rows {
+                row.row = m(row.row);
+                row.time_minus = m(row.time_minus);
+                row.time_val = m(row.time_val);
+                row.time_plus = m(row.time_plus);
+                row.bright_minus = m(row.bright_minus);
+                row.bright_val = m(row.bright_val);
+                row.bright_plus = m(row.bright_plus);
+                row.sun_btn = m(row.sun_btn);
+                row.toggle = m(row.toggle);
+                row.remove_btn = m(row.remove_btn);
+            }
+            time_add_btn = m(time_add_btn);
+            lat_minus = m(lat_minus);
+            lat_plus = m(lat_plus);
+            lon_minus = m(lon_minus);
+            lon_plus = m(lon_plus);
+            time_options_card = m(time_options_card);
+            time_speed_btn = m(time_speed_btn);
+            time_animate_toggle = m(time_animate_toggle);
+            time_wake_toggle = m(time_wake_toggle);
+            time_priority_btn = m(time_priority_btn);
+            for row in &mut hotkey_rows {
+                row.row = m(row.row);
+                row.badge_rect = m(row.badge_rect);
+                row.action_btn = m(row.action_btn);
+                row.target_btn = m(row.target_btn);
+                row.preset_minus = m(row.preset_minus);
+                row.preset_val = m(row.preset_val);
+                row.preset_plus = m(row.preset_plus);
+                row.toggle = m(row.toggle);
+                row.remove_btn = m(row.remove_btn);
+            }
+            hotkey_add_btn = m(hotkey_add_btn);
+            hotkey_step_minus = m(hotkey_step_minus);
+            hotkey_step_plus = m(hotkey_step_plus);
+            toggle_light_sensor = m(toggle_light_sensor);
+            for r in &mut sensor_source_btns {
+                *r = m(*r);
+            }
+            sensor_min_lux_minus = m(sensor_min_lux_minus);
+            sensor_min_lux_plus = m(sensor_min_lux_plus);
+            sensor_max_lux_minus = m(sensor_max_lux_minus);
+            sensor_max_lux_plus = m(sensor_max_lux_plus);
+            sensor_min_bright_minus = m(sensor_min_bright_minus);
+            sensor_min_bright_plus = m(sensor_min_bright_plus);
+            sensor_max_bright_minus = m(sensor_max_bright_minus);
+            sensor_max_bright_plus = m(sensor_max_bright_plus);
+            update_btn = m(update_btn);
+            close_btn = m(close_btn);
+        }
+
         Self {
             width,
             height,
+            is_rtl,
+            text_scale: ts,
             active_tab,
             sidebar_rect,
             tab_rects,
@@ -2205,6 +2667,8 @@ impl SettingsLayout {
             max_scroll,
             warning_banner_rect,
             warning_dismiss_btn,
+            language_btn,
+            language_option_rects,
             theme_btns,
             backdrop_btns,
             overlay_style_btns,
@@ -2273,9 +2737,42 @@ impl SettingsLayout {
         }
         match self.active_tab {
             SettingsTab::General => {
+                // Pinned footer controls are always reachable regardless of scroll offset.
+                if hit_rect(self.open_settings_btn, x, y) {
+                    return SettingsHit::OpenSettingsFile;
+                }
+                if let Some(confirm_r) = self.reset_confirm_btn {
+                    if hit_rect(confirm_r, x, y) {
+                        return SettingsHit::ConfirmResetSettings;
+                    }
+                }
+                if let Some(cancel_r) = self.reset_cancel_btn {
+                    if hit_rect(cancel_r, x, y) {
+                        return SettingsHit::CancelResetSettings;
+                    }
+                }
+                if self.reset_confirm_btn.is_none() && hit_rect(self.reset_settings_btn, x, y) {
+                    return SettingsHit::ResetSettings;
+                }
+                if let Some(report_r) = self.generate_report_btn {
+                    if hit_rect(report_r, x, y) {
+                        return SettingsHit::GenerateReport;
+                    }
+                }
+                if !hit_rect(self.viewport, x, y) {
+                    return SettingsHit::None;
+                }
                 if let Some(r) = self.warning_dismiss_btn {
                     if hit_rect(r, x, y) {
                         return SettingsHit::DismissSettingsWarning;
+                    }
+                }
+                if hit_rect(self.language_btn, x, y) {
+                    return SettingsHit::LanguageSelector;
+                }
+                for (i, r) in self.language_option_rects.iter().enumerate() {
+                    if hit_rect(*r, x, y) {
+                        return SettingsHit::LanguageOption(i);
                     }
                 }
                 if hit_rect(self.theme_btns[0], x, y) {
@@ -2350,27 +2847,6 @@ impl SettingsLayout {
                 if hit_rect(self.sleep_action_btns[1], x, y) {
                     return SettingsHit::SleepActionDdc;
                 }
-                if hit_rect(self.open_settings_btn, x, y) {
-                    return SettingsHit::OpenSettingsFile;
-                }
-                if let Some(confirm_r) = self.reset_confirm_btn {
-                    if hit_rect(confirm_r, x, y) {
-                        return SettingsHit::ConfirmResetSettings;
-                    }
-                }
-                if let Some(cancel_r) = self.reset_cancel_btn {
-                    if hit_rect(cancel_r, x, y) {
-                        return SettingsHit::CancelResetSettings;
-                    }
-                }
-                if self.reset_confirm_btn.is_none() && hit_rect(self.reset_settings_btn, x, y) {
-                    return SettingsHit::ResetSettings;
-                }
-                if let Some(report_r) = self.generate_report_btn {
-                    if hit_rect(report_r, x, y) {
-                        return SettingsHit::GenerateReport;
-                    }
-                }
             }
             SettingsTab::Monitors => {
                 if !hit_rect(self.viewport, x, y) {
@@ -2419,6 +2895,9 @@ impl SettingsLayout {
                 }
             }
             SettingsTab::Features => {
+                if !hit_rect(self.viewport, x, y) {
+                    return SettingsHit::None;
+                }
                 if hit_rect(self.toggle_feat_contrast, x, y) {
                     return SettingsHit::ToggleFeatureContrast;
                 }
@@ -2526,6 +3005,9 @@ impl SettingsLayout {
                 }
             }
             SettingsTab::LightSensor => {
+                if !hit_rect(self.viewport, x, y) {
+                    return SettingsHit::None;
+                }
                 if hit_rect(self.toggle_light_sensor, x, y) {
                     return SettingsHit::ToggleLightSensor;
                 }
@@ -2561,6 +3043,9 @@ impl SettingsLayout {
                 }
             }
             SettingsTab::About => {
+                if !hit_rect(self.viewport, x, y) {
+                    return SettingsHit::None;
+                }
                 if hit_rect(self.update_btn, x, y) {
                     return SettingsHit::CheckOrApplyUpdate;
                 }
@@ -2580,6 +3065,10 @@ impl SettingsLayout {
             SettingsTab::General => {
                 if let Some(r) = self.warning_dismiss_btn {
                     items.push((SettingsHit::DismissSettingsWarning, r));
+                }
+                items.push((SettingsHit::LanguageSelector, self.language_btn));
+                for (i, &r) in self.language_option_rects.iter().enumerate() {
+                    items.push((SettingsHit::LanguageOption(i), r));
                 }
                 items.push((SettingsHit::ThemeSystem, self.theme_btns[0]));
                 items.push((SettingsHit::ThemeDark, self.theme_btns[1]));
@@ -2751,11 +3240,14 @@ pub struct SettingsLayoutKey {
     pub scroll_y_bits: u32,
     pub reset_confirm_pending: bool,
     pub has_warning_banner: bool,
+    pub text_scale_bits: u32,
+    pub is_rtl: bool,
+    pub language_dropdown_open: bool,
 }
 
 impl SettingsLayoutKey {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub fn new_with_options(
         width: f32,
         height: f32,
         active_tab: SettingsTab,
@@ -2766,6 +3258,9 @@ impl SettingsLayoutKey {
         scroll_y: f32,
         reset_confirm_pending: bool,
         has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
     ) -> Self {
         Self {
             width_bits: width.to_bits(),
@@ -2778,6 +3273,9 @@ impl SettingsLayoutKey {
             scroll_y_bits: scroll_y.to_bits(),
             reset_confirm_pending,
             has_warning_banner,
+            text_scale_bits: text_scale.to_bits(),
+            is_rtl,
+            language_dropdown_open,
         }
     }
 }
@@ -2800,6 +3298,7 @@ impl SettingsLayoutCache {
         self.cached = None;
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_compute(
         &mut self,
@@ -2814,7 +3313,7 @@ impl SettingsLayoutCache {
         reset_confirm_pending: bool,
         has_warning_banner: bool,
     ) -> &SettingsLayout {
-        let key = SettingsLayoutKey::new(
+        self.get_or_compute_with_options(
             width,
             height,
             active_tab,
@@ -2825,10 +3324,47 @@ impl SettingsLayoutCache {
             scroll_y,
             reset_confirm_pending,
             has_warning_banner,
+            1.0,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_compute_with_options(
+        &mut self,
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        rules_len: usize,
+        hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
+        scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
+    ) -> &SettingsLayout {
+        let key = SettingsLayoutKey::new_with_options(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            rules_len,
+            hotkeys_len,
+            hotkey_conflicts,
+            scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+            text_scale,
+            is_rtl,
+            language_dropdown_open,
         );
         let hit = self.cached.as_ref().is_some_and(|(k, _)| *k == key);
         if !hit {
-            let layout = SettingsLayout::compute(
+            let layout = SettingsLayout::compute_with_options(
                 width,
                 height,
                 active_tab,
@@ -2839,6 +3375,9 @@ impl SettingsLayoutCache {
                 scroll_y,
                 reset_confirm_pending,
                 has_warning_banner,
+                text_scale,
+                is_rtl,
+                language_dropdown_open,
             );
             self.cached = Some((key, layout));
             #[cfg(test)]
@@ -2853,6 +3392,10 @@ impl SettingsLayoutCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PanelLayoutKey {
     width_bits: u32,
+    text_scale_bits: u32,
+    max_height_bits: Option<u32>,
+    scroll_y_bits: u32,
+    is_rtl: bool,
     monitors_len: usize,
     expanded_len: usize,
     compact_panel: bool,
@@ -2870,8 +3413,13 @@ struct PanelLayoutKey {
 }
 
 impl PanelLayoutKey {
+    #[allow(clippy::too_many_arguments)]
     fn from_inputs(
         width: f32,
+        text_scale: f32,
+        max_height: Option<f32>,
+        scroll_y: f32,
+        is_rtl: bool,
         monitors: &[MonitorInfo],
         expanded_features: &HashSet<String>,
         settings: &AppSettings,
@@ -2880,6 +3428,10 @@ impl PanelLayoutKey {
     ) -> Self {
         Self {
             width_bits: width.to_bits(),
+            text_scale_bits: text_scale.to_bits(),
+            max_height_bits: max_height.map(f32::to_bits),
+            scroll_y_bits: scroll_y.to_bits(),
+            is_rtl,
             monitors_len: monitors.len(),
             expanded_len: expanded_features.len(),
             compact_panel: settings.compact_panel,
@@ -2927,6 +3479,7 @@ impl PanelLayoutCache {
         self.dirty = true;
     }
 
+    #[cfg(test)]
     pub fn get_or_compute(
         &mut self,
         width: f32,
@@ -2936,8 +3489,40 @@ impl PanelLayoutCache {
         lid_closed: bool,
         banner: Option<&PanelBanner>,
     ) -> (&[usize], &PanelLayout) {
+        self.get_or_compute_with_options(
+            width,
+            monitors,
+            expanded_features,
+            settings,
+            lid_closed,
+            banner,
+            1.0,
+            None,
+            0.0,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_compute_with_options(
+        &mut self,
+        width: f32,
+        monitors: &[MonitorInfo],
+        expanded_features: &HashSet<String>,
+        settings: &AppSettings,
+        lid_closed: bool,
+        banner: Option<&PanelBanner>,
+        text_scale: f32,
+        max_height: Option<f32>,
+        scroll_y: f32,
+        is_rtl: bool,
+    ) -> (&[usize], &PanelLayout) {
         let next_key = PanelLayoutKey::from_inputs(
             width,
+            text_scale,
+            max_height,
+            scroll_y,
+            is_rtl,
             monitors,
             expanded_features,
             settings,
@@ -2959,13 +3544,17 @@ impl PanelLayoutCache {
                 }
                 self.visible_indices.push(i);
             }
-            let layout = PanelLayout::compute_for_indices(
+            let layout = PanelLayout::compute_for_indices_with_options(
                 width,
                 monitors,
                 &self.visible_indices,
                 expanded_features,
                 settings,
                 banner,
+                text_scale,
+                max_height,
+                scroll_y,
+                is_rtl,
             );
             self.layout = Some(layout);
             self.key = Some(next_key);
@@ -3100,6 +3689,10 @@ impl BrushCache {
 
 pub struct RenderResources {
     pub d2d_factory: ID2D1Factory,
+    pub dwrite_factory: IDWriteFactory,
+    pub text_scale: f32,
+    pub locale: String,
+    pub is_rtl: bool,
     pub round_stroke: ID2D1StrokeStyle,
     pub icon_refresh_arc: ID2D1PathGeometry,
     pub icon_contrast_half: ID2D1PathGeometry,
@@ -3187,8 +3780,228 @@ unsafe fn build_unit_volume_body_geometry(
     Ok(path)
 }
 
+struct TextFormatBundle {
+    fmt_title: IDWriteTextFormat,
+    fmt_section_title: IDWriteTextFormat,
+    fmt_monitor_name: IDWriteTextFormat,
+    fmt_value: IDWriteTextFormat,
+    fmt_value_small: IDWriteTextFormat,
+    fmt_badge: IDWriteTextFormat,
+    fmt_body: IDWriteTextFormat,
+    fmt_body_semibold: IDWriteTextFormat,
+    fmt_button: IDWriteTextFormat,
+    fmt_pill: IDWriteTextFormat,
+    fmt_overlay_val: IDWriteTextFormat,
+    fmt_overlay_val_center: IDWriteTextFormat,
+    fmt_caption: IDWriteTextFormat,
+}
+
+fn build_text_format_bundle(
+    dwrite_factory: &IDWriteFactory,
+    text_scale: f32,
+    locale: &str,
+    is_rtl: bool,
+) -> windows::core::Result<TextFormatBundle> {
+    let ts = text_scale.clamp(1.0, 2.25);
+    let bcp47 = normalize_bcp47_locale(locale);
+    let mut locale_utf16: Vec<u16> = bcp47.encode_utf16().collect();
+    locale_utf16.push(0);
+    let locale_w = PCWSTR(locale_utf16.as_ptr());
+
+    let fmt_title = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Small"),
+        DWRITE_FONT_WEIGHT_LIGHT,
+        13.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )
+    .or_else(|_| {
+        make_text_format(
+            dwrite_factory,
+            w!("Segoe UI"),
+            DWRITE_FONT_WEIGHT_REGULAR,
+            13.0 * ts,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            locale_w,
+            is_rtl,
+            DWRITE_WORD_WRAPPING_NO_WRAP,
+        )
+    })?;
+
+    let fmt_section_title = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Display"),
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        20.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )
+    .or_else(|_| {
+        make_text_format(
+            dwrite_factory,
+            w!("Segoe UI"),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            20.0 * ts,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            locale_w,
+            is_rtl,
+            DWRITE_WORD_WRAPPING_NO_WRAP,
+        )
+    })?;
+
+    let fmt_monitor_name = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Text"),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        14.5 * ts,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    )?;
+
+    let fmt_value = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Text"),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        22.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )?;
+
+    let fmt_value_small = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Text"),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        14.5 * ts,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )?;
+
+    let fmt_badge = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Small"),
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        9.5 * ts,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )?;
+
+    let fmt_body = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Text"),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        13.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_WRAP,
+    )?;
+
+    let fmt_body_semibold = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Text"),
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        13.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_WRAP,
+    )?;
+
+    let fmt_button = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Text"),
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        12.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )?;
+
+    let fmt_pill = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Small"),
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        11.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )?;
+
+    let fmt_overlay_val = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Text"),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        13.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )?;
+
+    let fmt_overlay_val_center = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Text"),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        13.0 * ts,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
+    )?;
+
+    let fmt_caption = make_text_format(
+        dwrite_factory,
+        w!("Segoe UI Variable Small"),
+        DWRITE_FONT_WEIGHT_NORMAL,
+        11.5 * ts,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        locale_w,
+        is_rtl,
+        DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    )?;
+
+    Ok(TextFormatBundle {
+        fmt_title,
+        fmt_section_title,
+        fmt_monitor_name,
+        fmt_value,
+        fmt_value_small,
+        fmt_badge,
+        fmt_body,
+        fmt_body_semibold,
+        fmt_button,
+        fmt_pill,
+        fmt_overlay_val,
+        fmt_overlay_val_center,
+        fmt_caption,
+    })
+}
+
 impl RenderResources {
     pub fn new() -> windows::core::Result<Self> {
+        Self::new_with_options(1.0, "en", false)
+    }
+
+    pub fn new_with_options(
+        text_scale: f32,
+        locale: &str,
+        is_rtl: bool,
+    ) -> windows::core::Result<Self> {
         unsafe {
             let d2d_factory: ID2D1Factory =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -3207,150 +4020,90 @@ impl RenderResources {
             let icon_volume_body = build_unit_volume_body_geometry(&d2d_factory)?;
             let icon_power_arc = build_unit_arc_geometry(&d2d_factory, -55.0, 290.0, 18)?;
 
-            let fmt_title = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Small"),
-                DWRITE_FONT_WEIGHT_LIGHT,
-                13.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )
-            .or_else(|_| {
-                make_text_format(
-                    &dwrite_factory,
-                    w!("Segoe UI"),
-                    DWRITE_FONT_WEIGHT_REGULAR,
-                    13.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                )
-            })?;
-
-            let fmt_section_title = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Display"),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                20.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )
-            .or_else(|_| {
-                make_text_format(
-                    &dwrite_factory,
-                    w!("Segoe UI"),
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    20.0,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                )
-            })?;
-
-            let fmt_monitor_name = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                14.5,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )?;
-
-            let fmt_value = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                22.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-            )?;
-
-            let fmt_value_small = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                14.5,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-            )?;
-
-            let fmt_badge = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Small"),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                9.5,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-            )?;
-
-            let fmt_body = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                13.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )?;
-
-            let fmt_body_semibold = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                13.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )?;
-
-            let fmt_button = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                12.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-            )?;
-
-            let fmt_pill = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Small"),
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                11.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-            )?;
-
-            let fmt_overlay_val = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                13.0,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-            )?;
-
-            let fmt_overlay_val_center = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Text"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                13.0,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-            )?;
-
-            let fmt_caption = make_text_format(
-                &dwrite_factory,
-                w!("Segoe UI Variable Small"),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                11.5,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            )?;
+            let ts = text_scale.clamp(1.0, 2.25);
+            let norm_locale = normalize_bcp47_locale(locale);
+            let fmts = build_text_format_bundle(&dwrite_factory, ts, &norm_locale, is_rtl)?;
 
             Ok(Self {
                 d2d_factory,
+                dwrite_factory,
+                text_scale: ts,
+                locale: norm_locale,
+                is_rtl,
                 round_stroke,
                 icon_refresh_arc,
                 icon_contrast_half,
                 icon_volume_body,
                 icon_power_arc,
                 utf16_buf: RefCell::new(Vec::with_capacity(128)),
-                fmt_title,
-                fmt_section_title,
-                fmt_monitor_name,
-                fmt_value,
-                fmt_value_small,
-                fmt_badge,
-                fmt_body,
-                fmt_body_semibold,
-                fmt_button,
-                fmt_pill,
-                fmt_overlay_val,
-                fmt_overlay_val_center,
-                fmt_caption,
+                fmt_title: fmts.fmt_title,
+                fmt_section_title: fmts.fmt_section_title,
+                fmt_monitor_name: fmts.fmt_monitor_name,
+                fmt_value: fmts.fmt_value,
+                fmt_value_small: fmts.fmt_value_small,
+                fmt_badge: fmts.fmt_badge,
+                fmt_body: fmts.fmt_body,
+                fmt_body_semibold: fmts.fmt_body_semibold,
+                fmt_button: fmts.fmt_button,
+                fmt_pill: fmts.fmt_pill,
+                fmt_overlay_val: fmts.fmt_overlay_val,
+                fmt_overlay_val_center: fmts.fmt_overlay_val_center,
+                fmt_caption: fmts.fmt_caption,
             })
+        }
+    }
+
+    pub fn rebuild_text_formats(
+        &mut self,
+        text_scale: f32,
+        locale: &str,
+        is_rtl: bool,
+    ) -> windows::core::Result<()> {
+        let ts = text_scale.clamp(1.0, 2.25);
+        let norm_locale = normalize_bcp47_locale(locale);
+        if (self.text_scale - ts).abs() < 1e-4
+            && self.locale == norm_locale
+            && self.is_rtl == is_rtl
+        {
+            return Ok(());
+        }
+        let fmts = build_text_format_bundle(&self.dwrite_factory, ts, &norm_locale, is_rtl)?;
+        self.text_scale = ts;
+        self.locale = norm_locale;
+        self.is_rtl = is_rtl;
+        self.fmt_title = fmts.fmt_title;
+        self.fmt_section_title = fmts.fmt_section_title;
+        self.fmt_monitor_name = fmts.fmt_monitor_name;
+        self.fmt_value = fmts.fmt_value;
+        self.fmt_value_small = fmts.fmt_value_small;
+        self.fmt_badge = fmts.fmt_badge;
+        self.fmt_body = fmts.fmt_body;
+        self.fmt_body_semibold = fmts.fmt_body_semibold;
+        self.fmt_button = fmts.fmt_button;
+        self.fmt_pill = fmts.fmt_pill;
+        self.fmt_overlay_val = fmts.fmt_overlay_val;
+        self.fmt_overlay_val_center = fmts.fmt_overlay_val_center;
+        self.fmt_caption = fmts.fmt_caption;
+        Ok(())
+    }
+
+    /// Measures the wrapped height of `text` constrained to `max_width` using `IDWriteTextLayout`.
+    #[allow(dead_code)]
+    pub fn measure_text_height(&self, text: &str, fmt: &IDWriteTextFormat, max_width: f32) -> f32 {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) =
+                self.dwrite_factory
+                    .CreateTextLayout(&utf16, fmt, max_width.max(1.0), 10_000.0)
+            else {
+                return 16.0 * self.text_scale;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.height.max(1.0)
+            } else {
+                16.0 * self.text_scale
+            }
         }
     }
 }
@@ -3494,6 +4247,10 @@ pub fn draw_brightness_panel(
             );
         }
 
+        if layout.max_scroll > 0.0 {
+            rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+
         if let (Some(banner), Some(br)) = (state.banner, layout.banner_rect) {
             draw_panel_banner(rt, res, brushes, palette, state, layout, banner, br);
         }
@@ -3520,6 +4277,19 @@ pub fn draw_brightness_panel(
                     draw_monitor_row(rt, res, brushes, palette, state, row, m, layout.compact);
                 }
             }
+        }
+
+        if layout.max_scroll > 0.0 {
+            rt.PopAxisAlignedClip();
+            draw_scrollbar(
+                rt,
+                brushes,
+                palette,
+                layout.viewport,
+                layout.scroll_y,
+                layout.max_scroll,
+                layout.is_rtl,
+            );
         }
 
         // Footer status dot + title
@@ -4270,21 +5040,7 @@ fn draw_input_pill(
             }
         }
         let fg = if active {
-            if palette.is_dark {
-                D2D1_COLOR_F {
-                    r: 0.08,
-                    g: 0.08,
-                    b: 0.08,
-                    a: alpha,
-                }
-            } else {
-                D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: alpha,
-                }
-            }
+            with_alpha(palette.on_accent_fg, alpha)
         } else {
             with_alpha(palette.text_primary, alpha)
         };
@@ -4309,7 +5065,11 @@ fn draw_fluent_slider(
         let track_h = 4.0f32;
         let track_half = track_h * 0.5;
         let t = (value as f32 / 100.0).clamp(0.0, 1.0);
-        let fill_x = slider.track_left + (slider.track_right - slider.track_left) * t;
+        let fill_x = if slider.is_rtl {
+            slider.track_right - (slider.track_right - slider.track_left) * t
+        } else {
+            slider.track_left + (slider.track_right - slider.track_left) * t
+        };
 
         let track_rect = rect(
             slider.track_left,
@@ -4328,12 +5088,21 @@ fn draw_fluent_slider(
             rt.FillRoundedRectangle(&rr, &track_brush);
         }
 
-        let fill_rect = rect(
-            slider.track_left,
-            slider.center_y - track_half,
-            fill_x.max(slider.track_left),
-            slider.center_y + track_half,
-        );
+        let fill_rect = if slider.is_rtl {
+            rect(
+                fill_x.min(slider.track_right),
+                slider.center_y - track_half,
+                slider.track_right,
+                slider.center_y + track_half,
+            )
+        } else {
+            rect(
+                slider.track_left,
+                slider.center_y - track_half,
+                fill_x.max(slider.track_left),
+                slider.center_y + track_half,
+            )
+        };
         let fill_col = if hovered {
             palette.accent_hover
         } else {
@@ -4406,6 +5175,23 @@ pub fn draw_overlay(
     width: f32,
     height: f32,
     classic: bool,
+) {
+    draw_overlay_with_rtl(
+        rt, res, brushes, palette, monitors, width, height, classic, res.is_rtl,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_overlay_with_rtl(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    monitors: &[MonitorInfo],
+    width: f32,
+    height: f32,
+    classic: bool,
+    is_rtl: bool,
 ) {
     unsafe {
         let clear = D2D1_COLOR_F {
@@ -4490,33 +5276,37 @@ pub fn draw_overlay(
             } else {
                 IconKind::Monitor
             };
-            draw_vector_icon(
-                rt,
-                res,
-                D2D_POINT_2F { x: 22.0, y: cy },
-                6.5,
-                icon,
-                &sec_brush,
-            );
+            let icon_pt = mirror_point(D2D_POINT_2F { x: 22.0, y: cy }, width, is_rtl);
+            draw_vector_icon(rt, res, icon_pt, 6.5, icon, &sec_brush);
 
-            let bar_left = 40.0;
-            let bar_right = width - 48.0;
+            let bar_r = mirror_rect(
+                rect(40.0, cy - track_half, width - 48.0, cy + track_half),
+                width,
+                is_rtl,
+            );
             let t = (m.brightness as f32 / 100.0).clamp(0.0, 1.0);
-            let fill_x = bar_left + (bar_right - bar_left) * t;
+            let fill_r = if is_rtl {
+                let fx = bar_r.right - (bar_r.right - bar_r.left) * t;
+                rect(fx, bar_r.top, bar_r.right, bar_r.bottom)
+            } else {
+                let fx = bar_r.left + (bar_r.right - bar_r.left) * t;
+                rect(bar_r.left, bar_r.top, fx, bar_r.bottom)
+            };
             let tr = D2D1_ROUNDED_RECT {
-                rect: rect(bar_left, cy - track_half, bar_right, cy + track_half),
+                rect: bar_r,
                 radiusX: track_r,
                 radiusY: track_r,
             };
             rt.FillRoundedRectangle(&tr, &track_brush);
             let fr = D2D1_ROUNDED_RECT {
-                rect: rect(bar_left, cy - track_half, fill_x, cy + track_half),
+                rect: fill_r,
                 radiusX: track_r,
                 radiusY: track_r,
             };
             rt.FillRoundedRectangle(&fr, &fill_brush);
 
-            let val_rect = rect(bar_right + 4.0, y, width - 14.0, y + 28.0);
+            let val_rect =
+                mirror_rect(rect(width - 44.0, y, width - 14.0, y + 28.0), width, is_rtl);
             draw_text(
                 rt,
                 res,
@@ -4527,6 +5317,76 @@ pub fn draw_overlay(
             );
             y += 28.0;
         }
+    }
+}
+
+/// Shared subtle vertical scrollbar rendered along the trailing edge of a scrollable viewport.
+unsafe fn draw_scrollbar(
+    rt: &ID2D1RenderTarget,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    viewport: D2D_RECT_F,
+    scroll_y: f32,
+    max_scroll: f32,
+    is_rtl: bool,
+) {
+    if max_scroll <= 0.0 {
+        return;
+    }
+    let vp_h = (viewport.bottom - viewport.top).max(1.0);
+    let total_h = vp_h + max_scroll;
+    let thumb_h = (vp_h * (vp_h / total_h)).clamp(28.0, vp_h);
+    let thumb_top = viewport.top + (scroll_y / max_scroll).clamp(0.0, 1.0) * (vp_h - thumb_h);
+    let sb = if is_rtl {
+        rect(
+            viewport.left + 2.0,
+            thumb_top,
+            viewport.left + 6.0,
+            thumb_top + thumb_h,
+        )
+    } else {
+        rect(
+            viewport.right - 2.0,
+            thumb_top,
+            viewport.right + 2.0,
+            thumb_top + thumb_h,
+        )
+    };
+    if let Some(b) = brushes.get(rt, palette.text_muted) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: sb,
+                radiusX: 2.0,
+                radiusY: 2.0,
+            },
+            &b,
+        );
+    }
+}
+
+/// Computes the label rectangle opposite a trailing control in either LTR or RTL layout.
+#[inline]
+fn row_label_rect(
+    content_left: f32,
+    content_right: f32,
+    control: D2D_RECT_F,
+    is_rtl: bool,
+    pad_y: f32,
+) -> D2D_RECT_F {
+    if is_rtl {
+        rect(
+            (control.right + 10.0).min(content_right),
+            control.top - pad_y,
+            content_right,
+            control.bottom + pad_y,
+        )
+    } else {
+        rect(
+            content_left,
+            control.top - pad_y,
+            (control.left - 10.0).max(content_left),
+            control.bottom + pad_y,
+        )
     }
 }
 
@@ -4562,7 +5422,7 @@ pub fn draw_settings_window(
             rt.FillRectangle(&rect(0.0, 0.0, width, height), &bg);
         }
 
-        // Left sidebar surface
+        // Sidebar surface (left in LTR, right in RTL)
         let sb_col = if state.backdrop_transparent {
             palette.sidebar_bg_backdrop
         } else {
@@ -4572,13 +5432,15 @@ pub fn draw_settings_window(
             rt.FillRectangle(&layout.sidebar_rect, &sb);
         }
         if let Some(div) = brushes.get(rt, palette.divider) {
+            let div_x = if layout.is_rtl {
+                layout.sidebar_rect.left - 0.5
+            } else {
+                layout.sidebar_rect.right + 0.5
+            };
             rt.DrawLine(
+                D2D_POINT_2F { x: div_x, y: 0.0 },
                 D2D_POINT_2F {
-                    x: layout.sidebar_rect.right + 0.5,
-                    y: 0.0,
-                },
-                D2D_POINT_2F {
-                    x: layout.sidebar_rect.right + 0.5,
+                    x: div_x,
                     y: height,
                 },
                 &div,
@@ -4601,10 +5463,33 @@ pub fn draw_settings_window(
         };
 
         // Sidebar brand header
+        let brand_icon_x = if layout.is_rtl {
+            layout.sidebar_rect.right - 26.0
+        } else {
+            layout.sidebar_rect.left + 26.0
+        };
+        let brand_text_rect = if layout.is_rtl {
+            rect(
+                layout.sidebar_rect.left + 12.0,
+                18.0,
+                layout.sidebar_rect.right - 40.0,
+                44.0,
+            )
+        } else {
+            rect(
+                layout.sidebar_rect.left + 40.0,
+                18.0,
+                layout.sidebar_rect.right - 12.0,
+                44.0,
+            )
+        };
         draw_vector_icon(
             rt,
             res,
-            D2D_POINT_2F { x: 26.0, y: 31.0 },
+            D2D_POINT_2F {
+                x: brand_icon_x,
+                y: 31.0,
+            },
             7.5,
             IconKind::Sun,
             &text_brush,
@@ -4614,7 +5499,7 @@ pub fn draw_settings_window(
             res,
             &state.strings.title,
             &res.fmt_body_semibold,
-            &rect(40.0, 18.0, layout.sidebar_rect.right - 12.0, 44.0),
+            &brand_text_rect,
             &text_brush,
         );
 
@@ -4649,8 +5534,13 @@ pub fn draw_settings_window(
             }
             if active {
                 if let Some(ab) = brushes.get(rt, palette.accent_fill) {
+                    let bar_rect = if layout.is_rtl {
+                        rect(r.right - 4.0, r.top + 8.0, r.right - 1.0, r.bottom - 8.0)
+                    } else {
+                        rect(r.left + 1.0, r.top + 8.0, r.left + 4.0, r.bottom - 8.0)
+                    };
                     let bar = D2D1_ROUNDED_RECT {
-                        rect: rect(r.left + 1.0, r.top + 8.0, r.left + 4.0, r.bottom - 8.0),
+                        rect: bar_rect,
                         radiusX: 1.5,
                         radiusY: 1.5,
                     };
@@ -4662,12 +5552,22 @@ pub fn draw_settings_window(
             } else {
                 palette.text_secondary
             };
+            let icon_x = if layout.is_rtl {
+                r.right - 18.0
+            } else {
+                r.left + 18.0
+            };
+            let label_r = if layout.is_rtl {
+                rect(r.left + 8.0, r.top, r.right - 34.0, r.bottom)
+            } else {
+                rect(r.left + 34.0, r.top, r.right - 8.0, r.bottom)
+            };
             if let Some(ib) = brushes.get(rt, icon_col) {
                 draw_vector_icon(
                     rt,
                     res,
                     D2D_POINT_2F {
-                        x: r.left + 18.0,
+                        x: icon_x,
                         y: (r.top + r.bottom) * 0.5,
                     },
                     6.5,
@@ -4685,7 +5585,7 @@ pub fn draw_settings_window(
                 } else {
                     &res.fmt_body
                 },
-                &rect(r.left + 34.0, r.top, r.right - 8.0, r.bottom),
+                &label_r,
                 label_brush,
             );
         }
@@ -4789,7 +5689,11 @@ unsafe fn draw_tab_general(
     let text_brush = tab_brushes.text;
     let muted_brush = tab_brushes.muted;
     let cl = layout.content_left;
+    let cr = layout.content_right;
+    let is_rtl = layout.is_rtl;
     let s = state.strings;
+
+    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
     if let (Some(warn_msg), Some(br)) = (state.settings_warning, layout.warning_banner_rect) {
         let fill = with_alpha(palette.status_warn, 0.14);
@@ -4805,18 +5709,26 @@ unsafe fn draw_tab_general(
         if let Some(border_brush) = brushes.get(rt, border) {
             rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
         }
-        let msg_right = layout
-            .warning_dismiss_btn
-            .map(|d| d.left - 8.0)
-            .unwrap_or(br.right - 8.0);
-        draw_text(
-            rt,
-            res,
-            warn_msg,
-            &res.fmt_caption,
-            &rect(br.left + 10.0, br.top + 2.0, msg_right, br.bottom - 2.0),
-            text_brush,
-        );
+        let msg_rect = if let Some(d) = layout.warning_dismiss_btn {
+            if is_rtl {
+                rect(
+                    d.right + 8.0,
+                    br.top + 2.0,
+                    br.right - 10.0,
+                    br.bottom - 2.0,
+                )
+            } else {
+                rect(br.left + 10.0, br.top + 2.0, d.left - 8.0, br.bottom - 2.0)
+            }
+        } else {
+            rect(
+                br.left + 10.0,
+                br.top + 2.0,
+                br.right - 10.0,
+                br.bottom - 2.0,
+            )
+        };
+        draw_text(rt, res, warn_msg, &res.fmt_caption, &msg_rect, text_brush);
         if let Some(dismiss_r) = layout.warning_dismiss_btn {
             draw_segment_button(
                 rt,
@@ -4831,17 +5743,88 @@ unsafe fn draw_tab_general(
         }
     }
 
+    // Language selector row + expandable native endonym list
+    let lang_label_rect = row_label_rect(cl, cr, layout.language_btn, is_rtl, 0.0);
+    draw_text(
+        rt,
+        res,
+        &s.language_label,
+        &res.fmt_body,
+        &lang_label_rect,
+        text_brush,
+    );
+    let current_lang_name = if state.settings.language.eq_ignore_ascii_case("system") {
+        s.language_system_label.as_ref()
+    } else {
+        tt_i18n::LANGUAGES
+            .iter()
+            .find(|l| l.code.eq_ignore_ascii_case(&state.settings.language))
+            .map(|l| l.name)
+            .unwrap_or(s.language_system_label.as_ref())
+    };
+    let lang_chevron = if layout.language_option_rects.is_empty() {
+        "▾"
+    } else {
+        "▴"
+    };
+    let lang_btn_label = format!("{current_lang_name}  {lang_chevron}");
+    draw_segment_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        layout.language_btn,
+        &lang_btn_label,
+        !layout.language_option_rects.is_empty(),
+        state.hovered == SettingsHit::LanguageSelector,
+    );
+    if !layout.language_option_rects.is_empty() {
+        for (i, &opt_r) in layout.language_option_rects.iter().enumerate() {
+            if opt_r.bottom < layout.viewport.top - 4.0 || opt_r.top > layout.viewport.bottom + 4.0
+            {
+                continue;
+            }
+            let (opt_label, is_selected) = if i == 0 {
+                (
+                    s.language_system_label.as_ref(),
+                    state.settings.language.eq_ignore_ascii_case("system"),
+                )
+            } else if let Some(lang) = tt_i18n::LANGUAGES.get(i - 1) {
+                (
+                    lang.name,
+                    state.settings.language.eq_ignore_ascii_case(lang.code),
+                )
+            } else {
+                continue;
+            };
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                opt_r,
+                opt_label,
+                is_selected,
+                state.hovered == SettingsHit::LanguageOption(i),
+            );
+        }
+    }
+
+    let segs_label_rect = |btns: &[D2D_RECT_F]| {
+        let mut union = btns[0];
+        for b in &btns[1..] {
+            union.left = union.left.min(b.left);
+            union.right = union.right.max(b.right);
+        }
+        row_label_rect(cl, cr, union, is_rtl, 0.0)
+    };
+
     draw_text(
         rt,
         res,
         &s.theme_label,
         &res.fmt_body,
-        &rect(
-            cl,
-            layout.theme_btns[0].top,
-            cl + 180.0,
-            layout.theme_btns[0].bottom,
-        ),
+        &segs_label_rect(&layout.theme_btns),
         text_brush,
     );
     let theme_labels = [
@@ -4877,12 +5860,7 @@ unsafe fn draw_tab_general(
         res,
         &s.backdrop_label,
         &res.fmt_body,
-        &rect(
-            cl,
-            layout.backdrop_btns[0].top,
-            cl + 180.0,
-            layout.backdrop_btns[0].bottom,
-        ),
+        &segs_label_rect(&layout.backdrop_btns),
         text_brush,
     );
     let bd_labels = [
@@ -4918,12 +5896,7 @@ unsafe fn draw_tab_general(
         res,
         &s.overlay_style_label,
         &res.fmt_body,
-        &rect(
-            cl,
-            layout.overlay_style_btns[0].top,
-            cl + 180.0,
-            layout.overlay_style_btns[0].bottom,
-        ),
+        &segs_label_rect(&layout.overlay_style_btns),
         text_brush,
     );
     draw_segment_button(
@@ -4952,12 +5925,7 @@ unsafe fn draw_tab_general(
         res,
         &s.tray_style_label,
         &res.fmt_body,
-        &rect(
-            cl,
-            layout.tray_style_btns[0].top,
-            cl + 180.0,
-            layout.tray_style_btns[0].bottom,
-        ),
+        &segs_label_rect(&layout.tray_style_btns),
         text_brush,
     );
     let is_percent = state
@@ -4990,12 +5958,7 @@ unsafe fn draw_tab_general(
         res,
         &s.sleep_action_label,
         &res.fmt_body,
-        &rect(
-            cl,
-            layout.sleep_action_btns[0].top,
-            cl + 180.0,
-            layout.sleep_action_btns[0].bottom,
-        ),
+        &segs_label_rect(&layout.sleep_action_btns),
         text_brush,
     );
     let is_ddc_sleep = state.settings.sleep_action.eq_ignore_ascii_case("ddc");
@@ -5025,12 +5988,7 @@ unsafe fn draw_tab_general(
         res,
         &s.taskbar_pos_label,
         &res.fmt_body,
-        &rect(
-            cl,
-            layout.taskbar_pos_btn.top,
-            layout.taskbar_pos_btn.left - 12.0,
-            layout.taskbar_pos_btn.bottom,
-        ),
+        &row_label_rect(cl, cr, layout.taskbar_pos_btn, is_rtl, 0.0),
         text_brush,
     );
     let tb_label = match state
@@ -5107,23 +6065,33 @@ unsafe fn draw_tab_general(
             res,
             label,
             &res.fmt_body,
-            &rect(cl, tr.top - 3.0, tr.left - 12.0, tr.bottom + 3.0),
+            &row_label_rect(cl, cr, tr, is_rtl, 3.0),
             text_brush,
         );
         draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
     }
 
+    let scroll_lbl_rect = if is_rtl {
+        rect(
+            layout.scroll_minus.right + 6.0,
+            layout.scroll_minus.top,
+            cr,
+            layout.scroll_minus.bottom,
+        )
+    } else {
+        rect(
+            cl,
+            layout.scroll_minus.top,
+            layout.scroll_minus.left - 6.0,
+            layout.scroll_minus.bottom,
+        )
+    };
     draw_text(
         rt,
         res,
         &s.scroll_step_label,
         &res.fmt_body,
-        &rect(
-            cl,
-            layout.scroll_minus.top,
-            layout.scroll_minus.left - 6.0,
-            layout.scroll_minus.bottom,
-        ),
+        &scroll_lbl_rect,
         text_brush,
     );
     draw_segment_button(
@@ -5136,17 +6104,18 @@ unsafe fn draw_tab_general(
         false,
         state.hovered == SettingsHit::ScrollMinus,
     );
+    let scroll_val_rect = rect(
+        layout.scroll_minus.right.min(layout.scroll_plus.right),
+        layout.scroll_minus.top,
+        layout.scroll_minus.left.max(layout.scroll_plus.left),
+        layout.scroll_minus.bottom,
+    );
     draw_text(
         rt,
         res,
         &format!("{}", state.settings.scroll_amount),
         &res.fmt_button,
-        &rect(
-            layout.scroll_minus.right,
-            layout.scroll_minus.top,
-            layout.scroll_plus.left,
-            layout.scroll_minus.bottom,
-        ),
+        &scroll_val_rect,
         text_brush,
     );
     draw_segment_button(
@@ -5160,17 +6129,27 @@ unsafe fn draw_tab_general(
         state.hovered == SettingsHit::ScrollPlus,
     );
 
+    let ov_lbl_rect = if is_rtl {
+        rect(
+            layout.overlay_timeout_minus.right + 6.0,
+            layout.overlay_timeout_minus.top,
+            layout.scroll_plus.left - 12.0,
+            layout.overlay_timeout_minus.bottom,
+        )
+    } else {
+        rect(
+            layout.scroll_plus.right + 16.0,
+            layout.overlay_timeout_minus.top,
+            layout.overlay_timeout_minus.left - 6.0,
+            layout.overlay_timeout_minus.bottom,
+        )
+    };
     draw_text(
         rt,
         res,
         &s.overlay_timeout_label,
         &res.fmt_body,
-        &rect(
-            layout.scroll_plus.right + 16.0,
-            layout.overlay_timeout_minus.top,
-            layout.overlay_timeout_minus.left - 6.0,
-            layout.overlay_timeout_minus.bottom,
-        ),
+        &ov_lbl_rect,
         text_brush,
     );
     draw_segment_button(
@@ -5184,17 +6163,24 @@ unsafe fn draw_tab_general(
         state.hovered == SettingsHit::OverlayTimeoutMinus,
     );
     let secs = state.settings.overlay_timeout_ms as f32 / 1000.0;
+    let ov_val_rect = rect(
+        layout
+            .overlay_timeout_minus
+            .right
+            .min(layout.overlay_timeout_plus.right),
+        layout.overlay_timeout_minus.top,
+        layout
+            .overlay_timeout_minus
+            .left
+            .max(layout.overlay_timeout_plus.left),
+        layout.overlay_timeout_minus.bottom,
+    );
     draw_text(
         rt,
         res,
         &format!("{secs:.1}s"),
         &res.fmt_button,
-        &rect(
-            layout.overlay_timeout_minus.right,
-            layout.overlay_timeout_minus.top,
-            layout.overlay_timeout_plus.left,
-            layout.overlay_timeout_minus.bottom,
-        ),
+        &ov_val_rect,
         text_brush,
     );
     draw_segment_button(
@@ -5208,7 +6194,18 @@ unsafe fn draw_tab_general(
         state.hovered == SettingsHit::OverlayTimeoutPlus,
     );
 
-    // Bottom utility buttons
+    rt.PopAxisAlignedClip();
+    draw_scrollbar(
+        rt,
+        brushes,
+        palette,
+        layout.viewport,
+        layout.scroll_y,
+        layout.max_scroll,
+        is_rtl,
+    );
+
+    // Pinned bottom utility buttons (always visible below viewport)
     draw_segment_button(
         rt,
         res,
@@ -5226,7 +6223,7 @@ unsafe fn draw_tab_general(
             brushes,
             palette,
             confirm_r,
-            "Confirm reset",
+            &s.confirm_reset_label,
             true,
             state.hovered == SettingsHit::ConfirmResetSettings,
         );
@@ -5236,7 +6233,7 @@ unsafe fn draw_tab_general(
             brushes,
             palette,
             cancel_r,
-            "Cancel",
+            &s.cancel_label,
             false,
             state.hovered == SettingsHit::CancelResetSettings,
         );
@@ -5653,6 +6650,8 @@ unsafe fn draw_tab_features(
     let text_brush = tab_brushes.text;
     let muted_brush = tab_brushes.muted;
     let s = state.strings;
+    let is_rtl = layout.is_rtl;
+    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
     let items = [
         (
             s.feat_contrast_title.as_ref(),
@@ -5691,17 +6690,17 @@ unsafe fn draw_tab_features(
             tr.bottom + 14.0,
         );
         draw_card_bg(rt, brushes, palette, card);
+        let (text_left, text_right) = if is_rtl {
+            (tr.right + 12.0, card.right - 14.0)
+        } else {
+            (card.left + 14.0, tr.left - 12.0)
+        };
         draw_text(
             rt,
             res,
             title,
             &res.fmt_body_semibold,
-            &rect(
-                card.left + 14.0,
-                card.top + 4.0,
-                tr.left - 12.0,
-                card.top + 26.0,
-            ),
+            &rect(text_left, card.top + 4.0, text_right, card.top + 26.0),
             text_brush,
         );
         draw_text(
@@ -5709,16 +6708,21 @@ unsafe fn draw_tab_features(
             res,
             sub,
             &res.fmt_caption,
-            &rect(
-                card.left + 14.0,
-                card.top + 22.0,
-                tr.left - 12.0,
-                card.bottom - 4.0,
-            ),
+            &rect(text_left, card.top + 22.0, text_right, card.bottom - 4.0),
             muted_brush,
         );
         draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
     }
+    rt.PopAxisAlignedClip();
+    draw_scrollbar(
+        rt,
+        brushes,
+        palette,
+        layout.viewport,
+        layout.scroll_y,
+        layout.max_scroll,
+        is_rtl,
+    );
 }
 
 unsafe fn draw_tab_time(
@@ -6553,15 +7557,18 @@ unsafe fn draw_tab_sensor(
     } = tab_brushes;
     let cl = layout.content_left;
     let cr = layout.content_right;
+    let is_rtl = layout.is_rtl;
     let cfg = &state.settings.light_sensor;
     let s = state.strings;
+
+    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
     draw_text(
         rt,
         res,
         &s.enable_sensor_label,
         &res.fmt_body,
-        &rect(cl, 76.0, layout.toggle_light_sensor.left - 12.0, 104.0),
+        &row_label_rect(cl, cr, layout.toggle_light_sensor, is_rtl, 3.0),
         text_brush,
     );
     draw_toggle(
@@ -6573,12 +7580,15 @@ unsafe fn draw_tab_sensor(
         state.hovered == SettingsHit::ToggleLightSensor,
     );
 
+    let mut src_union = layout.sensor_source_btns[0];
+    src_union.left = src_union.left.min(layout.sensor_source_btns[1].left);
+    src_union.right = src_union.right.max(layout.sensor_source_btns[1].right);
     draw_text(
         rt,
         res,
         &s.sensor_source_label,
         &res.fmt_body,
-        &rect(cl, 118.0, cl + 180.0, 146.0),
+        &row_label_rect(cl, cr, src_union, is_rtl, 0.0),
         text_brush,
     );
     let is_fake = cfg.source.eq_ignore_ascii_case("fake");
@@ -6610,15 +7620,19 @@ unsafe fn draw_tab_sensor(
                             val: String,
                             mh: SettingsHit,
                             ph: SettingsHit,
-                            lx: f32| {
-        draw_text(
-            rt,
-            res,
-            label,
-            &res.fmt_caption,
-            &rect(lx, m_r.top, m_r.left - 6.0, m_r.bottom),
-            sec_brush,
-        );
+                            col_left: f32,
+                            col_right: f32| {
+        let lbl_rect = if is_rtl {
+            rect(
+                m_r.right.max(p_r.right) + 6.0,
+                m_r.top,
+                col_right,
+                m_r.bottom,
+            )
+        } else {
+            rect(col_left, m_r.top, m_r.left.min(p_r.left) - 6.0, m_r.bottom)
+        };
+        draw_text(rt, res, label, &res.fmt_caption, &lbl_rect, sec_brush);
         draw_segment_button(
             rt,
             res,
@@ -6629,14 +7643,13 @@ unsafe fn draw_tab_sensor(
             false,
             state.hovered == mh,
         );
-        draw_text(
-            rt,
-            res,
-            &val,
-            &res.fmt_button,
-            &rect(m_r.right, m_r.top, p_r.left, p_r.bottom),
-            text_brush,
+        let val_rect = rect(
+            m_r.right.min(p_r.right),
+            m_r.top,
+            m_r.left.max(p_r.left),
+            p_r.bottom,
         );
+        draw_text(rt, res, &val, &res.fmt_button, &val_rect, text_brush);
         draw_segment_button(
             rt,
             res,
@@ -6648,7 +7661,12 @@ unsafe fn draw_tab_sensor(
             state.hovered == ph,
         );
     };
-    let col2_x = cl + (cr - cl) * 0.52;
+    let mid_x = cl + (cr - cl) * 0.50;
+    let (c1_l, c1_r, c2_l, c2_r) = if is_rtl {
+        (mid_x + 4.0, cr, cl, mid_x - 4.0)
+    } else {
+        (cl, mid_x - 4.0, mid_x + 4.0, cr)
+    };
     draw_stepper(
         &s.min_lux_label,
         layout.sensor_min_lux_minus,
@@ -6656,7 +7674,8 @@ unsafe fn draw_tab_sensor(
         format!("{:.0}", cfg.min_lux),
         SettingsHit::SensorMinLuxMinus,
         SettingsHit::SensorMinLuxPlus,
-        cl,
+        c1_l,
+        c1_r,
     );
     draw_stepper(
         &s.max_lux_label,
@@ -6665,7 +7684,8 @@ unsafe fn draw_tab_sensor(
         format!("{:.0}", cfg.max_lux),
         SettingsHit::SensorMaxLuxMinus,
         SettingsHit::SensorMaxLuxPlus,
-        col2_x,
+        c2_l,
+        c2_r,
     );
     draw_stepper(
         &s.min_bright_label,
@@ -6674,7 +7694,8 @@ unsafe fn draw_tab_sensor(
         format!("{}%", cfg.min_brightness),
         SettingsHit::SensorMinBrightMinus,
         SettingsHit::SensorMinBrightPlus,
-        cl,
+        c1_l,
+        c1_r,
     );
     draw_stepper(
         &s.max_bright_label,
@@ -6683,10 +7704,12 @@ unsafe fn draw_tab_sensor(
         format!("{}%", cfg.max_brightness),
         SettingsHit::SensorMaxBrightMinus,
         SettingsHit::SensorMaxBrightPlus,
-        col2_x,
+        c2_l,
+        c2_r,
     );
 
-    let card = rect(cl, 232.0, cr, 396.0);
+    let card_top = layout.sensor_max_bright_minus.bottom + 14.0;
+    let card = rect(cl, card_top, cr, card_top + 164.0);
     draw_card_bg(rt, brushes, palette, card);
     let lux_str = state
         .current_lux
@@ -6796,6 +7819,17 @@ unsafe fn draw_tab_sensor(
         &rect(gx + gw - 80.0, gy + gh + 2.0, gx + gw, gy + gh + 20.0),
         sec_brush,
     );
+
+    rt.PopAxisAlignedClip();
+    draw_scrollbar(
+        rt,
+        brushes,
+        palette,
+        layout.viewport,
+        layout.scroll_y,
+        layout.max_scroll,
+        is_rtl,
+    );
 }
 
 unsafe fn draw_tab_about(
@@ -6814,18 +7848,22 @@ unsafe fn draw_tab_about(
     } = tab_brushes;
     let cl = layout.content_left;
     let cr = layout.content_right;
+    let is_rtl = layout.is_rtl;
     let s = state.strings;
     let upd = &state.update;
 
+    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    let y0 = layout.viewport.top + 12.0 - layout.scroll_y;
     // Identity + CalVer + active storage path card
-    let about_card = rect(cl, 74.0, cr, 168.0);
+    let about_card = rect(cl, y0, cr, y0 + 94.0);
     draw_card_bg(rt, brushes, palette, about_card);
     draw_text(
         rt,
         res,
         &format!("Twinkle Tray RS  v{}", upd.app_version),
         &res.fmt_body_semibold,
-        &rect(cl + 14.0, 84.0, cr - 14.0, 108.0),
+        &rect(cl + 14.0, y0 + 10.0, cr - 14.0, y0 + 34.0),
         text_brush,
     );
     draw_text(
@@ -6833,7 +7871,7 @@ unsafe fn draw_tab_about(
         res,
         &s.about_subtitle,
         &res.fmt_caption,
-        &rect(cl + 14.0, 106.0, cr - 14.0, 126.0),
+        &rect(cl + 14.0, y0 + 32.0, cr - 14.0, y0 + 52.0),
         sec_brush,
     );
     let storage_line = if upd.storage_path.is_empty() {
@@ -6846,7 +7884,7 @@ unsafe fn draw_tab_about(
         res,
         &storage_line,
         &res.fmt_caption,
-        &rect(cl + 14.0, 124.0, cr - 14.0, 144.0),
+        &rect(cl + 14.0, y0 + 50.0, cr - 14.0, y0 + 70.0),
         muted_brush,
     );
     draw_text(
@@ -6854,19 +7892,25 @@ unsafe fn draw_tab_about(
         res,
         "github.com/ID-VerNe/twinkle-tray-rs",
         &res.fmt_caption,
-        &rect(cl + 14.0, 142.0, cr - 14.0, 162.0),
+        &rect(cl + 14.0, y0 + 68.0, cr - 14.0, y0 + 88.0),
         muted_brush,
     );
 
-    // Software Updates card
-    let upd_card = rect(cl, 180.0, cr, 266.0);
+    // Software Updates card (anchored around scrolled update_btn)
+    let upd_top = layout.update_btn.top - 20.0;
+    let upd_card = rect(cl, upd_top, cr, upd_top + 86.0);
     draw_card_bg(rt, brushes, palette, upd_card);
+    let (upd_text_l, upd_text_r) = if is_rtl {
+        (layout.update_btn.right + 12.0, cr - 14.0)
+    } else {
+        (cl + 14.0, layout.update_btn.left - 12.0)
+    };
     draw_text(
         rt,
         res,
         &s.updates_title,
         &res.fmt_body_semibold,
-        &rect(cl + 14.0, 190.0, layout.update_btn.left - 12.0, 212.0),
+        &rect(upd_text_l, upd_top + 10.0, upd_text_r, upd_top + 32.0),
         text_brush,
     );
     draw_text(
@@ -6874,7 +7918,7 @@ unsafe fn draw_tab_about(
         res,
         upd.status_text,
         &res.fmt_caption,
-        &rect(cl + 14.0, 212.0, layout.update_btn.left - 12.0, 234.0),
+        &rect(upd_text_l, upd_top + 32.0, upd_text_r, upd_top + 54.0),
         sec_brush,
     );
 
@@ -6894,7 +7938,7 @@ unsafe fn draw_tab_about(
     );
 
     if let Some(pct) = upd.progress {
-        let bar_r = rect(cl + 14.0, 246.0, cr - 14.0, 252.0);
+        let bar_r = rect(cl + 14.0, upd_top + 66.0, cr - 14.0, upd_top + 72.0);
         if let Some(tr) = brushes.get(rt, palette.track_bg) {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -6925,14 +7969,15 @@ unsafe fn draw_tab_about(
     }
 
     // Live memory card
-    let mem_card = rect(cl, 278.0, cr, 412.0);
+    let mem_top = upd_card.bottom + 12.0;
+    let mem_card = rect(cl, mem_top, cr, mem_top + 134.0);
     draw_card_bg(rt, brushes, palette, mem_card);
     draw_text(
         rt,
         res,
         &s.memory_title,
         &res.fmt_body_semibold,
-        &rect(cl + 14.0, 290.0, cr - 14.0, 314.0),
+        &rect(cl + 14.0, mem_top + 12.0, cr - 14.0, mem_top + 36.0),
         text_brush,
     );
 
@@ -6968,7 +8013,7 @@ unsafe fn draw_tab_about(
         res,
         &ui_line,
         &res.fmt_caption,
-        &rect(cl + 14.0, 320.0, cr - 14.0, 340.0),
+        &rect(cl + 14.0, mem_top + 42.0, cr - 14.0, mem_top + 62.0),
         sec_brush,
     );
     draw_text(
@@ -6976,7 +8021,7 @@ unsafe fn draw_tab_about(
         res,
         &worker_line,
         &res.fmt_caption,
-        &rect(cl + 14.0, 340.0, cr - 14.0, 360.0),
+        &rect(cl + 14.0, mem_top + 62.0, cr - 14.0, mem_top + 82.0),
         sec_brush,
     );
     draw_text(
@@ -6984,12 +8029,12 @@ unsafe fn draw_tab_about(
         res,
         &total_line,
         &res.fmt_body_semibold,
-        &rect(cl + 14.0, 364.0, cr - 14.0, 386.0),
+        &rect(cl + 14.0, mem_top + 86.0, cr - 14.0, mem_top + 108.0),
         text_brush,
     );
 
     // Visual memory bar relative to 64 MB budget
-    let bar_r = rect(cl + 14.0, 392.0, cr - 14.0, 400.0);
+    let bar_r = rect(cl + 14.0, mem_top + 114.0, cr - 14.0, mem_top + 122.0);
     let budget = 64.0f32;
     if let Some(tr) = brushes.get(rt, palette.track_bg) {
         rt.FillRoundedRectangle(
@@ -7018,6 +8063,17 @@ unsafe fn draw_tab_about(
             &fb,
         );
     }
+
+    rt.PopAxisAlignedClip();
+    draw_scrollbar(
+        rt,
+        brushes,
+        palette,
+        layout.viewport,
+        layout.scroll_y,
+        layout.max_scroll,
+        is_rtl,
+    );
 }
 
 unsafe fn draw_card_bg(
@@ -7072,21 +8128,7 @@ fn draw_segment_button(
             }
         }
         let fg = if active {
-            if palette.is_dark {
-                D2D1_COLOR_F {
-                    r: 0.08,
-                    g: 0.08,
-                    b: 0.08,
-                    a: 1.0,
-                }
-            } else {
-                D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                }
-            }
+            palette.on_accent_fg
         } else {
             palette.text_primary
         };
@@ -7134,21 +8176,7 @@ fn draw_danger_button(
             }
         }
         let fg = if filled {
-            if palette.is_dark {
-                D2D1_COLOR_F {
-                    r: 0.08,
-                    g: 0.08,
-                    b: 0.08,
-                    a: 1.0,
-                }
-            } else {
-                D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                }
-            }
+            best_on_accent_fg(palette.status_err)
         } else {
             palette.status_err
         };
@@ -7182,21 +8210,7 @@ fn draw_toggle(
             if let Some(b) = brushes.get(rt, col) {
                 rt.FillRoundedRectangle(&rr, &b);
             }
-            let knob_col = if palette.is_dark {
-                D2D1_COLOR_F {
-                    r: 0.08,
-                    g: 0.08,
-                    b: 0.08,
-                    a: 1.0,
-                }
-            } else {
-                D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                }
-            };
+            let knob_col = palette.on_accent_fg;
             if let Some(kb) = brushes.get(rt, knob_col) {
                 let knob = D2D1_ELLIPSE {
                     point: D2D_POINT_2F {
@@ -8022,12 +9036,16 @@ fn draw_vector_icon(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_text_format(
     factory: &IDWriteFactory,
     font_family: PCWSTR,
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     size: f32,
     align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    locale: PCWSTR,
+    is_rtl: bool,
+    wrapping: DWRITE_WORD_WRAPPING,
 ) -> windows::core::Result<IDWriteTextFormat> {
     unsafe {
         let fmt = factory.CreateTextFormat(
@@ -8037,11 +9055,14 @@ fn make_text_format(
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
-            w!("en-us"),
+            locale,
         )?;
         fmt.SetTextAlignment(align)?;
         fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        fmt.SetWordWrapping(wrapping)?;
+        if is_rtl {
+            fmt.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+        }
         Ok(fmt)
     }
 }
@@ -8726,5 +9747,65 @@ mod tests {
         let above = rect(214.0, 10.0, 300.0, 34.0);
         let scrolled_up = compute_scroll_for_rect(above, viewport, 120.0, 200.0);
         assert!(scrolled_up < 120.0);
+    }
+
+    #[test]
+    fn settings_layout_scrolls_on_all_seven_tabs_when_content_exceeds_viewport() {
+        let conflicts = [false, true, false, false, false];
+        for &tab in &SettingsTab::ALL {
+            let layout = SettingsLayout::compute_with_options(
+                MIN_SETTINGS_WIDTH_DIP,
+                260.0,
+                tab,
+                4,
+                5,
+                5,
+                &conflicts,
+                0.0,
+                false,
+                true,
+                1.5,
+                false,
+                false,
+            );
+            assert!(
+                layout.max_scroll > 0.0,
+                "expected max_scroll > 0 on tab {tab:?} when height=260 and text_scale=1.5"
+            );
+        }
+    }
+
+    #[test]
+    fn rtl_mirror_and_slider_value_mapping_and_bcp47_normalization() {
+        let r = rect(20.0, 10.0, 120.0, 40.0);
+        let mirrored = mirror_rect(r, 400.0, true);
+        assert!((mirrored.left - 280.0).abs() < 0.01);
+        assert!((mirrored.right - 380.0).abs() < 0.01);
+        assert!((mirrored.top - 10.0).abs() < 0.01);
+        assert!((mirrored.bottom - 40.0).abs() < 0.01);
+
+        let ltr_slider = SliderRect {
+            track_left: 100.0,
+            track_right: 300.0,
+            center_y: 22.0,
+            hit: rect(100.0, 10.0, 300.0, 34.0),
+            is_rtl: false,
+        };
+        assert_eq!(ltr_slider.value_from_x(100.0), 0);
+        assert_eq!(ltr_slider.value_from_x(300.0), 100);
+        assert_eq!(ltr_slider.value_from_x(250.0), 75);
+
+        let rtl_slider = SliderRect {
+            is_rtl: true,
+            ..ltr_slider
+        };
+        assert_eq!(rtl_slider.value_from_x(300.0), 0);
+        assert_eq!(rtl_slider.value_from_x(100.0), 100);
+        assert_eq!(rtl_slider.value_from_x(150.0), 75);
+
+        assert_eq!(normalize_bcp47_locale("zh_Hans"), "zh-Hans");
+        assert_eq!(normalize_bcp47_locale("pt-BR"), "pt-BR");
+        assert_eq!(normalize_bcp47_locale("ar"), "ar");
+        assert_eq!(normalize_bcp47_locale(""), "en-US");
     }
 }
