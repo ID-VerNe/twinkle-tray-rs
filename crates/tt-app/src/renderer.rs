@@ -124,6 +124,57 @@ pub struct PanelStrings {
     pub lat_label: Cow<'static, str>,
     pub lon_label: Cow<'static, str>,
     pub rename_label: Cow<'static, str>,
+    // General tab
+    pub theme_label: Cow<'static, str>,
+    pub theme_system_label: Cow<'static, str>,
+    pub theme_dark_label: Cow<'static, str>,
+    pub theme_light_label: Cow<'static, str>,
+    pub backdrop_label: Cow<'static, str>,
+    pub backdrop_mica_label: Cow<'static, str>,
+    pub backdrop_acrylic_label: Cow<'static, str>,
+    pub backdrop_solid_label: Cow<'static, str>,
+    pub overlay_style_label: Cow<'static, str>,
+    pub overlay_win11_label: Cow<'static, str>,
+    pub overlay_classic_label: Cow<'static, str>,
+    pub taskbar_auto_label: Cow<'static, str>,
+    pub taskbar_bottom_label: Cow<'static, str>,
+    pub taskbar_top_label: Cow<'static, str>,
+    pub taskbar_left_label: Cow<'static, str>,
+    pub taskbar_right_label: Cow<'static, str>,
+    pub auto_launch_label: Cow<'static, str>,
+    pub linked_brightness_label: Cow<'static, str>,
+    pub show_percentage_label: Cow<'static, str>,
+    pub compact_panel_label: Cow<'static, str>,
+    pub hide_closed_lid_label: Cow<'static, str>,
+    pub use_mock_label: Cow<'static, str>,
+    pub scroll_step_label: Cow<'static, str>,
+    // Features tab
+    pub feat_contrast_title: Cow<'static, str>,
+    pub feat_contrast_desc: Cow<'static, str>,
+    pub feat_volume_title: Cow<'static, str>,
+    pub feat_volume_desc: Cow<'static, str>,
+    pub feat_input_title: Cow<'static, str>,
+    pub feat_input_desc: Cow<'static, str>,
+    pub feat_power_title: Cow<'static, str>,
+    pub feat_power_desc: Cow<'static, str>,
+    // Time / SunCalc
+    pub sun_sunrise_label: Cow<'static, str>,
+    pub sun_sunset_label: Cow<'static, str>,
+    pub sun_golden_hour_label: Cow<'static, str>,
+    pub sun_dusk_label: Cow<'static, str>,
+    // Hotkeys tab
+    pub default_hotkeys_title: Cow<'static, str>,
+    pub default_hotkeys_desc: Cow<'static, str>,
+    // Light Sensor
+    pub sensor_poll_label: Cow<'static, str>,
+    // About / Memory
+    pub mem_ui_label: Cow<'static, str>,
+    pub mem_worker_label: Cow<'static, str>,
+    pub mem_total_label: Cow<'static, str>,
+    pub mem_ws_unit: Cow<'static, str>,
+    pub mem_private_unit: Cow<'static, str>,
+    pub worker_mock_label: Cow<'static, str>,
+    pub worker_connecting_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -204,6 +255,53 @@ impl Default for PanelStrings {
             lat_label: Cow::Borrowed("Lat"),
             lon_label: Cow::Borrowed("Lon"),
             rename_label: Cow::Borrowed("Rename"),
+            theme_label: Cow::Borrowed("Theme"),
+            theme_system_label: Cow::Borrowed("System"),
+            theme_dark_label: Cow::Borrowed("Dark"),
+            theme_light_label: Cow::Borrowed("Light"),
+            backdrop_label: Cow::Borrowed("Backdrop"),
+            backdrop_mica_label: Cow::Borrowed("Mica"),
+            backdrop_acrylic_label: Cow::Borrowed("Acrylic"),
+            backdrop_solid_label: Cow::Borrowed("Solid"),
+            overlay_style_label: Cow::Borrowed("Overlay Style"),
+            overlay_win11_label: Cow::Borrowed("Win11"),
+            overlay_classic_label: Cow::Borrowed("Classic"),
+            taskbar_auto_label: Cow::Borrowed("Auto"),
+            taskbar_bottom_label: Cow::Borrowed("Bottom"),
+            taskbar_top_label: Cow::Borrowed("Top"),
+            taskbar_left_label: Cow::Borrowed("Left"),
+            taskbar_right_label: Cow::Borrowed("Right"),
+            auto_launch_label: Cow::Borrowed("Launch at Windows startup"),
+            linked_brightness_label: Cow::Borrowed("Linked brightness"),
+            show_percentage_label: Cow::Borrowed("Show numeric percentage"),
+            compact_panel_label: Cow::Borrowed("Compact panel layout"),
+            hide_closed_lid_label: Cow::Borrowed("Hide closed laptop lid"),
+            use_mock_label: Cow::Borrowed("Use mock monitors"),
+            scroll_step_label: Cow::Borrowed("Scroll step (%)"),
+            feat_contrast_title: Cow::Borrowed("Contrast Control (VCP 0x12)"),
+            feat_contrast_desc: Cow::Borrowed("Show contrast slider in expanded monitor drawer"),
+            feat_volume_title: Cow::Borrowed("Volume & Mute (VCP 0x62 / 0x8D)"),
+            feat_volume_desc: Cow::Borrowed("Show hardware audio controls for DDC/CI displays"),
+            feat_input_title: Cow::Borrowed("Input Source Switch (VCP 0x60)"),
+            feat_input_desc: Cow::Borrowed("Show HDMI / DisplayPort / USB-C pill buttons"),
+            feat_power_title: Cow::Borrowed("Monitor Power Control (VCP 0xD6)"),
+            feat_power_desc: Cow::Borrowed("Show sleep/power buttons on rows and footer"),
+            sun_sunrise_label: Cow::Borrowed("sunrise"),
+            sun_sunset_label: Cow::Borrowed("sunset"),
+            sun_golden_hour_label: Cow::Borrowed("goldenHour"),
+            sun_dusk_label: Cow::Borrowed("dusk"),
+            default_hotkeys_title: Cow::Borrowed("Default Global Hotkeys Active"),
+            default_hotkeys_desc: Cow::Borrowed(
+                "Ctrl + Alt + Up   →   Increase brightness (+10%)\nCtrl + Alt + Down   →   Decrease brightness (−10%)",
+            ),
+            sensor_poll_label: Cow::Borrowed("Poll"),
+            mem_ui_label: Cow::Borrowed("twinkle-tray-rs.exe (UI)"),
+            mem_worker_label: Cow::Borrowed("tt-monitor.exe (Worker)"),
+            mem_total_label: Cow::Borrowed("Combined Total"),
+            mem_ws_unit: Cow::Borrowed("MB WS"),
+            mem_private_unit: Cow::Borrowed("MB Private"),
+            worker_mock_label: Cow::Borrowed("fallback mock"),
+            worker_connecting_label: Cow::Borrowed("starting…"),
         }
     }
 }
@@ -3065,12 +3163,16 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
-        "Theme",
+        &s.theme_label,
         &res.fmt_body,
         &rect(cl, 70.0, cl + 180.0, 98.0),
         text_brush,
     );
-    let theme_labels = ["System", "Dark", "Light"];
+    let theme_labels = [
+        s.theme_system_label.as_ref(),
+        s.theme_dark_label.as_ref(),
+        s.theme_light_label.as_ref(),
+    ];
     let theme_active = [
         state.settings.theme == ThemeMode::System,
         state.settings.theme == ThemeMode::Dark,
@@ -3095,12 +3197,16 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
-        "Backdrop",
+        &s.backdrop_label,
         &res.fmt_body,
         &rect(cl, 102.0, cl + 180.0, 130.0),
         text_brush,
     );
-    let bd_labels = ["Mica", "Acrylic", "Solid"];
+    let bd_labels = [
+        s.backdrop_mica_label.as_ref(),
+        s.backdrop_acrylic_label.as_ref(),
+        s.backdrop_solid_label.as_ref(),
+    ];
     let bd_active = [
         state.settings.backdrop == BackdropMode::Mica,
         state.settings.backdrop == BackdropMode::Acrylic,
@@ -3125,7 +3231,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
-        "Overlay Style",
+        &s.overlay_style_label,
         &res.fmt_body,
         &rect(cl, 134.0, cl + 180.0, 162.0),
         text_brush,
@@ -3135,7 +3241,7 @@ unsafe fn draw_tab_general(
         res,
         palette,
         layout.overlay_style_btns[0],
-        "Win11",
+        &s.overlay_win11_label,
         state.settings.overlay_style == OverlayStyle::Win11,
         state.hovered == SettingsHit::OverlayStyleWin11,
     );
@@ -3144,7 +3250,7 @@ unsafe fn draw_tab_general(
         res,
         palette,
         layout.overlay_style_btns[1],
-        "Classic",
+        &s.overlay_classic_label,
         state.settings.overlay_style == OverlayStyle::Classic,
         state.hovered == SettingsHit::OverlayStyleClassic,
     );
@@ -3213,12 +3319,19 @@ unsafe fn draw_tab_general(
         &rect(cl, 218.0, layout.taskbar_pos_btn.left - 12.0, 244.0),
         text_brush,
     );
-    let tb_label = state
+    let tb_label = match state
         .settings
         .override_taskbar_position
         .as_deref()
-        .filter(|v| !v.is_empty())
-        .unwrap_or("Auto");
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("bottom") => s.taskbar_bottom_label.as_ref(),
+        Some("top") => s.taskbar_top_label.as_ref(),
+        Some("left") => s.taskbar_left_label.as_ref(),
+        Some("right") => s.taskbar_right_label.as_ref(),
+        _ => s.taskbar_auto_label.as_ref(),
+    };
     draw_segment_button(
         rt,
         res,
@@ -3231,37 +3344,37 @@ unsafe fn draw_tab_general(
 
     let toggles = [
         (
-            "Launch at Windows startup",
+            s.auto_launch_label.as_ref(),
             layout.toggle_auto_launch,
             state.settings.auto_launch,
             SettingsHit::ToggleAutoLaunch,
         ),
         (
-            "Linked brightness",
+            s.linked_brightness_label.as_ref(),
             layout.toggle_linked,
             state.settings.linked_levels,
             SettingsHit::ToggleLinked,
         ),
         (
-            "Show numeric percentage",
+            s.show_percentage_label.as_ref(),
             layout.toggle_percentage,
             state.settings.show_percentage,
             SettingsHit::TogglePercentage,
         ),
         (
-            "Compact panel layout",
+            s.compact_panel_label.as_ref(),
             layout.toggle_compact,
             state.settings.compact_panel,
             SettingsHit::ToggleCompactPanel,
         ),
         (
-            "Hide closed laptop lid",
+            s.hide_closed_lid_label.as_ref(),
             layout.toggle_hide_lid,
             state.settings.hide_closed_lid,
             SettingsHit::ToggleHideClosedLid,
         ),
         (
-            "Use mock monitors",
+            s.use_mock_label.as_ref(),
             layout.toggle_mock,
             state.settings.use_mock_monitors,
             SettingsHit::ToggleMock,
@@ -3280,7 +3393,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
-        "Scroll step (%)",
+        &s.scroll_step_label,
         &res.fmt_body,
         &rect(cl, 404.0, layout.scroll_minus.left - 6.0, 428.0),
         text_brush,
@@ -3718,31 +3831,32 @@ unsafe fn draw_tab_features(
     text_brush: &ID2D1SolidColorBrush,
     muted_brush: &ID2D1SolidColorBrush,
 ) {
+    let s = state.strings;
     let items = [
         (
-            "Contrast Control (VCP 0x12)",
-            "Show contrast slider in expanded monitor drawer",
+            s.feat_contrast_title.as_ref(),
+            s.feat_contrast_desc.as_ref(),
             layout.toggle_feat_contrast,
             state.settings.enable_contrast,
             SettingsHit::ToggleFeatureContrast,
         ),
         (
-            "Volume & Mute (VCP 0x62 / 0x8D)",
-            "Show hardware audio controls for DDC/CI displays",
+            s.feat_volume_title.as_ref(),
+            s.feat_volume_desc.as_ref(),
             layout.toggle_feat_volume,
             state.settings.enable_volume,
             SettingsHit::ToggleFeatureVolume,
         ),
         (
-            "Input Source Switch (VCP 0x60)",
-            "Show HDMI / DisplayPort / USB-C pill buttons",
+            s.feat_input_title.as_ref(),
+            s.feat_input_desc.as_ref(),
             layout.toggle_feat_input,
             state.settings.enable_input_switch,
             SettingsHit::ToggleFeatureInput,
         ),
         (
-            "Monitor Power Control (VCP 0xD6)",
-            "Show sleep/power buttons on rows and footer",
+            s.feat_power_title.as_ref(),
+            s.feat_power_desc.as_ref(),
             layout.toggle_feat_power,
             state.settings.enable_power,
             SettingsHit::ToggleFeaturePower,
@@ -3855,11 +3969,14 @@ unsafe fn draw_tab_time(
                 state.hovered == SettingsHit::TimeRuleBrightPlus(i),
             );
 
-            let sun_lbl = rule
-                .sun_event
-                .as_deref()
-                .filter(|v| !v.is_empty())
-                .unwrap_or(s.sun_fixed_label.as_ref());
+            let sun_lbl = match rule.sun_event.as_deref().filter(|v| !v.is_empty()) {
+                Some("sunrise") => s.sun_sunrise_label.as_ref(),
+                Some("sunset") => s.sun_sunset_label.as_ref(),
+                Some("goldenHour") => s.sun_golden_hour_label.as_ref(),
+                Some("dusk") => s.sun_dusk_label.as_ref(),
+                Some(other) => other,
+                None => s.sun_fixed_label.as_ref(),
+            };
             draw_segment_button(
                 rt,
                 res,
@@ -4003,7 +4120,7 @@ unsafe fn draw_tab_hotkeys(
         );
         draw_text(
             rt,
-            "Default Global Hotkeys Active",
+            &s.default_hotkeys_title,
             &res.fmt_body_semibold,
             &rect(
                 layout.content_left + 14.0,
@@ -4015,9 +4132,14 @@ unsafe fn draw_tab_hotkeys(
         );
         draw_text(
             rt,
-            "Ctrl + Alt + Up   →   Increase brightness (+10%)\nCtrl + Alt + Down   →   Decrease brightness (−10%)",
+            &s.default_hotkeys_desc,
             &res.fmt_caption,
-            &rect(layout.content_left + 14.0, 112.0, layout.content_right - 14.0, 146.0),
+            &rect(
+                layout.content_left + 14.0,
+                112.0,
+                layout.content_right - 14.0,
+                146.0,
+            ),
             muted_brush,
         );
     } else {
@@ -4276,8 +4398,13 @@ unsafe fn draw_tab_sensor(
     draw_text(
         rt,
         &format!(
-            "Poll: {} ms   ·   {:.0}–{:.0} lux   ·   {}–{}%",
-            cfg.polling_ms, cfg.min_lux, cfg.max_lux, cfg.min_brightness, cfg.max_brightness
+            "{}: {} ms   ·   {:.0}–{:.0} lux   ·   {}–{}%",
+            s.sensor_poll_label,
+            cfg.polling_ms,
+            cfg.min_lux,
+            cfg.max_lux,
+            cfg.min_brightness,
+            cfg.max_brightness
         ),
         &res.fmt_caption,
         &rect(
@@ -4483,23 +4610,27 @@ unsafe fn draw_tab_about(
     let total_ws = state.self_mem.working_set_mb + worker_ws;
 
     let ui_line = format!(
-        "twinkle-tray-rs.exe (UI):   {:.2} MB WS  ·  {:.2} MB Private",
-        state.self_mem.working_set_mb, state.self_mem.private_mb
+        "{}:   {:.2} {}  ·  {:.2} {}",
+        s.mem_ui_label,
+        state.self_mem.working_set_mb,
+        s.mem_ws_unit,
+        state.self_mem.private_mb,
+        s.mem_private_unit
     );
     let worker_line = if state.worker_mem.is_some() {
         format!(
-            "tt-monitor.exe (Worker):    {:.2} MB WS  ·  {:.2} MB Private",
-            worker_ws, worker_priv
+            "{}:    {:.2} {}  ·  {:.2} {}",
+            s.mem_worker_label, worker_ws, s.mem_ws_unit, worker_priv, s.mem_private_unit
         )
     } else {
         let status = match state.worker_status {
-            WorkerStatus::Mock => "fallback mock",
-            WorkerStatus::Connecting => "starting…",
-            _ => "unavailable",
+            WorkerStatus::Mock => s.worker_mock_label.as_ref(),
+            WorkerStatus::Connecting => s.worker_connecting_label.as_ref(),
+            _ => s.unavailable_label.as_ref(),
         };
-        format!("tt-monitor.exe (Worker):    {status}")
+        format!("{}:    {status}", s.mem_worker_label)
     };
-    let total_line = format!("Combined Total:             {:.2} MB Working Set", total_ws);
+    let total_line = format!("{}:   {:.2} {}", s.mem_total_label, total_ws, s.mem_ws_unit);
 
     draw_text(
         rt,

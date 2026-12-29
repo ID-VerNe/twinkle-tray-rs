@@ -54,9 +54,9 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_BROADCAST,
     HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SC_MONITORPOWER, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL,
@@ -1402,6 +1402,10 @@ impl AppState {
 
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
     let is_zh = catalog.code().starts_with("zh");
+    let is_hant = catalog.code().eq_ignore_ascii_case("zh-Hant")
+        || catalog.code().eq_ignore_ascii_case("zh_Hant")
+        || catalog.code().eq_ignore_ascii_case("zh-TW")
+        || catalog.code().eq_ignore_ascii_case("zh-HK");
     let pick = |key: &str, en: &'static str, zh: &'static str| -> Cow<'static, str> {
         let s = catalog.t(key);
         if !s.is_empty() {
@@ -1412,9 +1416,11 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
             Cow::Borrowed(en)
         }
     };
-    let fixed = |en: &'static str, zh: &'static str| -> Cow<'static, str> {
-        if is_zh {
-            Cow::Borrowed(zh)
+    let fixed = |en: &'static str, hans: &'static str, hant: &'static str| -> Cow<'static, str> {
+        if is_hant {
+            Cow::Borrowed(hant)
+        } else if is_zh {
+            Cow::Borrowed(hans)
         } else {
             Cow::Borrowed(en)
         }
@@ -1427,8 +1433,8 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
             "未检测到显示器",
         ),
         retry: pick("GENERIC_REFRESH", "Retry", "重试"),
-        mock_suffix: fixed("Mock", "模拟"),
-        offline_suffix: fixed("Offline", "离线"),
+        mock_suffix: fixed("Mock", "模拟", "模擬"),
+        offline_suffix: fixed("Offline", "离线", "離線"),
         contrast_label: pick("PANEL_LABEL_CONTRAST", "Contrast", "对比度"),
         volume_label: pick("GENERIC_VOLUME", "Volume", "音量"),
         sdr_label: pick("SETTINGS_FEATURES_SDR_BRIGHTNESS", "SDR White", "SDR 亮度"),
@@ -1447,18 +1453,18 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
             "Light Sensor",
             "光照传感器",
         ),
-        nav_about: fixed("About & Memory", "关于与内存"),
+        nav_about: fixed("About & Memory", "关于与内存", "關於與記憶體"),
         close_label: pick("GENERIC_CLOSE", "Close", "关闭"),
         brightness_label: pick("PANEL_LABEL_BRIGHTNESS", "Brightness", "亮度"),
         min_label: pick("GENERIC_MINIMUM", "Min", "最小值"),
         max_label: pick("GENERIC_MAXIMUM", "Max", "最大值"),
-        raw_label: fixed("Raw", "原始值"),
-        hide_label: fixed("Hide", "隐藏"),
-        hidden_label: fixed("Hidden", "已隐藏"),
-        ddc_on_label: fixed("DDC On", "DDC 开"),
-        ddc_off_label: fixed("DDC Off", "DDC 关"),
-        hdr_sdr_label: fixed("HDR SDR", "HDR SDR"),
-        gamma_label: fixed("Gamma", "Gamma"),
+        raw_label: fixed("Raw", "原始值", "原始值"),
+        hide_label: fixed("Hide", "隐藏", "隱藏"),
+        hidden_label: fixed("Hidden", "已隐藏", "已隱藏"),
+        ddc_on_label: fixed("DDC On", "DDC 开", "DDC 開"),
+        ddc_off_label: fixed("DDC Off", "DDC 关", "DDC 關"),
+        hdr_sdr_label: fixed("HDR SDR", "HDR SDR", "HDR SDR"),
+        gamma_label: fixed("Gamma", "Gamma", "Gamma"),
         extend_min_label: pick(
             "SETTINGS_MONITORS_EXTEND_MINIMUM_TITLE",
             "Extend Min",
@@ -1477,68 +1483,178 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         ),
         sensor_windows_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_WINDOWS", "Windows", "Windows"),
         sensor_fake_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_FAKE", "Fake", "模拟"),
-        min_lux_label: fixed("Min Lux", "最低照度"),
-        max_lux_label: fixed("Max Lux", "最高照度"),
-        min_bright_label: fixed("Min Bright", "最低亮度"),
-        max_bright_label: fixed("Max Bright", "最高亮度"),
+        min_lux_label: fixed("Min Lux", "最低照度", "最低照度"),
+        max_lux_label: fixed("Max Lux", "最高照度", "最高照度"),
+        min_bright_label: fixed("Min Bright", "最低亮度", "最低亮度"),
+        max_bright_label: fixed("Max Bright", "最高亮度", "最高亮度"),
         no_monitors_settings: pick(
             "PANEL_LABEL_NO_MONITORS",
             "No monitors detected",
             "未检测到显示器",
         ),
-        no_rules_hint: fixed("No time rules configured.", "尚未配置定时规则。"),
+        no_rules_hint: fixed(
+            "No time rules configured.",
+            "尚未配置定时规则。",
+            "尚未設定定時規則。",
+        ),
         about_subtitle: fixed(
             "Native Rust Win32 + Direct2D prototype",
             "原生 Rust Win32 + Direct2D 轻量实现",
+            "原生 Rust Win32 + Direct2D 輕量實作",
         ),
-        memory_title: fixed("Memory Footprint (Live)", "实时内存占用"),
-        current_reading_label: fixed("Current lux", "当前照度"),
-        unavailable_label: fixed("unavailable", "不可用"),
-        storage_label: fixed("Storage", "数据目录"),
-        updates_title: fixed("Software Updates", "软件更新"),
-        check_updates_label: fixed("Check for updates", "检查更新"),
-        update_available_label: fixed("Update available", "发现新版本"),
-        up_to_date_label: fixed("Up to date", "已是最新"),
-        sleep_action_label: fixed("Sleep action", "休眠方式"),
-        sleep_windows_label: fixed("Windows", "Windows"),
-        sleep_ddc_label: fixed("DDC 0xD6", "DDC 0xD6"),
-        tray_style_label: fixed("Tray icon", "托盘图标"),
-        tray_sun_label: fixed("Sun", "太阳"),
-        tray_percent_label: fixed("Percent", "百分比"),
-        open_settings_label: fixed("Open settings.json", "打开配置文件"),
+        memory_title: fixed("Memory Footprint (Live)", "实时内存占用", "即時記憶體佔用"),
+        current_reading_label: fixed("Current lux", "当前照度", "目前照度"),
+        unavailable_label: fixed("unavailable", "不可用", "不可用"),
+        storage_label: fixed("Storage", "数据目录", "資料目錄"),
+        updates_title: fixed("Software Updates", "软件更新", "軟體更新"),
+        check_updates_label: fixed("Check for updates", "检查更新", "檢查更新"),
+        update_available_label: fixed("Update available", "发现新版本", "發現新版本"),
+        up_to_date_label: fixed("Up to date", "已是最新", "已是最新"),
+        sleep_action_label: fixed("Sleep action", "休眠方式", "休眠方式"),
+        sleep_windows_label: fixed("Windows", "Windows", "Windows"),
+        sleep_ddc_label: fixed("DDC 0xD6", "DDC 0xD6", "DDC 0xD6"),
+        tray_style_label: fixed("Tray icon", "托盘图标", "工作列圖示"),
+        tray_sun_label: fixed("Sun", "太阳", "太陽"),
+        tray_percent_label: fixed("Percent", "百分比", "百分比"),
+        open_settings_label: fixed("Open settings.json", "打开配置文件", "開啟設定檔"),
         reset_settings_label: pick(
             "SETTINGS_GENERAL_RESET_BUTTON",
             "Reset settings",
             "重置设置",
         ),
         add_hotkey_label: pick("SETTINGS_HOTKEYS_ADD", "+ Add Hotkey", "添加快捷键"),
-        vcp_auto_label: fixed("Auto", "自动"),
-        sun_fixed_label: fixed("Fixed", "固定"),
-        hotkey_step_label: fixed("Hotkey step", "快捷键步进"),
-        overlay_timeout_label: fixed("Overlay", "悬浮条时长"),
-        taskbar_pos_label: fixed("Taskbar", "任务栏位置"),
-        lat_label: fixed("Lat", "纬度"),
-        lon_label: fixed("Lon", "经度"),
-        rename_label: fixed("Rename", "重命名"),
+        vcp_auto_label: fixed("Auto", "自动", "自動"),
+        sun_fixed_label: fixed("Fixed", "固定", "固定"),
+        hotkey_step_label: fixed("Hotkey step", "快捷键步进", "快捷鍵步進"),
+        overlay_timeout_label: fixed("Overlay", "悬浮条时长", "懸浮條時長"),
+        taskbar_pos_label: fixed("Taskbar", "任务栏位置", "工作列位置"),
+        lat_label: fixed("Lat", "纬度", "緯度"),
+        lon_label: fixed("Lon", "经度", "經度"),
+        rename_label: fixed("Rename", "重命名", "重新命名"),
+        // Full Settings localization
+        theme_label: pick("SETTINGS_GENERAL_THEME_TITLE", "Theme", "主题"),
+        theme_system_label: fixed("System", "跟随系统", "跟隨系統"),
+        theme_dark_label: fixed("Dark", "深色", "深色"),
+        theme_light_label: fixed("Light", "浅色", "淺色"),
+        backdrop_label: fixed("Backdrop", "背景材质", "背景材質"),
+        backdrop_mica_label: fixed("Mica", "云母", "雲母"),
+        backdrop_acrylic_label: fixed("Acrylic", "亚克力", "壓克力"),
+        backdrop_solid_label: fixed("Solid", "纯色", "純色"),
+        overlay_style_label: fixed("Overlay style", "悬浮条样式", "懸浮條樣式"),
+        overlay_win11_label: fixed("Win11", "Win11", "Win11"),
+        overlay_classic_label: fixed("Classic", "经典", "經典"),
+        taskbar_auto_label: fixed("Auto", "自动", "自動"),
+        taskbar_bottom_label: fixed("Bottom", "底部", "底部"),
+        taskbar_top_label: fixed("Top", "顶部", "頂部"),
+        taskbar_left_label: fixed("Left", "左侧", "左側"),
+        taskbar_right_label: fixed("Right", "右侧", "右側"),
+        auto_launch_label: pick(
+            "SETTINGS_GENERAL_AUTOSTART_TITLE",
+            "Launch at Windows startup",
+            "开机自动启动",
+        ),
+        linked_brightness_label: pick("PANEL_BUTTON_LINK_LEVELS", "Linked brightness", "联动亮度"),
+        show_percentage_label: fixed(
+            "Show numeric percentage",
+            "显示亮度百分比",
+            "顯示亮度百分比",
+        ),
+        compact_panel_label: fixed("Compact panel layout", "紧凑面板布局", "緊湊面板配置"),
+        hide_closed_lid_label: fixed(
+            "Hide closed laptop lid",
+            "合盖时隐藏内置屏",
+            "闔蓋時隱藏內建螢幕",
+        ),
+        use_mock_label: fixed("Use mock monitors", "使用模拟显示器", "使用模擬顯示器"),
+        scroll_step_label: fixed("Scroll step (%)", "滚轮步进 (%)", "滾輪步進 (%)"),
+        feat_contrast_title: pick("PANEL_LABEL_CONTRAST", "Contrast (0x12)", "对比度 (0x12)"),
+        feat_contrast_desc: fixed(
+            "Show expandable contrast slider for DDC/CI displays",
+            "为 DDC/CI 显示器显示可展开的对比度滑块",
+            "為 DDC/CI 顯示器顯示可展開的對比度滑桿",
+        ),
+        feat_volume_title: pick("GENERIC_VOLUME", "Volume (0x62)", "音量 (0x62)"),
+        feat_volume_desc: fixed(
+            "Control monitor speaker volume & mute toggle (0x8D)",
+            "控制显示器扬声器音量与静音开关 (0x8D)",
+            "控制顯示器揚聲器音量與靜音開關 (0x8D)",
+        ),
+        feat_input_title: pick("GENERIC_INPUT", "Input sources (0x60)", "输入源切换 (0x60)"),
+        feat_input_desc: fixed(
+            "Show HDMI / DisplayPort / USB-C input selector pills",
+            "显示 HDMI / DisplayPort / USB-C 输入源切换按钮",
+            "顯示 HDMI / DisplayPort / USB-C 輸入源切換按鈕",
+        ),
+        feat_power_title: pick(
+            "GENERIC_TURN_OFF_DISPLAYS",
+            "Power / Sleep (0xD6)",
+            "电源与休眠 (0xD6)",
+        ),
+        feat_power_desc: fixed(
+            "Show per-monitor and footer power-off buttons",
+            "在显示器卡片与底栏显示电源/休眠按钮",
+            "在顯示器卡片與底欄顯示電源/休眠按鈕",
+        ),
+        sun_sunrise_label: fixed("Sunrise", "日出", "日出"),
+        sun_sunset_label: fixed("Sunset", "日落", "日落"),
+        sun_golden_hour_label: fixed("Golden hr", "黄金时刻", "黃金時刻"),
+        sun_dusk_label: fixed("Dusk", "黄昏", "黃昏"),
+        default_hotkeys_title: fixed("Default Global Hotkeys", "默认全局快捷键", "預設全域快捷鍵"),
+        default_hotkeys_desc: fixed(
+            "Adjusts all visible monitors with compact overlay",
+            "调整所有可见显示器并显示悬浮亮度条",
+            "調整所有可見顯示器並顯示懸浮亮度條",
+        ),
+        sensor_poll_label: fixed("Poll", "轮询", "輪詢"),
+        mem_ui_label: fixed(
+            "UI (twinkle-tray-rs)",
+            "界面进程 (twinkle-tray-rs)",
+            "介面程序 (twinkle-tray-rs)",
+        ),
+        mem_worker_label: fixed(
+            "Worker (tt-monitor)",
+            "监控进程 (tt-monitor)",
+            "監控程序 (tt-monitor)",
+        ),
+        mem_total_label: fixed("Total", "合计", "合計"),
+        mem_ws_unit: fixed("WS", "工作集", "工作集"),
+        mem_private_unit: fixed("priv", "专用", "專用"),
+        worker_mock_label: fixed("fallback", "模拟回退", "模擬回退"),
+        worker_connecting_label: fixed("offline", "离线", "離線"),
     }
 }
 
 fn build_tray_labels(catalog: &Catalog) -> TrayMenuLabels {
-    let pick = |key: &str, fallback: &str| -> String {
+    let is_zh = catalog.code().starts_with("zh");
+    let pick = |key: &str, en: &str, zh: &str| -> String {
         let s = catalog.t(key);
-        if s.is_empty() {
-            fallback.to_string()
-        } else {
+        if !s.is_empty() {
             s.to_string()
+        } else if is_zh {
+            zh.to_string()
+        } else {
+            en.to_string()
         }
     };
     TrayMenuLabels {
-        show_panel: "Show Brightness Panel".to_string(),
-        hide_panel: "Hide Brightness Panel".to_string(),
-        refresh: pick("GENERIC_REFRESH", "Refresh Monitors"),
-        sleep_monitors: pick("GENERIC_TURN_OFF_DISPLAYS", "Turn Off Displays"),
-        settings: pick("SETTINGS_TITLE", "Settings..."),
-        quit: pick("GENERIC_QUIT", "Quit Twinkle Tray"),
+        show_panel: if is_zh {
+            "显示亮度面板".to_string()
+        } else {
+            "Show Brightness Panel".to_string()
+        },
+        hide_panel: if is_zh {
+            "隐藏亮度面板".to_string()
+        } else {
+            "Hide Brightness Panel".to_string()
+        },
+        refresh: pick("GENERIC_REFRESH", "Refresh Monitors", "刷新显示器"),
+        sleep_monitors: pick(
+            "GENERIC_TURN_OFF_DISPLAYS",
+            "Turn Off Displays",
+            "关闭显示器",
+        ),
+        settings: pick("SETTINGS_TITLE", "Settings...", "设置..."),
+        quit: pick("GENERIC_QUIT", "Quit Twinkle Tray", "退出 Twinkle Tray"),
     }
 }
 
@@ -2086,11 +2202,14 @@ unsafe fn register_class(
     name: PCWSTR,
     wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
 ) -> windows::core::Result<()> {
+    let app_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance,
+        hIcon: app_icon,
+        hIconSm: app_icon,
         hCursor: LoadCursorW(None, IDC_ARROW)?,
         lpszClassName: name,
         ..Default::default()

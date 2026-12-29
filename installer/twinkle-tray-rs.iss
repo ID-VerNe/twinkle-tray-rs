@@ -35,6 +35,7 @@ CloseApplications=yes
 RestartApplications=yes
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExeName}
+SetupIconFile=..\assets\app.ico
 VersionInfoVersion={#WinVersion}
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} installer
