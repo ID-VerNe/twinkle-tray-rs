@@ -1584,7 +1584,11 @@ mod tests {
             .map(|(_, n)| n)
             .expect("intro description node");
         assert_eq!(desc.role(), Role::Label);
-        assert_eq!(desc.label(), Some(strings.intro_instructions.as_ref()));
+        let expected_desc = format!(
+            "{} {}",
+            strings.intro_instructions, strings.intro_diagram_caption
+        );
+        assert_eq!(desc.label(), Some(expected_desc.as_str()));
 
         let open_id = intro_hit_node_id(IntroHit::OpenPanel);
         let dismiss_id = intro_hit_node_id(IntroHit::Dismiss);
