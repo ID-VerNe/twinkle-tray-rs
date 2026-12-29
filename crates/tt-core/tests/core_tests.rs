@@ -5,13 +5,13 @@ use tt_core::{
     apply_linked_delta, apply_linked_delta_with_settings, apply_set_all, average_tray_brightness,
     clamp_percent, clamp_software_brightness, decode_json_line, encode_json_line,
     format_tray_tooltip, get_calibrated_value, get_feature_maximum, get_feature_raw_range,
-    get_volume_maximum, lerp_step, load_settings, percent_to_raw, percent_to_sdr_nits,
-    raw_to_percent, raw_to_percent_range, remap_from_hardware, remap_to_hardware,
-    resolve_calibration_points, resolve_remap, save_settings, scale_feature, scale_volume,
-    sdr_nits_to_percent, set_monitor_remap, split_extended_minimum, unscale_feature,
+    get_volume_maximum, is_vcp_code_allowed, lerp_step, load_settings, percent_to_raw,
+    percent_to_sdr_nits, raw_to_percent, raw_to_percent_range, remap_from_hardware,
+    remap_to_hardware, resolve_calibration_points, resolve_remap, save_settings, scale_feature,
+    scale_volume, sdr_nits_to_percent, set_monitor_remap, split_extended_minimum, unscale_feature,
     unscale_volume, uses_gamma_slider, AdjustmentTimeRule, AppSettings, BackdropMode, DdcSentinel,
     Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType, OverlayStyle, Request, Response,
-    StoragePaths, ThemeMode, TransactionalFileSaver,
+    StoragePaths, ThemeMode, TransactionalFileSaver, DEFAULT_ALLOWED_VCP_CODES,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -162,6 +162,8 @@ fn settings_defaults_roundtrip_and_compat() {
     assert_eq!(defaults.suncalc_lon, 0.0);
     assert!(!defaults.udp_enabled);
     assert_eq!(defaults.udp_port, 14715);
+    assert_eq!(defaults.udp_auth_token, None);
+    assert!(!defaults.allow_arbitrary_vcp);
     assert_eq!(defaults.sleep_action, "ps");
     assert_eq!(defaults.ddc_power_off_value, 5);
     assert!(defaults.enable_contrast);
@@ -206,6 +208,8 @@ fn settings_defaults_roundtrip_and_compat() {
         override_taskbar_gap: Some(12),
         udp_enabled: true,
         udp_port: 14720,
+        udp_auth_token: Some("secret-token-123".to_string()),
+        allow_arbitrary_vcp: true,
         ..AppSettings::default()
     };
     save_settings(&path, &custom).unwrap();
@@ -221,8 +225,35 @@ fn settings_defaults_roundtrip_and_compat() {
     assert_eq!(partial.language, "system");
     assert!(partial.enable_volume);
     assert_eq!(partial.overlay_style, OverlayStyle::Win11);
+    assert_eq!(partial.udp_auth_token, None);
+    assert!(!partial.allow_arbitrary_vcp);
 
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn vcp_allowlist_blocks_disruptive_codes_by_default() {
+    assert_eq!(DEFAULT_ALLOWED_VCP_CODES, &[0x10, 0x12, 0x60, 0x62, 0x8D]);
+
+    for &code in DEFAULT_ALLOWED_VCP_CODES {
+        assert!(
+            is_vcp_code_allowed(code, false),
+            "expected VCP code 0x{code:02X} to be allowlisted"
+        );
+        assert!(is_vcp_code_allowed(code, true));
+    }
+
+    // Disruptive / arbitrary VCP codes (factory reset 0x04, power mode 0xD6, etc.)
+    for code in [0x04u8, 0x05, 0x06, 0x08, 0xD6, 0xFF] {
+        assert!(
+            !is_vcp_code_allowed(code, false),
+            "expected VCP code 0x{code:02X} to be blocked by default"
+        );
+        assert!(
+            is_vcp_code_allowed(code, true),
+            "expected VCP code 0x{code:02X} to be allowed when allow_arbitrary_vcp is true"
+        );
+    }
 }
 
 #[test]

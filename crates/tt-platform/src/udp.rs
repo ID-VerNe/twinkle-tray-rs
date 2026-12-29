@@ -1,26 +1,25 @@
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use serde_json::Value;
 
-use crate::pipe::{parse_pipe_line, PipeRequest};
+use crate::pipe::{dispatch_ipc_line, PipeRequest};
 use crate::PlatformError;
 
 /// Default UDP port matching original Twinkle Tray remote control (`src/Utils.js`).
 pub const DEFAULT_UDP_PORT: u16 = 14715;
 
 const MAX_DATAGRAM_BYTES: usize = 16 * 1024;
+const MAX_TOKEN_BYTES: usize = 512;
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
-const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Lightweight blocking UDP command server running on a dedicated `std::thread`.
 ///
-/// Reuses `parse_pipe_line` and `PipeRequest` so the UI thread can share a
+/// Reuses `dispatch_ipc_line` and `PipeRequest` so the UI thread can share a
 /// single command dispatcher across named pipe and UDP transports.
 pub struct UdpCommandServer {
     local_addr: SocketAddr,
@@ -34,8 +33,17 @@ impl UdpCommandServer {
         wakeup_hwnd: isize,
         wakeup_msg: u32,
     ) -> Result<(Self, mpsc::Receiver<PipeRequest>), PlatformError> {
+        Self::start_default_with_token(port, wakeup_hwnd, wakeup_msg, None)
+    }
+
+    pub fn start_default_with_token(
+        port: u16,
+        wakeup_hwnd: isize,
+        wakeup_msg: u32,
+        auth_token: Option<String>,
+    ) -> Result<(Self, mpsc::Receiver<PipeRequest>), PlatformError> {
         let addr = format!("127.0.0.1:{port}");
-        Self::start(&addr, wakeup_hwnd, wakeup_msg)
+        Self::start_with_options(&addr, wakeup_hwnd, wakeup_msg, auth_token, false)
     }
 
     pub fn start(
@@ -43,7 +51,18 @@ impl UdpCommandServer {
         wakeup_hwnd: isize,
         wakeup_msg: u32,
     ) -> Result<(Self, mpsc::Receiver<PipeRequest>), PlatformError> {
-        let socket = UdpSocket::bind(bind_addr)
+        Self::start_with_options(bind_addr, wakeup_hwnd, wakeup_msg, None, false)
+    }
+
+    pub fn start_with_options(
+        bind_addr: &str,
+        wakeup_hwnd: isize,
+        wakeup_msg: u32,
+        auth_token: Option<String>,
+        allow_non_loopback: bool,
+    ) -> Result<(Self, mpsc::Receiver<PipeRequest>), PlatformError> {
+        let resolved = resolve_bind_addr(bind_addr, allow_non_loopback)?;
+        let socket = UdpSocket::bind(resolved)
             .map_err(|e| PlatformError::InvalidArgument(format!("udp bind {bind_addr}: {e}")))?;
         socket
             .set_read_timeout(Some(READ_TIMEOUT))
@@ -52,6 +71,21 @@ impl UdpCommandServer {
             .local_addr()
             .map_err(|e| PlatformError::InvalidArgument(format!("udp local_addr: {e}")))?;
 
+        if !allow_non_loopback && !local_addr.ip().is_loopback() {
+            return Err(PlatformError::InvalidArgument(format!(
+                "udp bind address must be loopback: {local_addr}"
+            )));
+        }
+
+        let normalized_token = auth_token.and_then(|t| {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+
         let (tx, rx) = mpsc::channel::<PipeRequest>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -59,7 +93,14 @@ impl UdpCommandServer {
         let join = thread::Builder::new()
             .name("tt-udp-server".to_string())
             .spawn(move || {
-                run_udp_loop(socket, wakeup_hwnd, wakeup_msg, stop_bg, tx);
+                run_udp_loop(
+                    socket,
+                    wakeup_hwnd,
+                    wakeup_msg,
+                    normalized_token,
+                    stop_bg,
+                    tx,
+                );
             })
             .map_err(|e| PlatformError::InvalidArgument(format!("spawn udp thread: {e}")))?;
 
@@ -83,7 +124,12 @@ impl UdpCommandServer {
             return;
         }
         // Wake recv_from immediately with a 1-byte loopback datagram.
-        if let Ok(wake) = UdpSocket::bind("127.0.0.1:0") {
+        let wake_bind = if self.local_addr.is_ipv6() {
+            "[::1]:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        if let Ok(wake) = UdpSocket::bind(wake_bind) {
             let _ = wake.send_to(&[0u8], self.local_addr);
         }
         if let Some(handle) = self.handle.take() {
@@ -98,10 +144,84 @@ impl Drop for UdpCommandServer {
     }
 }
 
+fn resolve_bind_addr(
+    bind_addr: &str,
+    allow_non_loopback: bool,
+) -> Result<SocketAddr, PlatformError> {
+    let mut addrs = bind_addr.to_socket_addrs().map_err(|e| {
+        PlatformError::InvalidArgument(format!("invalid udp bind {bind_addr}: {e}"))
+    })?;
+    let addr = addrs.next().ok_or_else(|| {
+        PlatformError::InvalidArgument(format!("udp bind resolved to no addresses: {bind_addr}"))
+    })?;
+    if !allow_non_loopback && !addr.ip().is_loopback() {
+        return Err(PlatformError::InvalidArgument(format!(
+            "udp bind address must be loopback: {bind_addr}"
+        )));
+    }
+    Ok(addr)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = 0u8;
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0 && a.len() == b.len()
+}
+
+/// Validates the optional UDP authentication token and strips the token prefix
+/// when using the text `token=<secret> <command>` format.
+///
+/// Supported authenticated formats:
+/// - Text: `token=<secret> <command>` (whitespace-separated)
+/// - JSON: `{"token":"<secret>", ...}`
+fn authenticate_datagram(raw: &str, expected_token: Option<&str>) -> Option<String> {
+    let Some(expected) = expected_token else {
+        return Some(raw.to_string());
+    };
+
+    if raw.starts_with('{') {
+        let val: Value = serde_json::from_str(raw).ok()?;
+        let provided = val.get("token").and_then(Value::as_str)?;
+        if provided.len() > MAX_TOKEN_BYTES {
+            return None;
+        }
+        if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            return Some(raw.to_string());
+        }
+        return None;
+    }
+
+    let prefix = b"token=";
+    let head = raw.as_bytes().get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let after_prefix = &raw[prefix.len()..];
+    let split_idx = after_prefix.find(char::is_whitespace)?;
+    let provided = &after_prefix[..split_idx];
+    if provided.is_empty() || provided.len() > MAX_TOKEN_BYTES {
+        return None;
+    }
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return None;
+    }
+    let command = after_prefix[split_idx..].trim();
+    if command.is_empty() {
+        return None;
+    }
+    Some(command.to_string())
+}
+
 fn run_udp_loop(
     socket: UdpSocket,
     wakeup_hwnd: isize,
     wakeup_msg: u32,
+    auth_token: Option<String>,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<PipeRequest>,
 ) {
@@ -134,33 +254,13 @@ fn run_udp_loop(
             continue;
         }
 
-        let reply_text = if let Some(args) = parse_pipe_line(&raw) {
-            let (reply_tx, reply_rx) = mpsc::sync_channel::<String>(1);
-            if tx
-                .send(PipeRequest {
-                    args,
-                    raw,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                break;
-            }
-            if wakeup_hwnd != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(wakeup_hwnd as *mut _),
-                        wakeup_msg,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-            reply_rx
-                .recv_timeout(REPLY_TIMEOUT)
-                .unwrap_or_else(|_| r#"{"error":"timeout"}"#.to_string())
-        } else {
-            r#"{"error":"invalid command"}"#.to_string()
+        let Some(command_line) = authenticate_datagram(&raw, auth_token.as_deref()) else {
+            let _ = socket.send_to(br#"{"error":"unauthorized"}"#, peer);
+            continue;
+        };
+
+        let Some(reply_text) = dispatch_ipc_line(command_line, wakeup_hwnd, wakeup_msg, &tx) else {
+            break;
         };
 
         let _ = socket.send_to(reply_text.as_bytes(), peer);

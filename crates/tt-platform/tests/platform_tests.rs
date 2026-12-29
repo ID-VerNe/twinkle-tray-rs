@@ -346,3 +346,183 @@ fn udp_command_server_roundtrip_and_clean_shutdown() {
 
     server.shutdown();
 }
+
+#[test]
+fn cli_and_pipe_parsers_handle_multibyte_utf8_boundaries_without_panicking() {
+    // Multi-byte UTF-8 characters and U+FFFD straddling prefix byte lengths 6, 8, 9, 12, 13, 14, 17.
+    let payloads = [
+        "-----😀",
+        "-------😀",
+        "--------😀",
+        "-----------😀",
+        "------------😀",
+        "-------------😀",
+        "----------------😀",
+        "--Set\u{FFFD}50",
+        "--Theme\u{FFFD}dark",
+        "--Offset\u{FFFD}10",
+        "--MonitorID\u{FFFD}1",
+        "--MonitorNum\u{FFFD}1",
+        "--Preview-Tab\u{FFFD}x",
+        "--Render-Preview\u{FFFD}x",
+        "日本語テスト文字列テスト",
+        "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}",
+    ];
+
+    for payload in payloads {
+        let _ = parse_args([payload]);
+        let _ = parse_pipe_line(payload);
+    }
+
+    // Non-ASCII values after valid ASCII prefixes must still slice cleanly.
+    let args = parse_args(["--MonitorID=\"日本語\"", "--Set=42"]);
+    assert_eq!(args.monitor_id.as_deref(), Some("日本語"));
+    assert_eq!(args.brightness, Some(BrightnessOp::Set(42)));
+}
+
+#[test]
+fn named_pipe_server_rejects_duplicate_instance_while_running() {
+    let pipe_name = format!(r"\\.\pipe\twinkle-tray-rs-dup-{}", std::process::id());
+    let (mut first, _rx) = NamedPipeServer::start(&pipe_name, 0, 0).expect("start first pipe");
+
+    let second = NamedPipeServer::start(&pipe_name, 0, 0);
+    assert!(
+        second.is_err(),
+        "second NamedPipeServer on the same pipe name must fail while first is running"
+    );
+
+    first.shutdown();
+}
+
+#[test]
+fn named_pipe_server_recovers_from_stalled_client_and_shuts_down_promptly() {
+    use std::fs::OpenOptions;
+    use std::time::{Duration, Instant};
+
+    let pipe_name = format!(r"\\.\pipe\twinkle-tray-rs-stall-{}", std::process::id());
+    let (mut server, rx) = NamedPipeServer::start(&pipe_name, 0, 0).expect("start pipe server");
+
+    // Open a stalled client handle without writing any bytes.
+    let _stalled = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe_name)
+        .expect("connect stalled client");
+
+    // A second client should succeed once the server's bounded read timeout expires.
+    let pipe_client_name = pipe_name.clone();
+    let client = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let Ok(resp) = send_pipe_command(&pipe_client_name, "--List") {
+                if !resp.is_empty() {
+                    return resp;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("second client could not complete request after stalled client timeout");
+    });
+
+    let req = rx
+        .recv_timeout(Duration::from_secs(6))
+        .expect("receive request from second client");
+    assert!(req.args.list);
+    req.reply.send(r#"[{"num":1}]"#.to_string()).unwrap();
+
+    let resp = client.join().unwrap();
+    assert_eq!(resp, r#"[{"num":1}]"#);
+
+    // Connect another stalled client and verify shutdown completes promptly without hanging.
+    let _stalled2 = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe_name)
+        .expect("connect second stalled client");
+    std::thread::sleep(Duration::from_millis(50));
+
+    let shutdown_start = Instant::now();
+    server.shutdown();
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(1),
+        "shutdown should interrupt stalled client promptly"
+    );
+}
+
+#[test]
+fn udp_command_server_rejects_non_loopback_bind_by_default() {
+    let res = UdpCommandServer::start("0.0.0.0:0", 0, 0);
+    assert!(
+        res.is_err(),
+        "UdpCommandServer::start must reject non-loopback bind addresses by default"
+    );
+}
+
+#[test]
+fn udp_command_server_enforces_optional_auth_token() {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    let (mut server, rx) = UdpCommandServer::start_with_options(
+        "127.0.0.1:0",
+        0,
+        0,
+        Some("super-secret".to_string()),
+        false,
+    )
+    .expect("start authenticated udp server");
+    let addr = server.local_addr();
+
+    let client = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set timeout");
+    let mut buf = [0u8; 512];
+
+    // Missing token is rejected.
+    client.send_to(b"--List", addr).unwrap();
+    let (n, _) = client.recv_from(&mut buf).expect("recv unauthorized");
+    assert_eq!(&buf[..n], br#"{"error":"unauthorized"}"#);
+    assert!(rx.try_recv().is_err());
+
+    // Wrong token is rejected.
+    client.send_to(b"token=wrong-secret --List", addr).unwrap();
+    let (n, _) = client.recv_from(&mut buf).expect("recv wrong token");
+    assert_eq!(&buf[..n], br#"{"error":"unauthorized"}"#);
+    assert!(rx.try_recv().is_err());
+
+    // Oversized token header is rejected cleanly.
+    let huge = format!("token={} --List", "a".repeat(1024));
+    client.send_to(huge.as_bytes(), addr).unwrap();
+    let (n, _) = client.recv_from(&mut buf).expect("recv oversized token");
+    assert_eq!(&buf[..n], br#"{"error":"unauthorized"}"#);
+    assert!(rx.try_recv().is_err());
+
+    // Valid text token succeeds.
+    client
+        .send_to(b"token=super-secret --All --Set=65", addr)
+        .unwrap();
+    let req = rx.recv_timeout(Duration::from_secs(2)).expect("recv auth");
+    assert!(req.args.all);
+    assert_eq!(req.args.brightness, Some(BrightnessOp::Set(65)));
+    req.reply.send("ok".to_string()).unwrap();
+    let (n, _) = client.recv_from(&mut buf).expect("recv ok");
+    assert_eq!(&buf[..n], b"ok");
+
+    // Valid JSON token succeeds.
+    client
+        .send_to(
+            br#"{"token":"super-secret","type":"list","data":false}"#,
+            addr,
+        )
+        .unwrap();
+    let req = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv json auth");
+    assert!(req.args.list);
+    req.reply.send("[]".to_string()).unwrap();
+    let (n, _) = client.recv_from(&mut buf).expect("recv json list");
+    assert_eq!(&buf[..n], b"[]");
+
+    server.shutdown();
+}

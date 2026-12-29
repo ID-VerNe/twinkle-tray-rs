@@ -139,6 +139,8 @@ pub struct AppSettings {
     pub suncalc_lon: f64,
     pub udp_enabled: bool,
     pub udp_port: u16,
+    pub udp_auth_token: Option<String>,
+    pub allow_arbitrary_vcp: bool,
     pub sleep_action: String,
     pub ddc_power_off_value: u8,
     pub enable_contrast: bool,
@@ -190,6 +192,8 @@ impl Default for AppSettings {
             suncalc_lon: 0.0,
             udp_enabled: false,
             udp_port: 14715,
+            udp_auth_token: None,
+            allow_arbitrary_vcp: false,
             sleep_action: "ps".to_string(),
             ddc_power_off_value: 5,
             enable_contrast: true,
@@ -233,4 +237,18 @@ pub fn load_settings_or_default() -> AppSettings {
 /// Saves settings atomically as pretty JSON using `TransactionalFileSaver`.
 pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
     TransactionalFileSaver::write_object(path, settings)
+}
+
+/// Default allowlist of benign DDC/CI VCP codes permitted over IPC/CLI when
+/// `AppSettings::allow_arbitrary_vcp` is `false`:
+/// - `0x10`: Luminance (brightness)
+/// - `0x12`: Contrast
+/// - `0x60`: Input Source
+/// - `0x62`: Audio Speaker Volume
+/// - `0x8D`: Audio Mute
+pub const DEFAULT_ALLOWED_VCP_CODES: &[u8] = &[0x10, 0x12, 0x60, 0x62, 0x8D];
+
+/// Returns `true` if `code` is permitted to be written via `SetVCPFeature`.
+pub fn is_vcp_code_allowed(code: u8, allow_arbitrary_vcp: bool) -> bool {
+    allow_arbitrary_vcp || DEFAULT_ALLOWED_VCP_CODES.contains(&code)
 }

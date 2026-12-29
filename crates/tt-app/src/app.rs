@@ -13,10 +13,11 @@ use tt_automation::power::{decode_power_broadcast, PowerEvent, PowerNotification
 use tt_automation::scheduler::{AdjustmentEvent, SchedulerConfig, TimeScheduler};
 use tt_core::{
     apply_linked_delta_with_settings, average_tray_brightness, default_settings_path,
-    format_tray_tooltip, get_calibrated_value, load_settings_or_default, remap_from_hardware,
-    remap_to_hardware, resolve_calibration_points, resolve_remap, save_settings, set_monitor_remap,
-    split_extended_minimum, AdjustmentTimeRule, AppSettings, BackdropMode, HotkeyBinding,
-    MonitorInfo, OverlayStyle, StoragePaths, ThemeMode, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+    format_tray_tooltip, get_calibrated_value, is_vcp_code_allowed, load_settings_or_default,
+    remap_from_hardware, remap_to_hardware, resolve_calibration_points, resolve_remap,
+    save_settings, set_monitor_remap, split_extended_minimum, AdjustmentTimeRule, AppSettings,
+    BackdropMode, HotkeyBinding, MonitorInfo, OverlayStyle, StoragePaths, ThemeMode,
+    EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -903,10 +904,15 @@ impl AppState {
         }
 
         if let Some(vcp) = cli.vcp {
-            for idx in &targets {
-                if let Some(m) = self.monitors.get(*idx) {
-                    if let Some(ipc) = self.ipc.as_ref() {
-                        ipc.set_vcp_feature(m.id.clone(), vcp.code, vcp.value);
+            if is_vcp_code_allowed(vcp.code, self.settings.allow_arbitrary_vcp) {
+                for idx in &targets {
+                    if let Some(m) = self.monitors.get(*idx) {
+                        if m.disabled {
+                            continue;
+                        }
+                        if let Some(ipc) = self.ipc.as_ref() {
+                            ipc.set_vcp_feature(m.id.clone(), vcp.code, vcp.value);
+                        }
                     }
                 }
             }
@@ -1065,6 +1071,16 @@ impl AppState {
                 let json = serde_json::to_string(&self.monitors).unwrap_or_else(|_| "[]".into());
                 let _ = req.reply.try_send(json);
                 continue;
+            }
+            if let Some(vcp) = req.args.vcp {
+                if !is_vcp_code_allowed(vcp.code, self.settings.allow_arbitrary_vcp) {
+                    let err_json = format!(
+                        r#"{{"error":"vcp code 0x{:02X} is not allowed"}}"#,
+                        vcp.code
+                    );
+                    let _ = req.reply.try_send(err_json);
+                    continue;
+                }
             }
             actions.extend(self.apply_cli_command(&req.args));
             let _ = req.reply.try_send("ok".into());
@@ -2138,10 +2154,11 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 s.pipe_rx = Some(rx);
             }
             if opts.udp_mode || s.settings.udp_enabled {
-                if let Ok((udp, rx)) = UdpCommandServer::start_default(
+                if let Ok((udp, rx)) = UdpCommandServer::start_default_with_token(
                     s.settings.udp_port,
                     panel_hwnd.0 as isize,
                     WM_APP_UDP,
+                    s.settings.udp_auth_token.clone(),
                 ) {
                     s.udp_server = Some(udp);
                     s.udp_rx = Some(rx);
