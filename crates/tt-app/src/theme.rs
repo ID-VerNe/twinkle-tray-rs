@@ -6,11 +6,19 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
+use windows::Win32::Graphics::Gdi::{
+    GetSysColor, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
+    COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
     REG_DWORD, REG_SZ,
 };
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW, HIGHCONTRASTW_FLAGS};
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
 
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
@@ -26,6 +34,7 @@ pub struct AccentVariants {
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub is_dark: bool,
+    pub is_high_contrast: bool,
     pub window_bg_solid: D2D1_COLOR_F,
     pub window_bg_backdrop: D2D1_COLOR_F,
     pub footer_bg_solid: D2D1_COLOR_F,
@@ -52,6 +61,7 @@ pub struct Palette {
     pub accent_hover: D2D1_COLOR_F,
     pub accent_text: D2D1_COLOR_F,
     pub accent_subtle_bg: D2D1_COLOR_F,
+    pub on_accent_fg: D2D1_COLOR_F,
     pub status_ok: D2D1_COLOR_F,
     pub status_warn: D2D1_COLOR_F,
     pub status_err: D2D1_COLOR_F,
@@ -157,16 +167,295 @@ pub fn read_windows_accent_color() -> (u8, u8, u8) {
     (0x00, 0x78, 0xD7)
 }
 
+pub const TEXT_SCALE_MIN: f32 = 1.0;
+pub const TEXT_SCALE_MAX: f32 = 2.25;
+
+/// Converts a raw registry `TextScaleFactor` percentage (100–225) to a clamped multiplier `[1.0, 2.25]`.
+pub fn clamp_text_scale_factor(raw_percent: Option<u32>) -> f32 {
+    match raw_percent {
+        Some(pct) => (pct as f32 / 100.0).clamp(TEXT_SCALE_MIN, TEXT_SCALE_MAX),
+        None => TEXT_SCALE_MIN,
+    }
+}
+
+/// Reads Windows "Make text bigger" scale factor from `HKCU\Software\Microsoft\Accessibility\TextScaleFactor`.
+pub fn read_text_scale_factor() -> f32 {
+    clamp_text_scale_factor(read_reg_dword(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\Accessibility"),
+        w!("TextScaleFactor"),
+    ))
+}
+
+#[inline]
+pub fn srgb_channel_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.2 relative luminance for an opaque sRGB color.
+#[inline]
+pub fn relative_luminance(c: D2D1_COLOR_F) -> f32 {
+    0.2126 * srgb_channel_to_linear(c.r)
+        + 0.7152 * srgb_channel_to_linear(c.g)
+        + 0.0722 * srgb_channel_to_linear(c.b)
+}
+
+/// Alpha-composites `fg` over an opaque `bg` in sRGB space.
+#[inline]
+pub fn composite_over(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let a = fg.a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    D2D1_COLOR_F {
+        r: (fg.r * a + bg.r * inv).clamp(0.0, 1.0),
+        g: (fg.g * a + bg.g * inv).clamp(0.0, 1.0),
+        b: (fg.b * a + bg.b * inv).clamp(0.0, 1.0),
+        a: 1.0,
+    }
+}
+
+/// WCAG 2.2 contrast ratio between `fg` (composited over `bg` when translucent) and opaque `bg`.
+#[inline]
+pub fn contrast_ratio(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F) -> f32 {
+    let fg_eff = if fg.a < 0.999 {
+        composite_over(fg, bg)
+    } else {
+        fg
+    };
+    let l1 = relative_luminance(fg_eff);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks `#FFFFFF` or `#141414`, whichever achieves higher WCAG contrast over `bg`.
+#[inline]
+pub fn best_on_accent_fg(bg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let white = rgb(0xFF, 0xFF, 0xFF);
+    let dark = rgb(0x14, 0x14, 0x14);
+    if contrast_ratio(white, bg) >= contrast_ratio(dark, bg) {
+        white
+    } else {
+        dark
+    }
+}
+
+fn solve_hsl_lightness_for_contrast(
+    h: f32,
+    s: f32,
+    start_l: f32,
+    search_lighter: bool,
+    backgrounds: &[D2D1_COLOR_F],
+    min_ratio: f32,
+    require_on_accent_text: bool,
+) -> D2D1_COLOR_F {
+    let meets = |l: f32| -> bool {
+        let col = hsl_to_color(h, s, l);
+        let bg_ok = backgrounds
+            .iter()
+            .all(|&bg| contrast_ratio(col, bg) >= min_ratio);
+        if !bg_ok {
+            return false;
+        }
+        if require_on_accent_text {
+            let fg = best_on_accent_fg(col);
+            contrast_ratio(fg, col) >= 4.5
+        } else {
+            true
+        }
+    };
+
+    if meets(start_l) {
+        return hsl_to_color(h, s, start_l);
+    }
+
+    if search_lighter {
+        let mut lo = start_l;
+        let mut hi = 1.0f32;
+        if !meets(hi) {
+            return rgb(0xFF, 0xFF, 0xFF);
+        }
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            if meets(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hsl_to_color(h, s, hi)
+    } else {
+        let mut lo = 0.0f32;
+        let mut hi = start_l;
+        if !meets(lo) {
+            return rgb(0x00, 0x00, 0x00);
+        }
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            if meets(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hsl_to_color(h, s, lo)
+    }
+}
+
+/// Returns true when Windows High Contrast mode (`SPI_GETHIGHCONTRAST`) is currently active.
+pub fn is_high_contrast_active() -> bool {
+    unsafe {
+        let mut hc = HIGHCONTRASTW {
+            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            dwFlags: HIGHCONTRASTW_FLAGS(0),
+            lpszDefaultScheme: windows::core::PWSTR::null(),
+        };
+        if SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some((&mut hc as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            (hc.dwFlags & HCF_HIGHCONTRASTON) != HIGHCONTRASTW_FLAGS(0)
+        } else {
+            false
+        }
+    }
+}
+
+#[inline]
+fn sys_color(index: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX) -> D2D1_COLOR_F {
+    let raw = unsafe { GetSysColor(index) };
+    let r = (raw & 0xFF) as u8;
+    let g = ((raw >> 8) & 0xFF) as u8;
+    let b = ((raw >> 16) & 0xFF) as u8;
+    rgb(r, g, b)
+}
+
+/// Builds an opaque `Palette` mapped directly from Windows `GetSysColor` High Contrast tokens.
+pub fn build_high_contrast_palette() -> Palette {
+    let window = sys_color(COLOR_WINDOW);
+    let window_text = sys_color(COLOR_WINDOWTEXT);
+    let highlight = sys_color(COLOR_HIGHLIGHT);
+    let highlight_text = sys_color(COLOR_HIGHLIGHTTEXT);
+    let btn_face = sys_color(COLOR_BTNFACE);
+    let btn_text = sys_color(COLOR_BTNTEXT);
+    let gray_text = sys_color(COLOR_GRAYTEXT);
+    let hotlight = sys_color(COLOR_HOTLIGHT);
+
+    let is_dark = relative_luminance(window) < 0.5;
+    let muted = if contrast_ratio(gray_text, window) >= 4.5 {
+        gray_text
+    } else {
+        window_text
+    };
+    let link = if contrast_ratio(hotlight, window) >= 4.5 {
+        hotlight
+    } else {
+        window_text
+    };
+
+    Palette {
+        is_dark,
+        is_high_contrast: true,
+        window_bg_solid: window,
+        window_bg_backdrop: window,
+        footer_bg_solid: window,
+        footer_bg_backdrop: window,
+        border_hairline: window_text,
+        divider: window_text,
+        text_primary: window_text,
+        text_secondary: window_text,
+        text_muted: muted,
+        track_bg: window_text,
+        thumb_border: window_text,
+        thumb_shadow: window,
+        button_bg: btn_face,
+        button_hover: highlight,
+        button_active_bg: highlight,
+        button_border: btn_text,
+        card_bg: window,
+        sidebar_bg_solid: window,
+        sidebar_bg_backdrop: window,
+        row_hover_bg: btn_face,
+        pill_bg: btn_face,
+        pill_border: btn_text,
+        accent_fill: highlight,
+        accent_hover: highlight,
+        accent_text: link,
+        accent_subtle_bg: btn_face,
+        on_accent_fg: highlight_text,
+        status_ok: window_text,
+        status_warn: link,
+        status_err: link,
+        danger_hover_bg: highlight,
+        badge_bg: btn_face,
+        tooltip_bg: window,
+        toggle_off_bg: btn_face,
+        toggle_off_border: btn_text,
+        overlay_bg: window,
+    }
+}
+
 pub fn compute_accent_variants(r: u8, g: u8, b: u8) -> AccentVariants {
     let (h, s, _l) = rgb_to_hsl(r, g, b);
-    // Keep muted system colors legible on Win11 Fluent sliders without losing the user's hue.
-    let s_vivid = s.clamp(0.55, 0.92);
+    // Preserve achromatic accents while keeping chromatic accents vivid enough on Fluent surfaces.
+    let s_vivid = if s < 0.05 { 0.0 } else { s.clamp(0.55, 0.92) };
+    let dark_win = rgb(0x24, 0x24, 0x24);
+    let dark_card = composite_over(rgba(0xFF, 0xFF, 0xFF, 0.045), dark_win);
+    let dark_sb = rgb(0x1E, 0x1E, 0x1E);
+    let light_win = rgb(0xF2, 0xF2, 0xF2);
+    let light_card = composite_over(rgba(0xFF, 0xFF, 0xFF, 0.58), light_win);
+    let light_sb = rgb(0xE8, 0xE8, 0xE8);
+
+    let light2 = solve_hsl_lightness_for_contrast(
+        h,
+        s_vivid,
+        0.68,
+        true,
+        &[dark_win, dark_card, dark_sb],
+        3.0,
+        true,
+    );
+    let dark1 = solve_hsl_lightness_for_contrast(
+        h,
+        s_vivid,
+        0.40,
+        false,
+        &[light_win, light_card, light_sb],
+        3.0,
+        true,
+    );
+    let light = solve_hsl_lightness_for_contrast(
+        h,
+        s_vivid,
+        0.58,
+        true,
+        &[dark_win, dark_card],
+        3.0,
+        false,
+    );
+    let medium = solve_hsl_lightness_for_contrast(
+        h,
+        s_vivid,
+        0.46,
+        false,
+        &[light_win, light_card],
+        3.0,
+        false,
+    );
     AccentVariants {
         base: rgb(r, g, b),
-        light: hsl_to_color(h, s_vivid, 0.56),
-        light2: hsl_to_color(h, s_vivid, 0.68),
-        medium: hsl_to_color(h, s_vivid, 0.48),
-        dark1: hsl_to_color(h, s_vivid, 0.40),
+        light,
+        light2,
+        medium,
+        dark1,
         dark: hsl_to_color(h, (s - 0.10).clamp(0.0, 1.0), 0.275),
     }
 }
@@ -174,37 +463,75 @@ pub fn compute_accent_variants(r: u8, g: u8, b: u8) -> AccentVariants {
 pub fn build_palette(is_dark: bool, _is_win11: bool, accent_rgb: (u8, u8, u8)) -> Palette {
     let accent = compute_accent_variants(accent_rgb.0, accent_rgb.1, accent_rgb.2);
     let (h, s, _) = rgb_to_hsl(accent_rgb.0, accent_rgb.1, accent_rgb.2);
-    let s_vivid = s.clamp(0.55, 0.92);
+    let s_vivid = if s < 0.05 { 0.0 } else { s.clamp(0.55, 0.92) };
     if is_dark {
+        let window_bg_solid = rgb(0x24, 0x24, 0x24);
+        let card_bg = rgba(0xFF, 0xFF, 0xFF, 0.045);
+        let card_bg_opaque = composite_over(card_bg, window_bg_solid);
+        let sidebar_bg_solid = rgb(0x1E, 0x1E, 0x1E);
+
+        let accent_fill = accent.light2;
+        let accent_subtle_bg = with_alpha(accent_fill, 0.18);
+        let subtle_on_win = composite_over(accent_subtle_bg, window_bg_solid);
+        let subtle_on_card = composite_over(accent_subtle_bg, card_bg_opaque);
+        let subtle_on_sb = composite_over(accent_subtle_bg, sidebar_bg_solid);
+        let accent_text = solve_hsl_lightness_for_contrast(
+            h,
+            s_vivid,
+            0.70,
+            true,
+            &[
+                window_bg_solid,
+                card_bg_opaque,
+                sidebar_bg_solid,
+                subtle_on_win,
+                subtle_on_card,
+                subtle_on_sb,
+            ],
+            4.5,
+            false,
+        );
+        let accent_hover = solve_hsl_lightness_for_contrast(
+            h,
+            s_vivid,
+            0.76,
+            true,
+            &[window_bg_solid, card_bg_opaque, sidebar_bg_solid],
+            3.0,
+            true,
+        );
+        let on_accent_fg = best_on_accent_fg(accent_fill);
+
         Palette {
             is_dark: true,
-            // Win11 Dark tokens from spec: tray bg #242424, mica base #2f2f2f, titlebar rgba(0,0,0,0.18)
-            window_bg_solid: rgb(0x24, 0x24, 0x24),
+            is_high_contrast: false,
+            window_bg_solid,
             window_bg_backdrop: rgba(0x24, 0x24, 0x24, 0.72),
             footer_bg_solid: rgb(0x1E, 0x1E, 0x1E),
             footer_bg_backdrop: rgba(0x00, 0x00, 0x00, 0.22),
-            border_hairline: rgba(0xC5, 0xC5, 0xC5, 0.16), // #c5c5c528
+            border_hairline: rgba(0xC5, 0xC5, 0xC5, 0.16),
             divider: rgba(0xFF, 0xFF, 0xFF, 0.08),
             text_primary: rgb(0xFF, 0xFF, 0xFF),
-            text_secondary: rgba(0xFF, 0xFF, 0xFF, 0.78),
-            text_muted: rgba(0xFF, 0xFF, 0xFF, 0.56),
+            text_secondary: rgba(0xFF, 0xFF, 0xFF, 0.80),
+            text_muted: rgba(0xFF, 0xFF, 0xFF, 0.68),
             track_bg: rgb(0x9B, 0x9B, 0x9B),
-            thumb_border: rgb(0x41, 0x41, 0x41),
+            thumb_border: rgb(0x8E, 0x8E, 0x8E),
             thumb_shadow: rgba(0x00, 0x00, 0x00, 0.60),
             button_bg: rgba(0x8A, 0x8A, 0x8A, 0.17),
             button_hover: rgba(0xFF, 0xFF, 0xFF, 0.09),
-            button_active_bg: with_alpha(accent.light2, 0.20),
-            button_border: rgba(0x97, 0x97, 0x97, 0.18),
-            card_bg: rgba(0xFF, 0xFF, 0xFF, 0.045),
-            sidebar_bg_solid: rgb(0x1E, 0x1E, 0x1E),
+            button_active_bg: with_alpha(accent_fill, 0.20),
+            button_border: rgba(0xFF, 0xFF, 0xFF, 0.45),
+            card_bg,
+            sidebar_bg_solid,
             sidebar_bg_backdrop: rgba(0x00, 0x00, 0x00, 0.20),
             row_hover_bg: rgba(0xFF, 0xFF, 0xFF, 0.055),
             pill_bg: rgba(0xFF, 0xFF, 0xFF, 0.06),
-            pill_border: rgba(0xFF, 0xFF, 0xFF, 0.14),
-            accent_fill: accent.light2,
-            accent_hover: hsl_to_color(h, s_vivid, 0.76),
-            accent_text: accent.light2,
-            accent_subtle_bg: with_alpha(accent.light2, 0.18),
+            pill_border: rgba(0xFF, 0xFF, 0xFF, 0.45),
+            accent_fill,
+            accent_hover,
+            accent_text,
+            accent_subtle_bg,
+            on_accent_fg,
             status_ok: rgb(0x6C, 0xCB, 0x5F),
             status_warn: rgb(0xFC, 0xE1, 0x00),
             status_err: rgb(0xFF, 0x99, 0xA4),
@@ -212,47 +539,85 @@ pub fn build_palette(is_dark: bool, _is_win11: bool, accent_rgb: (u8, u8, u8)) -
             badge_bg: rgba(0xFF, 0xFF, 0xFF, 0.09),
             tooltip_bg: rgba(0x2B, 0x2B, 0x2B, 0.96),
             toggle_off_bg: rgba(0xFF, 0xFF, 0xFF, 0.06),
-            toggle_off_border: rgba(0xFF, 0xFF, 0xFF, 0.45),
+            toggle_off_border: rgba(0xFF, 0xFF, 0xFF, 0.56),
             overlay_bg: rgba(0x20, 0x20, 0x20, 0.94),
         }
     } else {
+        let window_bg_solid = rgb(0xF2, 0xF2, 0xF2);
+        let card_bg = rgba(0xFF, 0xFF, 0xFF, 0.58);
+        let card_bg_opaque = composite_over(card_bg, window_bg_solid);
+        let sidebar_bg_solid = rgb(0xE8, 0xE8, 0xE8);
+
+        let accent_fill = accent.dark1;
+        let accent_subtle_bg = with_alpha(accent_fill, 0.14);
+        let subtle_on_win = composite_over(accent_subtle_bg, window_bg_solid);
+        let subtle_on_card = composite_over(accent_subtle_bg, card_bg_opaque);
+        let subtle_on_sb = composite_over(accent_subtle_bg, sidebar_bg_solid);
+        let accent_text = solve_hsl_lightness_for_contrast(
+            h,
+            s_vivid,
+            0.38,
+            false,
+            &[
+                window_bg_solid,
+                card_bg_opaque,
+                sidebar_bg_solid,
+                subtle_on_win,
+                subtle_on_card,
+                subtle_on_sb,
+            ],
+            4.5,
+            false,
+        );
+        let accent_hover = solve_hsl_lightness_for_contrast(
+            h,
+            s_vivid,
+            0.44,
+            false,
+            &[window_bg_solid, card_bg_opaque, sidebar_bg_solid],
+            3.0,
+            true,
+        );
+        let on_accent_fg = best_on_accent_fg(accent_fill);
+
         Palette {
             is_dark: false,
-            // Win11 Light tokens from spec: tray bg #f2f2f2, titlebar #eeeeee, track #868686, thumb border #ffffff
-            window_bg_solid: rgb(0xF2, 0xF2, 0xF2),
+            is_high_contrast: false,
+            window_bg_solid,
             window_bg_backdrop: rgba(0xF2, 0xF2, 0xF2, 0.76),
             footer_bg_solid: rgb(0xE9, 0xE9, 0xE9),
             footer_bg_backdrop: rgba(0x00, 0x00, 0x00, 0.04),
-            border_hairline: rgba(0x41, 0x41, 0x41, 0.22), // #41414144
+            border_hairline: rgba(0x41, 0x41, 0x41, 0.22),
             divider: rgba(0x00, 0x00, 0x00, 0.10),
             text_primary: rgb(0x1A, 0x1A, 0x1A),
-            text_secondary: rgba(0x00, 0x00, 0x00, 0.72),
-            text_muted: rgba(0x00, 0x00, 0x00, 0.52),
-            track_bg: rgb(0x86, 0x86, 0x86),
-            thumb_border: rgb(0xFF, 0xFF, 0xFF),
+            text_secondary: rgba(0x00, 0x00, 0x00, 0.74),
+            text_muted: rgba(0x00, 0x00, 0x00, 0.62),
+            track_bg: rgb(0x76, 0x76, 0x76),
+            thumb_border: rgb(0x6E, 0x6E, 0x6E),
             thumb_shadow: rgba(0x00, 0x00, 0x00, 0.35),
             button_bg: rgba(0xFF, 0xFF, 0xFF, 0.77),
             button_hover: rgba(0x00, 0x00, 0x00, 0.06),
-            button_active_bg: with_alpha(accent.dark1, 0.15),
-            button_border: rgba(0x5C, 0x5C, 0x5C, 0.17),
-            card_bg: rgba(0xFF, 0xFF, 0xFF, 0.58),
-            sidebar_bg_solid: rgb(0xE8, 0xE8, 0xE8),
+            button_active_bg: with_alpha(accent_fill, 0.15),
+            button_border: rgba(0x00, 0x00, 0x00, 0.48),
+            card_bg,
+            sidebar_bg_solid,
             sidebar_bg_backdrop: rgba(0x00, 0x00, 0x00, 0.045),
             row_hover_bg: rgba(0x00, 0x00, 0x00, 0.045),
             pill_bg: rgba(0xFF, 0xFF, 0xFF, 0.72),
-            pill_border: rgba(0x00, 0x00, 0x00, 0.12),
-            accent_fill: accent.dark1,
-            accent_hover: accent.medium,
-            accent_text: accent.dark1,
-            accent_subtle_bg: with_alpha(accent.dark1, 0.14),
+            pill_border: rgba(0x00, 0x00, 0x00, 0.48),
+            accent_fill,
+            accent_hover,
+            accent_text,
+            accent_subtle_bg,
+            on_accent_fg,
             status_ok: rgb(0x0F, 0x7B, 0x0F),
-            status_warn: rgb(0x9D, 0x5D, 0x00),
+            status_warn: rgb(0x8A, 0x4F, 0x00),
             status_err: rgb(0xC4, 0x2B, 0x1C),
             danger_hover_bg: rgba(0xC4, 0x2B, 0x1C, 0.16),
             badge_bg: rgba(0x00, 0x00, 0x00, 0.06),
             tooltip_bg: rgba(0xFF, 0xFF, 0xFF, 0.96),
             toggle_off_bg: rgba(0x00, 0x00, 0x00, 0.04),
-            toggle_off_border: rgba(0x00, 0x00, 0x00, 0.42),
+            toggle_off_border: rgba(0x00, 0x00, 0x00, 0.50),
             overlay_bg: rgba(0xF6, 0xF6, 0xF6, 0.96),
         }
     }
@@ -454,5 +819,119 @@ fn hsl_to_color(h: f32, s: f32, l: f32) -> D2D1_COLOR_F {
         g: g.clamp(0.0, 1.0),
         b: b.clamp(0.0, 1.0),
         a: 1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_scale_factor_clamps_missing_low_and_high_values() {
+        assert!((clamp_text_scale_factor(None) - 1.0).abs() < 1e-6);
+        assert!((clamp_text_scale_factor(Some(50)) - 1.0).abs() < 1e-6);
+        assert!((clamp_text_scale_factor(Some(100)) - 1.0).abs() < 1e-6);
+        assert!((clamp_text_scale_factor(Some(150)) - 1.5).abs() < 1e-6);
+        assert!((clamp_text_scale_factor(Some(200)) - 2.0).abs() < 1e-6);
+        assert!((clamp_text_scale_factor(Some(225)) - 2.25).abs() < 1e-6);
+        assert!((clamp_text_scale_factor(Some(350)) - 2.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wcag_contrast_solver_passes_extreme_accents_in_light_and_dark() {
+        let accents = [
+            (0xFF, 0xFF, 0x00), // #FFFF00
+            (0x00, 0xFF, 0xFF), // #00FFFF
+            (0xFF, 0x00, 0xFF), // #FF00FF
+            (0x10, 0x10, 0x10), // #101010
+            (0xF0, 0xF0, 0xF0), // #F0F0F0
+            (0x00, 0x78, 0xD7), // Default Windows blue
+        ];
+
+        for is_dark in [false, true] {
+            for accent in accents {
+                let p = build_palette(is_dark, true, accent);
+                let card_opaque = composite_over(p.card_bg, p.window_bg_solid);
+                let subtle_on_win = composite_over(p.accent_subtle_bg, p.window_bg_solid);
+                let subtle_on_card = composite_over(p.accent_subtle_bg, card_opaque);
+                let subtle_on_sb = composite_over(p.accent_subtle_bg, p.sidebar_bg_solid);
+
+                // Text contrast >= 4.5:1
+                for bg in [
+                    p.window_bg_solid,
+                    card_opaque,
+                    p.sidebar_bg_solid,
+                    subtle_on_win,
+                    subtle_on_card,
+                    subtle_on_sb,
+                ] {
+                    let ratio = contrast_ratio(p.accent_text, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "accent_text failed ({ratio:.2}:1) for is_dark={is_dark}, accent={accent:?}"
+                    );
+                }
+
+                // Active control label contrast >= 4.5:1
+                let on_accent = contrast_ratio(p.on_accent_fg, p.accent_fill);
+                assert!(
+                    on_accent >= 4.5,
+                    "on_accent_fg failed ({on_accent:.2}:1) for is_dark={is_dark}, accent={accent:?}"
+                );
+
+                // Non-text UI component contrast >= 3.0:1
+                for bg in [p.window_bg_solid, card_opaque, p.sidebar_bg_solid] {
+                    let fill_ratio = contrast_ratio(p.accent_fill, bg);
+                    assert!(
+                        fill_ratio >= 3.0,
+                        "accent_fill failed ({fill_ratio:.2}:1) for is_dark={is_dark}, accent={accent:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn base_tokens_meet_wcag_aa_in_light_and_dark() {
+        for is_dark in [false, true] {
+            let p = build_palette(is_dark, true, (0x00, 0x78, 0xD7));
+            let card_opaque = composite_over(p.card_bg, p.window_bg_solid);
+            let surfaces = [p.window_bg_solid, card_opaque, p.sidebar_bg_solid];
+
+            for bg in surfaces {
+                assert!(
+                    contrast_ratio(p.text_primary, bg) >= 4.5,
+                    "text_primary failed is_dark={is_dark}"
+                );
+                assert!(
+                    contrast_ratio(p.text_secondary, bg) >= 4.5,
+                    "text_secondary failed is_dark={is_dark}"
+                );
+                assert!(
+                    contrast_ratio(p.text_muted, bg) >= 4.5,
+                    "text_muted failed is_dark={is_dark}"
+                );
+                assert!(
+                    contrast_ratio(p.button_border, bg) >= 3.0,
+                    "button_border failed is_dark={is_dark}"
+                );
+                assert!(
+                    contrast_ratio(p.pill_border, bg) >= 3.0,
+                    "pill_border failed is_dark={is_dark}"
+                );
+                assert!(
+                    contrast_ratio(p.toggle_off_border, bg) >= 3.0,
+                    "toggle_off_border failed is_dark={is_dark}"
+                );
+                assert!(
+                    contrast_ratio(p.thumb_border, bg) >= 3.0,
+                    "thumb_border failed is_dark={is_dark}"
+                );
+                assert!(
+                    contrast_ratio(p.track_bg, bg) >= 3.0,
+                    "track_bg failed is_dark={is_dark}"
+                );
+            }
+        }
     }
 }

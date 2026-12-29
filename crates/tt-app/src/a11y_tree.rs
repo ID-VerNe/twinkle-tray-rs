@@ -705,6 +705,36 @@ fn describe_settings_hit(
         SettingsHit::DismissSettingsWarning => {
             (Role::Button, s.dismiss_label.to_string(), None, None)
         }
+        SettingsHit::LanguageSelector => {
+            let current = if settings.language.eq_ignore_ascii_case("system") {
+                s.language_system_label.as_ref()
+            } else {
+                tt_i18n::LANGUAGES
+                    .iter()
+                    .find(|l| l.code.eq_ignore_ascii_case(&settings.language))
+                    .map(|l| l.name)
+                    .unwrap_or(s.language_system_label.as_ref())
+            };
+            (
+                Role::Button,
+                format!("{}: {current}", s.language_label),
+                None,
+                None,
+            )
+        }
+        SettingsHit::LanguageOption(i) => {
+            let (label, selected) = if i == 0 {
+                (
+                    s.language_system_label.as_ref(),
+                    settings.language.eq_ignore_ascii_case("system"),
+                )
+            } else if let Some(lang) = tt_i18n::LANGUAGES.get(i - 1) {
+                (lang.name, settings.language.eq_ignore_ascii_case(lang.code))
+            } else {
+                (s.language_system_label.as_ref(), false)
+            };
+            (Role::ListBoxOption, label.to_string(), None, Some(selected))
+        }
         SettingsHit::ThemeSystem => (
             Role::Button,
             format!("{}: {}", s.theme_label, s.theme_system_label),
@@ -851,9 +881,9 @@ fn describe_settings_hit(
             (Role::Button, s.reset_settings_label.to_string(), None, None)
         }
         SettingsHit::ConfirmResetSettings => {
-            (Role::Button, "Confirm reset".to_string(), None, None)
+            (Role::Button, s.confirm_reset_label.to_string(), None, None)
         }
-        SettingsHit::CancelResetSettings => (Role::Button, "Cancel reset".to_string(), None, None),
+        SettingsHit::CancelResetSettings => (Role::Button, s.cancel_label.to_string(), None, None),
         SettingsHit::GenerateReport => (
             Role::Button,
             s.generate_report_label.to_string(),

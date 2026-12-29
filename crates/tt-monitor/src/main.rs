@@ -794,10 +794,12 @@ mod tests {
         assert_eq!(inputs[0].label, "DisplayPort-1");
         assert_eq!(inputs[1].label, "HDMI-1");
         assert_eq!(inputs[2].label, "HDMI-2");
-        assert_eq!(inputs[3].label, "0x1B");
+        assert_eq!(inputs[3].label, "USB-C");
         assert_eq!(input_code_label(0x01), "VGA-1");
         assert_eq!(input_code_label(0x03), "DVI-1");
         assert_eq!(input_code_label(0x10), "DisplayPort-2");
+        assert_eq!(input_code_label(0x1B), "USB-C");
+        assert_eq!(input_code_label(0x99), "Input 0x99");
     }
 
     #[test]

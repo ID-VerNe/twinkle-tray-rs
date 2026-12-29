@@ -830,7 +830,8 @@ pub fn input_code_label(code: u16) -> String {
         0x10 => "DisplayPort-2".to_string(),
         0x11 => "HDMI-1".to_string(),
         0x12 => "HDMI-2".to_string(),
-        _ => format!("0x{code:02X}"),
+        0x1B => "USB-C".to_string(),
+        _ => format!("Input 0x{code:02X}"),
     }
 }
 
