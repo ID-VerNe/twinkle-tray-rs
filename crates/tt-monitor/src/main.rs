@@ -1,10 +1,13 @@
 mod backend;
 #[cfg(windows)]
 mod win_display;
-#[cfg(windows)]
 mod wmi;
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 use backend::{MockBackend, MonitorBackend};
 use tt_core::{decode_json_line, encode_json_line, Request, Response};
@@ -35,9 +38,9 @@ fn parse_args() -> CliOptions {
     CliOptions { mode, mock }
 }
 
-fn build_backend(mock: bool) -> Box<dyn MonitorBackend> {
+fn build_backend(mock: bool) -> Arc<dyn MonitorBackend> {
     if mock {
-        return Box::new(MockBackend::new());
+        return Arc::new(MockBackend::new());
     }
     #[cfg(windows)]
     {
@@ -48,28 +51,30 @@ fn build_backend(mock: bool) -> Box<dyn MonitorBackend> {
                 prev.operation, prev.monitor_id
             );
         }
-        Box::new(wb)
+        Arc::new(wb)
     }
     #[cfg(not(windows))]
     {
-        Box::new(MockBackend::new())
+        Arc::new(MockBackend::new())
     }
 }
 
-fn write_response(out: &mut impl Write, resp: &Response) -> io::Result<()> {
+fn write_response_locked<W: Write>(out: &Mutex<W>, resp: &Response) -> io::Result<()> {
     let line = encode_json_line(resp).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    out.write_all(line.as_bytes())?;
-    out.flush()
+    let mut guard = out.lock().unwrap_or_else(|p| p.into_inner());
+    guard.write_all(line.as_bytes())?;
+    guard.flush()
 }
 
-fn err_resp(err: backend::BackendError) -> Response {
+fn err_resp(err: backend::BackendError, monitor_id: Option<String>) -> Response {
     Response::Error {
         code: err.code.to_string(),
         message: err.message,
+        monitor_id,
     }
 }
 
-fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, bool) {
+fn handle_request(backend: &dyn MonitorBackend, req: Request) -> (Response, bool) {
     match req {
         Request::Ping => (Response::Pong, false),
         Request::Enumerate {
@@ -78,7 +83,7 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
             Response::Monitors(backend.enumerate(include_capabilities)),
             false,
         ),
-        Request::RefreshAll => (Response::Monitors(backend.enumerate(true)), false),
+        Request::RefreshAll => (Response::Monitors(backend.refresh_all()), false),
         Request::SetBrightness { id, value } => match backend.set_brightness(&id, value) {
             Ok((val, raw)) => (
                 Response::BrightnessUpdated {
@@ -88,19 +93,19 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                 },
                 false,
             ),
-            Err(err) => (err_resp(err), false),
+            Err(err) => (err_resp(err, Some(id)), false),
         },
         Request::SetContrast { id, value } => match backend.set_contrast(&id, value) {
-            Ok((_, raw)) => (
+            Ok((_, raw, max)) => (
                 Response::FeatureUpdated {
                     id,
                     code: 0x12,
                     value: raw,
-                    max: 100,
+                    max,
                 },
                 false,
             ),
-            Err(err) => (err_resp(err), false),
+            Err(err) => (err_resp(err, Some(id)), false),
         },
         Request::SetVolume { id, value } => match backend.set_volume(&id, value) {
             Ok((_, raw, max)) => (
@@ -112,7 +117,7 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                 },
                 false,
             ),
-            Err(err) => (err_resp(err), false),
+            Err(err) => (err_resp(err, Some(id)), false),
         },
         Request::SetMute { id, muted } => match backend.set_mute(&id, muted) {
             Ok(raw) => (
@@ -124,7 +129,7 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                 },
                 false,
             ),
-            Err(err) => (err_resp(err), false),
+            Err(err) => (err_resp(err, Some(id)), false),
         },
         Request::SetInput { id, code } => match backend.set_input(&id, code) {
             Ok(raw) => (
@@ -136,7 +141,7 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                 },
                 false,
             ),
-            Err(err) => (err_resp(err), false),
+            Err(err) => (err_resp(err, Some(id)), false),
         },
         Request::SetPower { id, on } => match backend.set_power(&id, on) {
             Ok(raw) => (
@@ -148,7 +153,7 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                 },
                 false,
             ),
-            Err(err) => (err_resp(err), false),
+            Err(err) => (err_resp(err, Some(id)), false),
         },
         Request::SetSdrWhiteLevel { id, percent } => {
             match backend.set_sdr_white_level(&id, percent) {
@@ -160,7 +165,7 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                     },
                     false,
                 ),
-                Err(err) => (err_resp(err), false),
+                Err(err) => (err_resp(err, Some(id)), false),
             }
         }
         Request::SetGammaBrightness { id, percent } => {
@@ -173,7 +178,7 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                     },
                     false,
                 ),
-                Err(err) => (err_resp(err), false),
+                Err(err) => (err_resp(err, Some(id)), false),
             }
         }
         Request::GetVcpFeature { id, code } => match backend.get_vcp_feature(&id, code) {
@@ -186,7 +191,7 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                 },
                 false,
             ),
-            Err(err) => (err_resp(err), false),
+            Err(err) => (err_resp(err, Some(id)), false),
         },
         Request::SetVcpFeature { id, code, value } => {
             match backend.set_vcp_feature(&id, code, value) {
@@ -199,14 +204,14 @@ fn handle_request(backend: &mut dyn MonitorBackend, req: Request) -> (Response, 
                     },
                     false,
                 ),
-                Err(err) => (err_resp(err), false),
+                Err(err) => (err_resp(err, Some(id)), false),
             }
         }
         Request::Shutdown => (Response::Pong, true),
     }
 }
 
-fn run_probe(backend: &mut dyn MonitorBackend) -> io::Result<()> {
+fn run_probe(backend: &dyn MonitorBackend) -> io::Result<()> {
     let monitors = backend.enumerate(true);
     let json = serde_json::to_string_pretty(&monitors)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -249,13 +254,184 @@ fn run_probe(backend: &mut dyn MonitorBackend) -> io::Result<()> {
     stdout.flush()
 }
 
-fn run_worker(backend: &mut dyn MonitorBackend) -> io::Result<()> {
-    let stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ContinuousKind {
+    Brightness,
+    Contrast,
+    Volume,
+    SdrWhiteLevel,
+    GammaBrightness,
+}
 
-    write_response(&mut stdout, &Response::Ready)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownMode {
+    Drain,
+    Immediate,
+}
 
-    for line_res in stdin.lines() {
+#[derive(Default)]
+struct MonitorMailbox {
+    discrete: VecDeque<Request>,
+    latest_continuous: BTreeMap<ContinuousKind, Request>,
+    continuous_order: VecDeque<ContinuousKind>,
+    shutdown: Option<ShutdownMode>,
+}
+
+impl MonitorMailbox {
+    fn push(&mut self, req: Request) {
+        let kind = match &req {
+            Request::SetBrightness { .. } => Some(ContinuousKind::Brightness),
+            Request::SetContrast { .. } => Some(ContinuousKind::Contrast),
+            Request::SetVolume { .. } => Some(ContinuousKind::Volume),
+            Request::SetSdrWhiteLevel { .. } => Some(ContinuousKind::SdrWhiteLevel),
+            Request::SetGammaBrightness { .. } => Some(ContinuousKind::GammaBrightness),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            if !self.latest_continuous.contains_key(&k) {
+                self.continuous_order.push_back(k);
+            }
+            self.latest_continuous.insert(k, req);
+        } else {
+            self.discrete.push_back(req);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Request> {
+        if let Some(req) = self.discrete.pop_front() {
+            return Some(req);
+        }
+        while let Some(kind) = self.continuous_order.pop_front() {
+            if let Some(req) = self.latest_continuous.remove(&kind) {
+                return Some(req);
+            }
+        }
+        None
+    }
+}
+
+struct MonitorWorker {
+    mailbox: Arc<(Mutex<MonitorMailbox>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MonitorWorker {
+    fn spawn<W: Write + Send + 'static>(
+        monitor_id: String,
+        backend: Arc<dyn MonitorBackend>,
+        out: Arc<Mutex<W>>,
+    ) -> Self {
+        let mailbox = Arc::new((Mutex::new(MonitorMailbox::default()), Condvar::new()));
+        let mailbox_thread = mailbox.clone();
+        let thread_name = format!("tt-mon-{}", monitor_id.chars().take(24).collect::<String>());
+        let handle = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let (lock, cv) = &*mailbox_thread;
+                loop {
+                    let req = {
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if guard.shutdown == Some(ShutdownMode::Immediate) {
+                                return;
+                            }
+                            if let Some(req) = guard.pop() {
+                                break req;
+                            }
+                            if guard.shutdown == Some(ShutdownMode::Drain) {
+                                return;
+                            }
+                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                    };
+                    let (resp, _) = handle_request(backend.as_ref(), req);
+                    if write_response_locked(&out, &resp).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("failed to spawn per-monitor worker thread");
+
+        Self {
+            mailbox,
+            handle: Some(handle),
+        }
+    }
+
+    fn push(&self, req: Request) {
+        let (lock, cv) = &*self.mailbox;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.push(req);
+        cv.notify_one();
+    }
+
+    fn signal_stop(&self, mode: ShutdownMode) {
+        let (lock, cv) = &*self.mailbox;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.shutdown = Some(mode);
+        cv.notify_all();
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum EnumJob {
+    Enumerate { include_capabilities: bool },
+    RefreshAll,
+}
+
+fn request_monitor_id(req: &Request) -> Option<&str> {
+    match req {
+        Request::SetBrightness { id, .. }
+        | Request::SetContrast { id, .. }
+        | Request::SetVolume { id, .. }
+        | Request::SetMute { id, .. }
+        | Request::SetInput { id, .. }
+        | Request::SetPower { id, .. }
+        | Request::SetSdrWhiteLevel { id, .. }
+        | Request::SetGammaBrightness { id, .. }
+        | Request::SetVcpFeature { id, .. }
+        | Request::GetVcpFeature { id, .. } => Some(id.as_str()),
+        Request::Ping | Request::Enumerate { .. } | Request::RefreshAll | Request::Shutdown => None,
+    }
+}
+
+fn run_worker_with_io<R: BufRead, W: Write + Send + 'static>(
+    backend: Arc<dyn MonitorBackend>,
+    reader: R,
+    writer: W,
+) -> io::Result<()> {
+    let out = Arc::new(Mutex::new(writer));
+    write_response_locked(&out, &Response::Ready)?;
+
+    let (enum_tx, enum_rx) = mpsc::channel::<EnumJob>();
+    let enum_backend = backend.clone();
+    let enum_out = out.clone();
+    let enum_handle = thread::Builder::new()
+        .name("tt-enum-worker".into())
+        .spawn(move || {
+            while let Ok(job) = enum_rx.recv() {
+                let monitors = match job {
+                    EnumJob::Enumerate {
+                        include_capabilities,
+                    } => enum_backend.enumerate(include_capabilities),
+                    EnumJob::RefreshAll => enum_backend.refresh_all(),
+                };
+                if write_response_locked(&enum_out, &Response::Monitors(monitors)).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("failed to spawn enumeration worker thread");
+
+    let mut monitor_workers: HashMap<String, MonitorWorker> = HashMap::new();
+    let mut shutdown_requested = false;
+
+    for line_res in reader.lines() {
         let line = match line_res {
             Ok(l) => l,
             Err(_) => break,
@@ -264,48 +440,107 @@ fn run_worker(backend: &mut dyn MonitorBackend) -> io::Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let (resp, should_exit) = match decode_json_line::<Request>(trimmed) {
-            Ok(req) => handle_request(backend, req),
-            Err(err) => (
-                Response::Error {
-                    code: "bad_request".to_string(),
-                    message: err.to_string(),
-                },
-                false,
-            ),
+        let req = match decode_json_line::<Request>(trimmed) {
+            Ok(req) => req,
+            Err(err) => {
+                write_response_locked(
+                    &out,
+                    &Response::Error {
+                        code: "bad_request".to_string(),
+                        message: err.to_string(),
+                        monitor_id: None,
+                    },
+                )?;
+                continue;
+            }
         };
-        write_response(&mut stdout, &resp)?;
-        if should_exit {
-            break;
+
+        match req {
+            Request::Ping => {
+                write_response_locked(&out, &Response::Pong)?;
+            }
+            Request::Enumerate {
+                include_capabilities,
+            } => {
+                let _ = enum_tx.send(EnumJob::Enumerate {
+                    include_capabilities,
+                });
+            }
+            Request::RefreshAll => {
+                let _ = enum_tx.send(EnumJob::RefreshAll);
+            }
+            Request::Shutdown => {
+                shutdown_requested = true;
+                break;
+            }
+            other => {
+                if let Some(mon_id) = request_monitor_id(&other).map(ToOwned::to_owned) {
+                    let worker = monitor_workers.entry(mon_id.clone()).or_insert_with(|| {
+                        MonitorWorker::spawn(mon_id, backend.clone(), out.clone())
+                    });
+                    worker.push(other);
+                }
+            }
         }
+    }
+
+    let stop_mode = if shutdown_requested {
+        ShutdownMode::Immediate
+    } else {
+        ShutdownMode::Drain
+    };
+    drop(enum_tx);
+    for worker in monitor_workers.values() {
+        worker.signal_stop(stop_mode);
+    }
+    for worker in monitor_workers.values_mut() {
+        worker.join();
+    }
+    let _ = enum_handle.join();
+
+    if shutdown_requested {
+        write_response_locked(&out, &Response::Pong)?;
     }
     Ok(())
 }
 
+fn run_worker(backend: Arc<dyn MonitorBackend>) -> io::Result<()> {
+    let stdin = io::stdin().lock();
+    run_worker_with_io(backend, stdin, io::stdout())
+}
+
 fn main() -> io::Result<()> {
     let opts = parse_args();
-    let mut backend = build_backend(opts.mock);
+    let backend = build_backend(opts.mock);
     match opts.mode {
-        CliMode::Probe => run_probe(backend.as_mut()),
-        CliMode::Worker => run_worker(backend.as_mut()),
+        CliMode::Probe => run_probe(backend.as_ref()),
+        CliMode::Worker => run_worker(backend),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use backend::{input_code_label, parse_device_path, parse_input_sources_from_capabilities};
+    use backend::{
+        input_code_label, parse_capabilities, parse_device_path,
+        parse_input_sources_from_capabilities, BackendError, HandleCache, LiveControlState,
+        MonitorStateCache, StaticCapabilities,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tt_core::{percent_to_raw, InputSource, MonitorInfo};
 
     #[test]
     fn mock_worker_roundtrip_all_vcp_and_power_commands() {
-        let mut backend = MockBackend::new();
+        let backend = MockBackend::new();
 
-        let (resp, exit) = handle_request(&mut backend, Request::Ping);
+        let (resp, exit) = handle_request(&backend, Request::Ping);
         assert!(!exit);
         assert_eq!(resp, Response::Pong);
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::Enumerate {
                 include_capabilities: true,
             },
@@ -318,7 +553,7 @@ mod tests {
         let first_id = monitors[0].id.clone();
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetBrightness {
                 id: first_id.clone(),
                 value: 150,
@@ -334,7 +569,7 @@ mod tests {
         );
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetContrast {
                 id: first_id.clone(),
                 value: 42,
@@ -351,7 +586,7 @@ mod tests {
         );
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetVolume {
                 id: first_id.clone(),
                 value: 65,
@@ -367,7 +602,7 @@ mod tests {
         ));
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetMute {
                 id: first_id.clone(),
                 muted: true,
@@ -383,7 +618,7 @@ mod tests {
         ));
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetInput {
                 id: first_id.clone(),
                 code: 0x11,
@@ -399,7 +634,7 @@ mod tests {
         ));
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetPower {
                 id: first_id.clone(),
                 on: false,
@@ -415,7 +650,7 @@ mod tests {
         ));
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetSdrWhiteLevel {
                 id: first_id.clone(),
                 percent: 50,
@@ -431,7 +666,7 @@ mod tests {
         ));
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetGammaBrightness {
                 id: first_id.clone(),
                 percent: 5,
@@ -447,7 +682,7 @@ mod tests {
         ));
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::GetVcpFeature {
                 id: first_id.clone(),
                 code: 0x12,
@@ -463,7 +698,7 @@ mod tests {
         ));
 
         let (resp, _) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetVcpFeature {
                 id: first_id,
                 code: 0x12,
@@ -479,7 +714,7 @@ mod tests {
             }
         ));
 
-        let (resp, exit) = handle_request(&mut backend, Request::Shutdown);
+        let (resp, exit) = handle_request(&backend, Request::Shutdown);
         assert!(exit);
         assert_eq!(resp, Response::Pong);
     }
@@ -501,30 +736,400 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_parser_gates_advertised_vcp_codes_and_falls_back_when_missing() {
+        let caps = "(prot(monitor)type(lcd)vcp(10 12 60(0F 11)))";
+        let parsed = parse_capabilities(caps);
+        assert!(parsed.should_gate());
+        assert!(parsed.supports(0x10));
+        assert!(parsed.supports(0x12));
+        assert!(parsed.supports(0x60));
+        // Unadvertised features must be gated out (zero VCP reads).
+        assert!(!parsed.supports(0x62));
+        assert!(!parsed.supports(0x8D));
+        assert!(!parsed.supports(0xD6));
+        assert_eq!(parsed.input_sources.len(), 2);
+
+        // Missing vcp(...) block triggers fallback.
+        let missing = parse_capabilities("(prot(monitor)type(lcd))");
+        assert!(!missing.has_vcp_block);
+        assert!(!missing.should_gate());
+
+        // Empty vcp() block triggers fallback.
+        let empty = parse_capabilities("(prot(monitor)vcp())");
+        assert!(empty.has_vcp_block);
+        assert!(!empty.should_gate());
+    }
+
+    #[test]
     fn mock_unsupported_contrast_and_missing_monitor_errors() {
-        let mut backend = MockBackend::new();
+        let backend = MockBackend::new();
         let monitors = backend.enumerate(true);
         let internal_id = monitors[1].id.clone();
 
         let (resp, exit) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetContrast {
-                id: internal_id,
+                id: internal_id.clone(),
                 value: 50,
             },
         );
         assert!(!exit);
-        assert!(matches!(resp, Response::Error { code, .. } if code == "unsupported"));
+        assert!(matches!(
+            resp,
+            Response::Error {
+                code,
+                monitor_id: Some(mid),
+                ..
+            } if code == "unsupported" && mid == internal_id
+        ));
 
         let (resp, exit) = handle_request(
-            &mut backend,
+            &backend,
             Request::SetBrightness {
                 id: "NO_SUCH_MONITOR".to_string(),
                 value: 50,
             },
         );
         assert!(!exit);
-        assert!(matches!(resp, Response::Error { code, .. } if code == "not_found"));
+        assert!(matches!(
+            resp,
+            Response::Error {
+                code,
+                monitor_id: Some(mid),
+                ..
+            } if code == "not_found" && mid == "NO_SUCH_MONITOR"
+        ));
+    }
+
+    #[test]
+    fn contrast_scaling_uses_non_100_hardware_bounds() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        monitors[0].supports_contrast = true;
+        monitors[0].features.insert(0x12, (128, 255));
+        let id = monitors[0].id.clone();
+        let backend = MockBackend::with_monitors(monitors);
+
+        let (resp, _) = handle_request(
+            &backend,
+            Request::SetContrast {
+                id: id.clone(),
+                value: 50,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::FeatureUpdated {
+                id,
+                code: 0x12,
+                value: percent_to_raw(50, 0, 255),
+                max: 255,
+            }
+        );
+    }
+
+    #[test]
+    fn handle_cache_reuses_handles_retries_once_on_io_error_and_evicts_on_clear() {
+        let cache: HandleCache<usize> = HandleCache::new();
+        let opens = AtomicUsize::new(0);
+        let ops = AtomicUsize::new(0);
+
+        // First call opens handle 1; subsequent calls reuse it without reopening.
+        for _ in 0..5 {
+            let val = cache
+                .with_handle(
+                    "mon1",
+                    || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                    |h| {
+                        ops.fetch_add(1, Ordering::SeqCst);
+                        Ok(*h)
+                    },
+                )
+                .unwrap();
+            assert_eq!(val, 1);
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.load(Ordering::SeqCst), 5);
+
+        // Simulated stale handle I/O error triggers single eviction + reopen + retry.
+        let mut failed_once = false;
+        let recovered = cache
+            .with_handle(
+                "mon1",
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |h| {
+                    if !failed_once {
+                        failed_once = true;
+                        Err(BackendError::io("stale handle"))
+                    } else {
+                        Ok(*h)
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(recovered, 2);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // Consecutive I/O errors propagate and leave no stale handle in cache.
+        let err = cache
+            .with_handle(
+                "mon1",
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |_| Err::<usize, BackendError>(BackendError::io("persistent failure")),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "io_error");
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+        // Next call after eviction opens a fresh handle.
+        let fresh = cache
+            .with_handle(
+                "mon1",
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |h| Ok(*h),
+            )
+            .unwrap();
+        assert_eq!(fresh, 4);
+
+        // Clear (as in enumerate) evicts all cached handles.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn monitor_state_cache_separates_static_caps_from_live_state_and_prunes() {
+        let cache = MonitorStateCache::new();
+        let caps = StaticCapabilities {
+            supports_contrast: true,
+            contrast_min: 10,
+            contrast_max: 210,
+            supports_volume: true,
+            volume_max: 64,
+            supports_mute: true,
+            supports_power: true,
+            supports_input: true,
+            inputs: vec![InputSource::new(0x0F, "DisplayPort-1")],
+        };
+        let live = LiveControlState {
+            contrast: 50,
+            volume: 30,
+            muted: false,
+            power_on: true,
+            current_input: Some(0x0F),
+            features: BTreeMap::new(),
+        };
+        cache.upsert("mon1".into(), caps.clone(), live);
+        cache.upsert(
+            "mon2".into(),
+            StaticCapabilities::default(),
+            LiveControlState::default(),
+        );
+
+        assert_eq!(cache.contrast_bounds("mon1"), (10, 210));
+        assert_eq!(cache.contrast_bounds("missing"), (0, 100));
+
+        // User modifies live controls; static capabilities remain intact.
+        cache.update_live("mon1", |l| {
+            l.contrast = 80;
+            l.volume = 75;
+            l.muted = true;
+            l.current_input = Some(0x11);
+        });
+        let (snap_caps, snap_live) = cache.snapshot("mon1");
+        assert_eq!(snap_caps.unwrap(), caps);
+        let snap_live = snap_live.unwrap();
+        assert_eq!(snap_live.contrast, 80);
+        assert_eq!(snap_live.volume, 75);
+        assert!(snap_live.muted);
+        assert_eq!(snap_live.current_input, Some(0x11));
+
+        // Pruning inactive monitors removes mon2 while retaining mon1.
+        let mut active = BTreeSet::new();
+        active.insert("mon1".to_string());
+        cache.prune_inactive(&active);
+        assert!(cache.snapshot("mon1").0.is_some());
+        assert!(cache.snapshot("mon2").0.is_none());
+        assert!(cache.snapshot("mon2").1.is_none());
+    }
+
+    struct DelayedMockBackend {
+        inner: MockBackend,
+        slow_monitor_id: String,
+        delay: Duration,
+    }
+
+    impl MonitorBackend for DelayedMockBackend {
+        fn enumerate(&self, include_capabilities: bool) -> Vec<MonitorInfo> {
+            self.inner.enumerate(include_capabilities)
+        }
+
+        fn set_brightness(&self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
+            if id == self.slow_monitor_id {
+                thread::sleep(self.delay);
+            }
+            self.inner.set_brightness(id, value)
+        }
+
+        fn set_contrast(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
+            self.inner.set_contrast(id, value)
+        }
+
+        fn set_volume(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
+            self.inner.set_volume(id, value)
+        }
+
+        fn set_mute(&self, id: &str, muted: bool) -> Result<u32, BackendError> {
+            self.inner.set_mute(id, muted)
+        }
+
+        fn set_input(&self, id: &str, code: u16) -> Result<u32, BackendError> {
+            self.inner.set_input(id, code)
+        }
+
+        fn set_power(&self, id: &str, on: bool) -> Result<u32, BackendError> {
+            self.inner.set_power(id, on)
+        }
+
+        fn set_sdr_white_level(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
+            self.inner.set_sdr_white_level(id, percent)
+        }
+
+        fn set_gamma_brightness(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
+            self.inner.set_gamma_brightness(id, percent)
+        }
+
+        fn get_vcp_feature(&self, id: &str, code: u8) -> Result<(u32, u32), BackendError> {
+            self.inner.get_vcp_feature(id, code)
+        }
+
+        fn set_vcp_feature(
+            &self,
+            id: &str,
+            code: u8,
+            value: u16,
+        ) -> Result<(u32, u32), BackendError> {
+            self.inner.set_vcp_feature(id, code, value)
+        }
+    }
+
+    struct ChannelWriter {
+        tx: mpsc::Sender<String>,
+        buf: String,
+    }
+
+    impl Write for ChannelWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let s = std::str::from_utf8(data)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            self.buf.push_str(s);
+            while let Some(pos) = self.buf.find('\n') {
+                let line = self.buf[..pos].to_string();
+                self.buf.drain(..=pos);
+                let _ = self.tx.send(line);
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn slow_monitor_does_not_block_fast_monitor_worker_threads() {
+        let mocks = MonitorInfo::mock_monitors();
+        let slow_id = mocks[0].id.clone();
+        let fast_id = mocks[1].id.clone();
+
+        let stall = Duration::from_millis(500);
+        let backend: Arc<dyn MonitorBackend> = Arc::new(DelayedMockBackend {
+            inner: MockBackend::with_monitors(mocks),
+            slow_monitor_id: slow_id.clone(),
+            delay: stall,
+        });
+
+        let (resp_tx, resp_rx) = mpsc::channel::<String>();
+        let writer = ChannelWriter {
+            tx: resp_tx,
+            buf: String::new(),
+        };
+
+        let input_lines = format!(
+            "{}{}{}",
+            encode_json_line(&Request::SetBrightness {
+                id: slow_id.clone(),
+                value: 25,
+            })
+            .unwrap(),
+            encode_json_line(&Request::SetBrightness {
+                id: fast_id.clone(),
+                value: 80,
+            })
+            .unwrap(),
+            encode_json_line(&Request::SetGammaBrightness {
+                id: fast_id.clone(),
+                percent: 70,
+            })
+            .unwrap(),
+        );
+
+        let start = Instant::now();
+        let worker_thread = thread::spawn(move || {
+            let cursor = io::Cursor::new(input_lines.into_bytes());
+            run_worker_with_io(backend, cursor, writer).unwrap();
+        });
+
+        // First line is Response::Ready.
+        let ready: Response = decode_json_line(&resp_rx.recv().unwrap()).unwrap();
+        assert_eq!(ready, Response::Ready);
+
+        // Next response must be from fast_id in well under 50ms (at least 5x faster than 500ms stall).
+        let fast_resp_line = resp_rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        let fast_elapsed = start.elapsed();
+        let fast_resp: Response = decode_json_line(&fast_resp_line).unwrap();
+        assert!(
+            matches!(fast_resp, Response::BrightnessUpdated { ref id, .. } if id == &fast_id),
+            "expected fast monitor response first, got {fast_resp:?}"
+        );
+        assert!(
+            fast_elapsed < Duration::from_millis(50),
+            "fast monitor took {:?} while slow monitor stalled for {:?} (expected < 50ms)",
+            fast_elapsed,
+            stall
+        );
+
+        // Drain remaining responses and verify clean worker thread join.
+        let mut saw_slow = false;
+        while let Ok(line) = resp_rx.recv_timeout(Duration::from_secs(2)) {
+            if let Ok(Response::BrightnessUpdated { id, value: 25, .. }) = decode_json_line(&line) {
+                if id == slow_id {
+                    saw_slow = true;
+                }
+            }
+        }
+        worker_thread.join().unwrap();
+        assert!(saw_slow, "slow monitor update should still complete");
+    }
+
+    #[test]
+    fn worker_handles_shutdown_cleanly() {
+        let backend: Arc<dyn MonitorBackend> = Arc::new(MockBackend::new());
+        let (resp_tx, resp_rx) = mpsc::channel::<String>();
+        let writer = ChannelWriter {
+            tx: resp_tx,
+            buf: String::new(),
+        };
+        let input = format!(
+            "{}{}",
+            encode_json_line(&Request::Ping).unwrap(),
+            encode_json_line(&Request::Shutdown).unwrap()
+        );
+        run_worker_with_io(backend, io::Cursor::new(input.into_bytes()), writer).unwrap();
+
+        let lines: Vec<Response> = resp_rx
+            .try_iter()
+            .map(|l| decode_json_line(&l).unwrap())
+            .collect();
+        assert_eq!(lines, vec![Response::Ready, Response::Pong, Response::Pong]);
     }
 
     #[test]

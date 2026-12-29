@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, RwLock};
+
 use tt_core::{
     clamp_percent, clamp_software_brightness, get_volume_maximum, percent_to_raw,
     percent_to_sdr_nits, raw_to_percent_range, scale_volume, InputSource, MonitorInfo,
@@ -25,6 +28,7 @@ impl BackendError {
         }
     }
 
+    #[allow(dead_code)]
     pub fn io(msg: impl Into<String>) -> Self {
         Self {
             code: "io_error",
@@ -34,60 +38,74 @@ impl BackendError {
 }
 
 /// Abstract monitor control backend implemented by real Windows APIs and mock mode.
-pub trait MonitorBackend {
+///
+/// Uses `&self` with interior synchronization so per-monitor worker threads and the
+/// enumeration thread can execute concurrently without holding a global lock across I/O.
+pub trait MonitorBackend: Send + Sync {
     /// Enumerates all active monitors. When `include_capabilities` is true, probes contrast/VCP/inputs.
-    fn enumerate(&mut self, include_capabilities: bool) -> Vec<MonitorInfo>;
+    fn enumerate(&self, include_capabilities: bool) -> Vec<MonitorInfo>;
+
+    /// Performs a full refresh that re-reads live hardware control values for supported
+    /// controls without unnecessarily re-reading slow capabilities strings.
+    fn refresh_all(&self) -> Vec<MonitorInfo> {
+        self.enumerate(true)
+    }
 
     /// Sets brightness percentage (`0..=100`) for `id`, returning `(clamped_percent, raw_value)`.
-    fn set_brightness(&mut self, id: &str, value: u8) -> Result<(u8, u32), BackendError>;
+    fn set_brightness(&self, id: &str, value: u8) -> Result<(u8, u32), BackendError>;
 
-    /// Sets contrast percentage (`0..=100`) for `id`, returning `(clamped_percent, raw_value)`.
-    fn set_contrast(&mut self, id: &str, value: u8) -> Result<(u8, u32), BackendError>;
+    /// Sets contrast percentage (`0..=100`) for `id`, returning `(clamped_percent, raw_value, contrast_max)`.
+    fn set_contrast(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError>;
 
     /// Sets audio volume percentage (`0..=100`) via VCP `0x62`.
-    fn set_volume(&mut self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError>;
+    fn set_volume(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError>;
 
     /// Sets audio mute state via VCP `0x8D`.
-    fn set_mute(&mut self, id: &str, muted: bool) -> Result<u32, BackendError>;
+    fn set_mute(&self, id: &str, muted: bool) -> Result<u32, BackendError>;
 
     /// Sets active video input source via VCP `0x60`.
-    fn set_input(&mut self, id: &str, code: u16) -> Result<u32, BackendError>;
+    fn set_input(&self, id: &str, code: u16) -> Result<u32, BackendError>;
 
     /// Sets monitor power mode via VCP `0xD6`.
-    fn set_power(&mut self, id: &str, on: bool) -> Result<u32, BackendError>;
+    fn set_power(&self, id: &str, on: bool) -> Result<u32, BackendError>;
 
     /// Sets HDR SDR white level mapped from `0..=100%` to `80..=480` nits.
-    fn set_sdr_white_level(&mut self, id: &str, percent: u8) -> Result<(u8, u32), BackendError>;
+    fn set_sdr_white_level(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError>;
 
     /// Sets software gamma ramp brightness (`20..=100%`).
-    fn set_gamma_brightness(&mut self, id: &str, percent: u8) -> Result<(u8, u32), BackendError>;
+    fn set_gamma_brightness(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError>;
 
     /// Reads an arbitrary VCP feature code, returning `(current, max)`.
-    fn get_vcp_feature(&mut self, id: &str, code: u8) -> Result<(u32, u32), BackendError>;
+    fn get_vcp_feature(&self, id: &str, code: u8) -> Result<(u32, u32), BackendError>;
 
     /// Writes an arbitrary VCP feature code.
-    fn set_vcp_feature(
-        &mut self,
-        id: &str,
-        code: u8,
-        value: u16,
-    ) -> Result<(u32, u32), BackendError>;
+    fn set_vcp_feature(&self, id: &str, code: u8, value: u16) -> Result<(u32, u32), BackendError>;
 }
 
 /// Deterministic mock backend for testing UI/IPC without DDC/CI hardware.
 pub struct MockBackend {
-    monitors: Vec<MonitorInfo>,
+    monitors: RwLock<Vec<MonitorInfo>>,
 }
 
 impl MockBackend {
     pub fn new() -> Self {
         Self {
-            monitors: MonitorInfo::mock_monitors(),
+            monitors: RwLock::new(MonitorInfo::mock_monitors()),
         }
     }
 
-    fn find_mut(&mut self, id: &str) -> Result<&mut MonitorInfo, BackendError> {
-        self.monitors
+    #[cfg(test)]
+    pub fn with_monitors(monitors: Vec<MonitorInfo>) -> Self {
+        Self {
+            monitors: RwLock::new(monitors),
+        }
+    }
+
+    fn find_mut<'a>(
+        monitors: &'a mut [MonitorInfo],
+        id: &str,
+    ) -> Result<&'a mut MonitorInfo, BackendError> {
+        monitors
             .iter_mut()
             .find(|m| m.id == id || m.key == id)
             .ok_or_else(|| BackendError::not_found(id))
@@ -101,13 +119,17 @@ impl Default for MockBackend {
 }
 
 impl MonitorBackend for MockBackend {
-    fn enumerate(&mut self, _include_capabilities: bool) -> Vec<MonitorInfo> {
-        self.monitors.clone()
+    fn enumerate(&self, _include_capabilities: bool) -> Vec<MonitorInfo> {
+        self.monitors
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
-    fn set_brightness(&mut self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
+    fn set_brightness(&self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
-        let mon = self.find_mut(id)?;
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         let raw = percent_to_raw(clamped, mon.brightness_min, mon.effective_max());
         mon.brightness = clamped;
         mon.brightness_raw = raw;
@@ -117,24 +139,32 @@ impl MonitorBackend for MockBackend {
         Ok((clamped, raw))
     }
 
-    fn set_contrast(&mut self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
+    fn set_contrast(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
-        let mon = self.find_mut(id)?;
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         if !mon.supports_contrast {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support contrast control",
                 mon.name
             )));
         }
-        let raw = percent_to_raw(clamped, 0, 100);
-        mon.contrast = raw_to_percent_range(raw, 0, 100);
-        mon.features.insert(0x12, (raw, 100));
-        Ok((mon.contrast, raw))
+        let contrast_max = mon
+            .features
+            .get(&0x12)
+            .map(|&(_, m)| m)
+            .filter(|&m| m > 0)
+            .unwrap_or(100);
+        let raw = percent_to_raw(clamped, 0, contrast_max);
+        mon.contrast = raw_to_percent_range(raw, 0, contrast_max);
+        mon.features.insert(0x12, (raw, contrast_max));
+        Ok((mon.contrast, raw, contrast_max))
     }
 
-    fn set_volume(&mut self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
+    fn set_volume(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
-        let mon = self.find_mut(id)?;
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         if !mon.supports_volume {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support volume control",
@@ -156,8 +186,9 @@ impl MonitorBackend for MockBackend {
         Ok((clamped, raw, vol_max))
     }
 
-    fn set_mute(&mut self, id: &str, muted: bool) -> Result<u32, BackendError> {
-        let mon = self.find_mut(id)?;
+    fn set_mute(&self, id: &str, muted: bool) -> Result<u32, BackendError> {
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         if !mon.supports_mute {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support mute control",
@@ -170,8 +201,9 @@ impl MonitorBackend for MockBackend {
         Ok(raw)
     }
 
-    fn set_input(&mut self, id: &str, code: u16) -> Result<u32, BackendError> {
-        let mon = self.find_mut(id)?;
+    fn set_input(&self, id: &str, code: u16) -> Result<u32, BackendError> {
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         if !mon.supports_input {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support input switching",
@@ -183,8 +215,9 @@ impl MonitorBackend for MockBackend {
         Ok(u32::from(code))
     }
 
-    fn set_power(&mut self, id: &str, on: bool) -> Result<u32, BackendError> {
-        let mon = self.find_mut(id)?;
+    fn set_power(&self, id: &str, on: bool) -> Result<u32, BackendError> {
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         if !mon.supports_power {
             return Err(BackendError::unsupported(format!(
                 "monitor {} does not support power control",
@@ -197,23 +230,29 @@ impl MonitorBackend for MockBackend {
         Ok(raw)
     }
 
-    fn set_sdr_white_level(&mut self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
+    fn set_sdr_white_level(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
         let clamped = clamp_percent(i32::from(percent));
         let nits = percent_to_sdr_nits(clamped);
-        let mon = self.find_mut(id)?;
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         mon.sdr_white_level_nits = Some(nits);
         Ok((clamped, nits.round() as u32))
     }
 
-    fn set_gamma_brightness(&mut self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
+    fn set_gamma_brightness(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
         let clamped = clamp_software_brightness(i32::from(percent));
-        let mon = self.find_mut(id)?;
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         mon.gamma_brightness = Some(clamped);
         Ok((clamped, u32::from(clamped)))
     }
 
-    fn get_vcp_feature(&mut self, id: &str, code: u8) -> Result<(u32, u32), BackendError> {
-        let mon = self.find_mut(id)?;
+    fn get_vcp_feature(&self, id: &str, code: u8) -> Result<(u32, u32), BackendError> {
+        let monitors = self.monitors.read().unwrap_or_else(|p| p.into_inner());
+        let mon = monitors
+            .iter()
+            .find(|m| m.id == id || m.key == id)
+            .ok_or_else(|| BackendError::not_found(id))?;
         let &(cur, max) = mon
             .features
             .get(&code)
@@ -221,13 +260,9 @@ impl MonitorBackend for MockBackend {
         Ok((cur, max))
     }
 
-    fn set_vcp_feature(
-        &mut self,
-        id: &str,
-        code: u8,
-        value: u16,
-    ) -> Result<(u32, u32), BackendError> {
-        let mon = self.find_mut(id)?;
+    fn set_vcp_feature(&self, id: &str, code: u8, value: u16) -> Result<(u32, u32), BackendError> {
+        let mut monitors = self.monitors.write().unwrap_or_else(|p| p.into_inner());
+        let mon = Self::find_mut(&mut monitors, id)?;
         let max = mon.features.get(&code).map(|&(_, m)| m).unwrap_or(100);
         let val = u32::from(value);
         mon.features.insert(code, (val, max));
@@ -257,9 +292,232 @@ impl MonitorBackend for MockBackend {
     }
 }
 
+/// Static hardware capabilities discovered once per monitor ID.
+/// Kept separate from mutable live control values so routine refreshes never revert user changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct StaticCapabilities {
+    pub supports_contrast: bool,
+    pub contrast_min: u32,
+    pub contrast_max: u32,
+    pub supports_volume: bool,
+    pub volume_max: u32,
+    pub supports_mute: bool,
+    pub supports_power: bool,
+    pub supports_input: bool,
+    pub inputs: Vec<InputSource>,
+}
+
+impl Default for StaticCapabilities {
+    fn default() -> Self {
+        Self {
+            supports_contrast: false,
+            contrast_min: 0,
+            contrast_max: 100,
+            supports_volume: false,
+            volume_max: 100,
+            supports_mute: false,
+            supports_power: false,
+            supports_input: false,
+            inputs: Vec::new(),
+        }
+    }
+}
+
+/// Mutable live control values tracked per monitor ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct LiveControlState {
+    pub contrast: u8,
+    pub volume: u8,
+    pub muted: bool,
+    pub power_on: bool,
+    pub current_input: Option<u16>,
+    pub features: BTreeMap<u8, (u32, u32)>,
+}
+
+impl Default for LiveControlState {
+    fn default() -> Self {
+        Self {
+            contrast: 50,
+            volume: 50,
+            muted: false,
+            power_on: true,
+            current_input: None,
+            features: BTreeMap::new(),
+        }
+    }
+}
+
+/// Thread-safe cache separating static monitor capabilities from mutable live control state.
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub struct MonitorStateCache {
+    static_caps: RwLock<HashMap<String, StaticCapabilities>>,
+    live_state: RwLock<HashMap<String, LiveControlState>>,
+}
+
+#[allow(dead_code)]
+impl MonitorStateCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self, id: &str) -> (Option<StaticCapabilities>, Option<LiveControlState>) {
+        let caps = self
+            .static_caps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned();
+        let live = self
+            .live_state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned();
+        (caps, live)
+    }
+
+    pub fn upsert(&self, id: String, caps: StaticCapabilities, live: LiveControlState) {
+        self.static_caps
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), caps);
+        self.live_state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, live);
+    }
+
+    pub fn update_live(&self, id: &str, f: impl FnOnce(&mut LiveControlState)) {
+        let mut live = self.live_state.write().unwrap_or_else(|p| p.into_inner());
+        let entry = live.entry(id.to_string()).or_default();
+        f(entry);
+    }
+
+    pub fn update_volume_max(&self, id: &str, vol_max: u32) {
+        if let Some(caps) = self
+            .static_caps
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(id)
+        {
+            caps.volume_max = vol_max;
+        }
+    }
+
+    pub fn contrast_bounds(&self, id: &str) -> (u32, u32) {
+        self.static_caps
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .filter(|c| c.contrast_max > c.contrast_min)
+            .map(|c| (c.contrast_min, c.contrast_max))
+            .unwrap_or((0, 100))
+    }
+
+    pub fn prune_inactive(&self, active_ids: &BTreeSet<String>) {
+        self.static_caps
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, _| active_ids.contains(id));
+        self.live_state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, _| active_ids.contains(id));
+    }
+}
+
+/// Per-monitor cached handle store supporting concurrent access across distinct monitors
+/// without holding a global lock during I/O, plus single-retry eviction on I/O errors.
+#[allow(dead_code)]
+pub struct HandleCache<H> {
+    slots: Mutex<HashMap<String, Arc<Mutex<Option<H>>>>>,
+}
+
+#[allow(dead_code)]
+impl<H> Default for HandleCache<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl<H> HandleCache<H> {
+    pub fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn slot_for(&self, id: &str) -> Arc<Mutex<Option<H>>> {
+        let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        map.entry(id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
+    /// Runs `op` using the cached handle for `id`, calling `open` only on a cache miss
+    /// or once to recover from an `io_error` on a stale cached handle.
+    pub fn with_handle<T, Open, Op>(
+        &self,
+        id: &str,
+        mut open: Open,
+        mut op: Op,
+    ) -> Result<T, BackendError>
+    where
+        Open: FnMut() -> Result<H, BackendError>,
+        Op: FnMut(&H) -> Result<T, BackendError>,
+    {
+        let slot = self.slot_for(id);
+        let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+
+        if let Some(handle) = guard.as_ref() {
+            match op(handle) {
+                Ok(val) => return Ok(val),
+                Err(err) if err.code == "io_error" => {
+                    // Stale handle (e.g. sleep/wake/hotplug): evict and retry once with a fresh handle.
+                    *guard = None;
+                    let fresh = open()?;
+                    *guard = Some(fresh);
+                    let res = op(guard.as_ref().expect("just inserted"));
+                    if res.is_err() {
+                        *guard = None;
+                    }
+                    return res;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let fresh = open()?;
+        *guard = Some(fresh);
+        let res = op(guard.as_ref().expect("just inserted"));
+        if let Err(ref err) = res {
+            if err.code == "io_error" {
+                *guard = None;
+            }
+        }
+        res
+    }
+
+    /// Evicts all cached handles (called when display topology is re-enumerated).
+    pub fn clear(&self) {
+        let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        map.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
 /// Parses a Windows monitor device path such as
 /// `\\?\DISPLAY#DELA1C2#4&1a2b3c4d&0&UID12345#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}`
 /// into `(id, key, hwid)`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_device_path(
     device_path: &str,
     fallback_index: usize,
@@ -326,68 +584,114 @@ pub fn input_code_label(code: u16) -> String {
     }
 }
 
-/// Parses `vcp(... 60(0F 11 12 ...) ...)` from a DDC/CI capabilities string.
-/// Deduplicates input codes preserving discovery order and ignores invalid tokens.
-pub fn parse_input_sources_from_capabilities(caps: &str) -> Vec<InputSource> {
-    let bytes = caps.as_bytes();
+/// Parsed representation of a DDC/CI capabilities string's `vcp(...)` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedCapabilities {
+    pub has_vcp_block: bool,
+    pub vcp_codes: BTreeSet<u8>,
+    pub input_sources: Vec<InputSource>,
+}
+
+#[allow(dead_code)]
+impl ParsedCapabilities {
+    /// Returns true if the capabilities string advertised a non-empty `vcp(...)` block
+    /// that can safely gate secondary VCP probes.
+    pub fn should_gate(&self) -> bool {
+        self.has_vcp_block && !self.vcp_codes.is_empty()
+    }
+
+    /// Returns true if `code` was advertised in the `vcp(...)` block.
+    pub fn supports(&self, code: u8) -> bool {
+        self.vcp_codes.contains(&code)
+    }
+}
+
+/// Parses all advertised VCP feature codes and `0x60(...)` input sources from a
+/// DDC/CI capabilities string.
+pub fn parse_capabilities(caps: &str) -> ParsedCapabilities {
     let lower = caps.to_ascii_lowercase();
     let Some(vcp_start) = lower.find("vcp(") else {
-        return Vec::new();
+        return ParsedCapabilities::default();
     };
     let slice = &lower[vcp_start + 4..];
-
-    // Scan top-level tokens inside vcp(...) looking for feature code "60("
-    let mut i = 0;
     let sbytes = slice.as_bytes();
+
+    let mut out = ParsedCapabilities {
+        has_vcp_block: true,
+        ..Default::default()
+    };
+
+    let mut i = 0usize;
     let mut depth = 1usize;
-    let mut list_start: Option<usize> = None;
+    let mut token_start: Option<usize> = None;
+    let mut last_code: Option<u8> = None;
+    let mut input_list_start: Option<usize> = None;
 
     while i < sbytes.len() && depth > 0 {
         let ch = sbytes[i];
-        if ch == b'(' {
-            depth += 1;
-            i += 1;
-        } else if ch == b')' {
-            depth -= 1;
-            i += 1;
-        } else if depth == 1
-            && (ch == b'6')
-            && i + 2 < sbytes.len()
-            && sbytes[i + 1] == b'0'
-            && sbytes[i + 2] == b'('
-        {
-            // Ensure token boundary before "60("
-            let prev_ok = i == 0 || sbytes[i - 1].is_ascii_whitespace() || sbytes[i - 1] == b')';
-            if prev_ok {
-                list_start = Some(i + 3);
-                break;
+        if depth == 1 {
+            if ch.is_ascii_alphanumeric() {
+                if token_start.is_none() {
+                    token_start = Some(i);
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(start) = token_start.take() {
+                let raw_tok = &slice[start..i];
+                let hex_tok = raw_tok.trim_start_matches("0x");
+                if let Ok(code) = u8::from_str_radix(hex_tok, 16) {
+                    out.vcp_codes.insert(code);
+                    last_code = Some(code);
+                } else {
+                    last_code = None;
+                }
+            }
+            if ch == b'(' {
+                depth += 1;
+                if last_code == Some(0x60) && out.input_sources.is_empty() {
+                    input_list_start = Some(i + 1);
+                }
+                last_code = None;
+            } else if ch == b')' {
+                depth -= 1;
+                last_code = None;
+            } else if !ch.is_ascii_whitespace() {
+                last_code = None;
             }
             i += 1;
         } else {
+            if ch == b'(' {
+                depth += 1;
+            } else if ch == b')' {
+                depth -= 1;
+                if depth == 1 {
+                    if let Some(start) = input_list_start.take() {
+                        let inner = &slice[start..i];
+                        let mut seen = Vec::new();
+                        for tok in inner.split_whitespace() {
+                            let tok = tok.trim_start_matches("0x");
+                            if let Ok(code) = u16::from_str_radix(tok, 16) {
+                                if !seen.contains(&code) {
+                                    seen.push(code);
+                                    out.input_sources
+                                        .push(InputSource::new(code, input_code_label(code)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             i += 1;
         }
     }
 
-    let Some(start) = list_start else {
-        return Vec::new();
-    };
-    let rest = &slice[start..];
-    let Some(end) = rest.find(')') else {
-        return Vec::new();
-    };
-    let _ = bytes;
-    let inner = &rest[..end];
-
-    let mut seen = Vec::new();
-    let mut out = Vec::new();
-    for tok in inner.split_whitespace() {
-        let tok = tok.trim_start_matches("0x");
-        if let Ok(code) = u16::from_str_radix(tok, 16) {
-            if !seen.contains(&code) {
-                seen.push(code);
-                out.push(InputSource::new(code, input_code_label(code)));
-            }
-        }
-    }
     out
+}
+
+/// Parses `vcp(... 60(0F 11 12 ...) ...)` from a DDC/CI capabilities string.
+/// Deduplicates input codes preserving discovery order and ignores invalid tokens.
+#[allow(dead_code)]
+pub fn parse_input_sources_from_capabilities(caps: &str) -> Vec<InputSource> {
+    parse_capabilities(caps).input_sources
 }

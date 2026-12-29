@@ -110,6 +110,12 @@ fn protocol_json_lines_roundtrip() {
         Response::Error {
             code: "ddc_failed".to_string(),
             message: "timeout".to_string(),
+            monitor_id: None,
+        },
+        Response::Error {
+            code: "io_error".to_string(),
+            message: "bus busy".to_string(),
+            monitor_id: Some("DISPLAY\\TEST\\1".to_string()),
         },
     ];
     for resp in resps {
@@ -118,6 +124,18 @@ fn protocol_json_lines_roundtrip() {
         let decoded: Response = decode_json_line(&line).unwrap();
         assert_eq!(decoded, resp);
     }
+
+    // Backward compatibility: legacy Response::Error without monitor_id still deserializes.
+    let legacy = r#"{"error":{"code":"ddc_failed","message":"timeout"}}"#;
+    let decoded_legacy: Response = decode_json_line(legacy).unwrap();
+    assert_eq!(
+        decoded_legacy,
+        Response::Error {
+            code: "ddc_failed".to_string(),
+            message: "timeout".to_string(),
+            monitor_id: None,
+        }
+    );
 
     let events = vec![
         Event::DisplayChanged,
@@ -488,6 +506,50 @@ fn sentinel_tracks_begin_end_and_guard() {
         let _guard = sentinel.guard("DISPLAY\\B", "SetVCPFeature").unwrap();
         assert!(sentinel.was_previous_run_unstable().is_some());
     }
+    assert!(sentinel.was_previous_run_unstable().is_none());
+}
+
+#[test]
+fn sentinel_concurrent_guards_keep_file_until_last_drops() {
+    let path = temp_file("ddc-unstable-concurrent.json");
+    let sentinel = DdcSentinel::new(&path);
+
+    let g1 = sentinel.guard("DISPLAY\\MON1", "probe_ddc").unwrap();
+    let g2 = sentinel.guard("DISPLAY\\MON2", "probe_ddc").unwrap();
+    assert_eq!(sentinel.active_count(), 2);
+    assert!(sentinel.was_previous_run_unstable().is_some());
+
+    // Dropping the first guard must NOT remove the sentinel while g2 is active.
+    drop(g1);
+    assert_eq!(sentinel.active_count(), 1);
+    let remaining = sentinel
+        .was_previous_run_unstable()
+        .expect("sentinel must remain active while second guard is held");
+    assert_eq!(remaining.monitor_id, "DISPLAY\\MON2");
+
+    // Dropping the last guard removes the sentinel file.
+    drop(g2);
+    assert_eq!(sentinel.active_count(), 0);
+    assert!(sentinel.was_previous_run_unstable().is_none());
+
+    // Multi-threaded overlapping guards with cloned sentinel handles.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let s = sentinel.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let guard = s.guard(&format!("DISPLAY\\T{i}"), "probe_ddc").unwrap();
+            b.wait();
+            assert!(s.was_previous_run_unstable().is_some());
+            b.wait();
+            guard.finish().unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(sentinel.active_count(), 0);
     assert!(sentinel.was_previous_run_unstable().is_none());
 }
 
