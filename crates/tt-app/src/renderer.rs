@@ -117,6 +117,12 @@ pub struct PanelStrings {
     pub add_hotkey_label: Cow<'static, str>,
     pub vcp_auto_label: Cow<'static, str>,
     pub sun_fixed_label: Cow<'static, str>,
+    // Phase 6 parity labels
+    pub hotkey_step_label: Cow<'static, str>,
+    pub overlay_timeout_label: Cow<'static, str>,
+    pub taskbar_pos_label: Cow<'static, str>,
+    pub lat_label: Cow<'static, str>,
+    pub lon_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -191,6 +197,11 @@ impl Default for PanelStrings {
             add_hotkey_label: Cow::Borrowed("+ Add Hotkey"),
             vcp_auto_label: Cow::Borrowed("VCP: Auto"),
             sun_fixed_label: Cow::Borrowed("Fixed"),
+            hotkey_step_label: Cow::Borrowed("Hotkey Step"),
+            overlay_timeout_label: Cow::Borrowed("Overlay"),
+            taskbar_pos_label: Cow::Borrowed("Taskbar"),
+            lat_label: Cow::Borrowed("Lat"),
+            lon_label: Cow::Borrowed("Lon"),
         }
     }
 }
@@ -278,6 +289,9 @@ pub enum SettingsHit {
     ToggleMock,
     ScrollMinus,
     ScrollPlus,
+    OverlayTimeoutMinus,
+    OverlayTimeoutPlus,
+    TaskbarPosCycle,
     SleepActionWindows,
     SleepActionDdc,
     TrayStyleSun,
@@ -311,11 +325,17 @@ pub enum SettingsHit {
     TimeRuleToggle(usize),
     TimeRuleRemove(usize),
     TimeRuleAdd,
+    SunCalcLatMinus,
+    SunCalcLatPlus,
+    SunCalcLonMinus,
+    SunCalcLonPlus,
     // Hotkeys
     HotkeyToggle(usize),
     HotkeyCycleAction(usize),
     HotkeyRemove(usize),
     HotkeyAdd,
+    HotkeyStepMinus,
+    HotkeyStepPlus,
     // Light Sensor
     ToggleLightSensor,
     SensorSourceWindows,
@@ -877,6 +897,9 @@ pub struct SettingsLayout {
     pub toggle_mock: D2D_RECT_F,
     pub scroll_minus: D2D_RECT_F,
     pub scroll_plus: D2D_RECT_F,
+    pub overlay_timeout_minus: D2D_RECT_F,
+    pub overlay_timeout_plus: D2D_RECT_F,
+    pub taskbar_pos_btn: D2D_RECT_F,
     pub tray_style_btns: [D2D_RECT_F; 2],
     pub sleep_action_btns: [D2D_RECT_F; 2],
     pub open_settings_btn: D2D_RECT_F,
@@ -891,9 +914,15 @@ pub struct SettingsLayout {
     // Time Adjustments
     pub time_rows: Vec<TimeRuleRowLayout>,
     pub time_add_btn: D2D_RECT_F,
+    pub lat_minus: D2D_RECT_F,
+    pub lat_plus: D2D_RECT_F,
+    pub lon_minus: D2D_RECT_F,
+    pub lon_plus: D2D_RECT_F,
     // Hotkeys
     pub hotkey_rows: Vec<HotkeyRowLayout>,
     pub hotkey_add_btn: D2D_RECT_F,
+    pub hotkey_step_minus: D2D_RECT_F,
+    pub hotkey_step_plus: D2D_RECT_F,
     // Light Sensor
     pub toggle_light_sensor: D2D_RECT_F,
     pub sensor_source_btns: [D2D_RECT_F; 2],
@@ -971,23 +1000,31 @@ impl SettingsLayout {
         };
 
         // General tab rows (tight clean spacing leaving room for bottom utility buttons)
-        let theme_btns = make_segs3(70.0);
-        let backdrop_btns = make_segs3(102.0);
-        let overlay_style_btns = make_segs2(134.0);
-        let tray_style_btns = make_segs2(166.0);
-        let sleep_action_btns = make_segs2(198.0);
-        let toggle_auto_launch = rect(toggle_left, 236.0, content_right, 236.0 + toggle_h);
-        let toggle_linked = rect(toggle_left, 264.0, content_right, 264.0 + toggle_h);
-        let toggle_percentage = rect(toggle_left, 292.0, content_right, 292.0 + toggle_h);
-        let toggle_compact = rect(toggle_left, 320.0, content_right, 320.0 + toggle_h);
+        let theme_btns = make_segs3(68.0);
+        let backdrop_btns = make_segs3(98.0);
+        let overlay_style_btns = make_segs2(128.0);
+        let tray_style_btns = make_segs2(158.0);
+        let sleep_action_btns = make_segs2(188.0);
+        let taskbar_pos_btn = rect(content_right - 118.0, 218.0, content_right, 244.0);
+        let toggle_auto_launch = rect(toggle_left, 252.0, content_right, 252.0 + toggle_h);
+        let toggle_linked = rect(toggle_left, 276.0, content_right, 276.0 + toggle_h);
+        let toggle_percentage = rect(toggle_left, 300.0, content_right, 300.0 + toggle_h);
+        let toggle_compact = rect(toggle_left, 324.0, content_right, 324.0 + toggle_h);
         let toggle_hide_lid = rect(toggle_left, 348.0, content_right, 348.0 + toggle_h);
-        let toggle_mock = rect(toggle_left, 376.0, content_right, 376.0 + toggle_h);
-        let scroll_plus = rect(content_right - 26.0, 408.0, content_right, 408.0 + 24.0);
-        let scroll_minus = rect(
-            scroll_plus.left - 56.0,
-            408.0,
-            scroll_plus.left - 30.0,
-            408.0 + 24.0,
+        let toggle_mock = rect(toggle_left, 372.0, content_right, 372.0 + toggle_h);
+        let scroll_minus = rect(content_left + 114.0, 404.0, content_left + 138.0, 428.0);
+        let scroll_plus = rect(
+            scroll_minus.right + 30.0,
+            404.0,
+            scroll_minus.right + 54.0,
+            428.0,
+        );
+        let overlay_timeout_plus = rect(content_right - 24.0, 404.0, content_right, 428.0);
+        let overlay_timeout_minus = rect(
+            overlay_timeout_plus.left - 70.0,
+            404.0,
+            overlay_timeout_plus.left - 46.0,
+            428.0,
         );
         let open_settings_btn = rect(
             content_left,
@@ -1161,8 +1198,28 @@ impl SettingsLayout {
         let time_add_btn = rect(
             content_left,
             (ty + 6.0).min(height - 96.0),
-            content_left + 124.0,
+            content_left + 116.0,
             (ty + 36.0).min(height - 66.0),
+        );
+        let coord_y = time_add_btn.top + 3.0;
+        let lon_plus = rect(content_right - 24.0, coord_y, content_right, coord_y + 24.0);
+        let lon_minus = rect(
+            lon_plus.left - 70.0,
+            coord_y,
+            lon_plus.left - 46.0,
+            coord_y + 24.0,
+        );
+        let lat_plus = rect(
+            lon_minus.left - 56.0,
+            coord_y,
+            lon_minus.left - 32.0,
+            coord_y + 24.0,
+        );
+        let lat_minus = rect(
+            lat_plus.left - 70.0,
+            coord_y,
+            lat_plus.left - 46.0,
+            coord_y + 24.0,
         );
 
         // Hotkeys tab
@@ -1201,6 +1258,14 @@ impl SettingsLayout {
             (hy + 6.0).min(height - 96.0),
             content_left + 128.0,
             (hy + 36.0).min(height - 66.0),
+        );
+        let hs_y = hotkey_add_btn.top + 3.0;
+        let hotkey_step_plus = rect(content_right - 24.0, hs_y, content_right, hs_y + 24.0);
+        let hotkey_step_minus = rect(
+            hotkey_step_plus.left - 62.0,
+            hs_y,
+            hotkey_step_plus.left - 38.0,
+            hs_y + 24.0,
         );
 
         // Light Sensor tab
@@ -1276,6 +1341,9 @@ impl SettingsLayout {
             toggle_mock,
             scroll_minus,
             scroll_plus,
+            overlay_timeout_minus,
+            overlay_timeout_plus,
+            taskbar_pos_btn,
             tray_style_btns,
             sleep_action_btns,
             open_settings_btn,
@@ -1287,8 +1355,14 @@ impl SettingsLayout {
             toggle_feat_power,
             time_rows,
             time_add_btn,
+            lat_minus,
+            lat_plus,
+            lon_minus,
+            lon_plus,
             hotkey_rows,
             hotkey_add_btn,
+            hotkey_step_minus,
+            hotkey_step_plus,
             toggle_light_sensor,
             sensor_source_btns,
             sensor_min_lux_minus,
@@ -1362,6 +1436,15 @@ impl SettingsLayout {
                 }
                 if hit_rect(self.scroll_plus, x, y) {
                     return SettingsHit::ScrollPlus;
+                }
+                if hit_rect(self.overlay_timeout_minus, x, y) {
+                    return SettingsHit::OverlayTimeoutMinus;
+                }
+                if hit_rect(self.overlay_timeout_plus, x, y) {
+                    return SettingsHit::OverlayTimeoutPlus;
+                }
+                if hit_rect(self.taskbar_pos_btn, x, y) {
+                    return SettingsHit::TaskbarPosCycle;
                 }
                 if hit_rect(self.tray_style_btns[0], x, y) {
                     return SettingsHit::TrayStyleSun;
@@ -1466,6 +1549,18 @@ impl SettingsLayout {
                 if hit_rect(self.time_add_btn, x, y) {
                     return SettingsHit::TimeRuleAdd;
                 }
+                if hit_rect(self.lat_minus, x, y) {
+                    return SettingsHit::SunCalcLatMinus;
+                }
+                if hit_rect(self.lat_plus, x, y) {
+                    return SettingsHit::SunCalcLatPlus;
+                }
+                if hit_rect(self.lon_minus, x, y) {
+                    return SettingsHit::SunCalcLonMinus;
+                }
+                if hit_rect(self.lon_plus, x, y) {
+                    return SettingsHit::SunCalcLonPlus;
+                }
             }
             SettingsTab::Hotkeys => {
                 for (i, row) in self.hotkey_rows.iter().enumerate() {
@@ -1481,6 +1576,12 @@ impl SettingsLayout {
                 }
                 if hit_rect(self.hotkey_add_btn, x, y) {
                     return SettingsHit::HotkeyAdd;
+                }
+                if hit_rect(self.hotkey_step_minus, x, y) {
+                    return SettingsHit::HotkeyStepMinus;
+                }
+                if hit_rect(self.hotkey_step_plus, x, y) {
+                    return SettingsHit::HotkeyStepPlus;
                 }
             }
             SettingsTab::LightSensor => {
@@ -3068,7 +3169,7 @@ unsafe fn draw_tab_general(
         rt,
         &s.sleep_action_label,
         &res.fmt_body,
-        &rect(cl, 198.0, cl + 180.0, 226.0),
+        &rect(cl, 188.0, cl + 180.0, 216.0),
         text_brush,
     );
     let is_ddc_sleep = state.settings.sleep_action.eq_ignore_ascii_case("ddc");
@@ -3089,6 +3190,29 @@ unsafe fn draw_tab_general(
         &s.sleep_ddc_label,
         is_ddc_sleep,
         state.hovered == SettingsHit::SleepActionDdc,
+    );
+
+    draw_text(
+        rt,
+        &s.taskbar_pos_label,
+        &res.fmt_body,
+        &rect(cl, 218.0, layout.taskbar_pos_btn.left - 12.0, 244.0),
+        text_brush,
+    );
+    let tb_label = state
+        .settings
+        .override_taskbar_position
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .unwrap_or("Auto");
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.taskbar_pos_btn,
+        tb_label,
+        state.settings.override_taskbar_position.is_some(),
+        state.hovered == SettingsHit::TaskbarPosCycle,
     );
 
     let toggles = [
@@ -3144,7 +3268,7 @@ unsafe fn draw_tab_general(
         rt,
         "Scroll step (%)",
         &res.fmt_body,
-        &rect(cl, 407.0, cl + 200.0, 433.0),
+        &rect(cl, 404.0, layout.scroll_minus.left - 6.0, 428.0),
         text_brush,
     );
     draw_segment_button(
@@ -3162,9 +3286,9 @@ unsafe fn draw_tab_general(
         &res.fmt_button,
         &rect(
             layout.scroll_minus.right,
-            408.0,
+            404.0,
             layout.scroll_plus.left,
-            432.0,
+            428.0,
         ),
         text_brush,
     );
@@ -3176,6 +3300,50 @@ unsafe fn draw_tab_general(
         "+",
         false,
         state.hovered == SettingsHit::ScrollPlus,
+    );
+
+    draw_text(
+        rt,
+        &s.overlay_timeout_label,
+        &res.fmt_body,
+        &rect(
+            layout.scroll_plus.right + 16.0,
+            404.0,
+            layout.overlay_timeout_minus.left - 6.0,
+            428.0,
+        ),
+        text_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.overlay_timeout_minus,
+        "−",
+        false,
+        state.hovered == SettingsHit::OverlayTimeoutMinus,
+    );
+    let secs = state.settings.overlay_timeout_ms as f32 / 1000.0;
+    draw_text(
+        rt,
+        &format!("{secs:.1}s"),
+        &res.fmt_button,
+        &rect(
+            layout.overlay_timeout_minus.right,
+            404.0,
+            layout.overlay_timeout_plus.left,
+            428.0,
+        ),
+        text_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.overlay_timeout_plus,
+        "+",
+        false,
+        state.hovered == SettingsHit::OverlayTimeoutPlus,
     );
 
     // Bottom utility buttons
@@ -3708,18 +3876,88 @@ unsafe fn draw_tab_time(
     );
     draw_text(
         rt,
-        &format!(
-            "Lat {:.2} · Lon {:.2}",
-            state.settings.suncalc_lat, state.settings.suncalc_lon
-        ),
+        &s.lat_label,
         &res.fmt_caption,
         &rect(
-            layout.time_add_btn.right + 16.0,
-            layout.time_add_btn.top,
-            layout.content_right,
-            layout.time_add_btn.bottom,
+            layout.time_add_btn.right + 10.0,
+            layout.lat_minus.top,
+            layout.lat_minus.left - 4.0,
+            layout.lat_minus.bottom,
         ),
-        muted_brush,
+        sec_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.lat_minus,
+        "−",
+        false,
+        state.hovered == SettingsHit::SunCalcLatMinus,
+    );
+    draw_text(
+        rt,
+        &format!("{:.0}°", state.settings.suncalc_lat),
+        &res.fmt_button,
+        &rect(
+            layout.lat_minus.right,
+            layout.lat_minus.top,
+            layout.lat_plus.left,
+            layout.lat_plus.bottom,
+        ),
+        text_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.lat_plus,
+        "+",
+        false,
+        state.hovered == SettingsHit::SunCalcLatPlus,
+    );
+
+    draw_text(
+        rt,
+        &s.lon_label,
+        &res.fmt_caption,
+        &rect(
+            layout.lat_plus.right + 6.0,
+            layout.lon_minus.top,
+            layout.lon_minus.left - 4.0,
+            layout.lon_minus.bottom,
+        ),
+        sec_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.lon_minus,
+        "−",
+        false,
+        state.hovered == SettingsHit::SunCalcLonMinus,
+    );
+    draw_text(
+        rt,
+        &format!("{:.0}°", state.settings.suncalc_lon),
+        &res.fmt_button,
+        &rect(
+            layout.lon_minus.right,
+            layout.lon_minus.top,
+            layout.lon_plus.left,
+            layout.lon_plus.bottom,
+        ),
+        text_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.lon_plus,
+        "+",
+        false,
+        state.hovered == SettingsHit::SunCalcLonPlus,
     );
 }
 
@@ -3829,6 +4067,48 @@ unsafe fn draw_tab_hotkeys(
         &s.add_hotkey_label,
         false,
         state.hovered == SettingsHit::HotkeyAdd,
+    );
+    draw_text(
+        rt,
+        &s.hotkey_step_label,
+        &res.fmt_caption,
+        &rect(
+            layout.hotkey_add_btn.right + 16.0,
+            layout.hotkey_step_minus.top,
+            layout.hotkey_step_minus.left - 6.0,
+            layout.hotkey_step_minus.bottom,
+        ),
+        sec_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.hotkey_step_minus,
+        "−",
+        false,
+        state.hovered == SettingsHit::HotkeyStepMinus,
+    );
+    draw_text(
+        rt,
+        &format!("{}%", state.settings.hotkey_percent),
+        &res.fmt_button,
+        &rect(
+            layout.hotkey_step_minus.right,
+            layout.hotkey_step_minus.top,
+            layout.hotkey_step_plus.left,
+            layout.hotkey_step_plus.bottom,
+        ),
+        text_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.hotkey_step_plus,
+        "+",
+        false,
+        state.hovered == SettingsHit::HotkeyStepPlus,
     );
 }
 

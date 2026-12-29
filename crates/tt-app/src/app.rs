@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ use tt_platform::cli::{BrightnessOp, CliArgs};
 use tt_platform::hotkey::{parse_accelerator, register_hotkey, unregister_hotkey};
 use tt_platform::pipe::{NamedPipeServer, PipeRequest};
 use tt_platform::single_instance::decode_copydata;
+use tt_platform::udp::UdpCommandServer;
+use tt_platform::window::is_point_over_taskbar;
 use tt_updater::{
     check_for_updates, download_and_verify, select_portable_asset, write_apply_script,
     UpdateManifest, UpdateStatus, DEFAULT_FEED_URL,
@@ -49,18 +52,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage,
-    RegisterClassExW, SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendNotifyMessageW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG,
-    SC_MONITORPOWER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU,
+    MSLLHOOKSTRUCT, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::ipc::{IpcClient, IpcMessage, WorkerStatus, WM_APP_IPC};
@@ -82,7 +86,34 @@ use crate::tray::{
 
 const WM_APP_UPDATE: u32 = 0x8000 + 3; // WM_APP + 3
 const WM_APP_PIPE: u32 = 0x8000 + 4; // WM_APP + 4
+const WM_APP_UDP: u32 = 0x8000 + 5; // WM_APP + 5
+const WM_APP_TASKBAR_WHEEL: u32 = 0x8000 + 6; // WM_APP + 6
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+static TASKBAR_WHEEL_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn taskbar_wheel_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        if is_point_over_taskbar(info.pt.x, info.pt.y) {
+            let hwnd_val = TASKBAR_WHEEL_TARGET_HWND.load(Ordering::Relaxed);
+            if hwnd_val != 0 {
+                let delta = ((info.mouseData >> 16) as i16) as isize;
+                let _ = PostMessageW(
+                    HWND(hwnd_val as *mut _),
+                    WM_APP_TASKBAR_WHEEL,
+                    WPARAM(delta as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
 const WM_RBUTTONUP_MSG: u32 = 0x0205;
 
@@ -104,6 +135,7 @@ pub struct LaunchOptions {
     pub show_on_start: bool,
     pub open_settings: bool,
     pub mock_mode: bool,
+    pub udp_mode: bool,
     pub theme_override: Option<ThemeMode>,
     pub initial_cli: Option<CliArgs>,
 }
@@ -180,6 +212,8 @@ struct AppState {
     update_rx: Option<Receiver<UpdateStatus>>,
     pipe_server: Option<NamedPipeServer>,
     pipe_rx: Option<Receiver<PipeRequest>>,
+    udp_server: Option<UdpCommandServer>,
+    udp_rx: Option<Receiver<PipeRequest>>,
     _power_guard: Option<PowerNotificationGuard>,
 }
 
@@ -528,17 +562,37 @@ impl AppState {
             let _ = GetMonitorInfoW(hmon, &mut mi);
             let work = mi.rcWork;
             let mon = mi.rcMonitor;
-            let gap = (12.0 * scale).round() as i32;
+            let gap = self
+                .settings
+                .override_taskbar_gap
+                .map(|g| (g as f32 * scale).round() as i32)
+                .unwrap_or_else(|| (12.0 * scale).round() as i32);
 
-            let x = if work.left > mon.left {
-                work.left + gap
-            } else {
-                (work.right - w - gap).max(work.left + gap)
-            };
-            let y = if work.top > mon.top {
-                work.top + gap
-            } else {
-                (work.bottom - h - gap).max(work.top + gap)
+            let pos_override = self.settings.override_taskbar_position.as_deref();
+            let (x, y) = match pos_override {
+                Some("top") => ((work.right - w - gap).max(work.left + gap), work.top + gap),
+                Some("left") => (work.left + gap, (work.bottom - h - gap).max(work.top + gap)),
+                Some("right") => (
+                    (work.right - w - gap).max(work.left + gap),
+                    (work.bottom - h - gap).max(work.top + gap),
+                ),
+                Some("bottom") => (
+                    (work.right - w - gap).max(work.left + gap),
+                    (work.bottom - h - gap).max(work.top + gap),
+                ),
+                _ => {
+                    let x = if work.left > mon.left {
+                        work.left + gap
+                    } else {
+                        (work.right - w - gap).max(work.left + gap)
+                    };
+                    let y = if work.top > mon.top {
+                        work.top + gap
+                    } else {
+                        (work.bottom - h - gap).max(work.top + gap)
+                    };
+                    (x, y)
+                }
             };
             (self.panel_hwnd, x, y, w, h)
         }
@@ -987,13 +1041,7 @@ impl AppState {
         }
     }
 
-    fn drain_pipe(&mut self) -> Vec<DeferredAction> {
-        let mut reqs = Vec::new();
-        if let Some(rx) = self.pipe_rx.as_ref() {
-            while let Ok(req) = rx.try_recv() {
-                reqs.push(req);
-            }
-        }
+    fn drain_pipe_requests(&mut self, reqs: Vec<PipeRequest>) -> Vec<DeferredAction> {
         let mut actions = Vec::new();
         for req in reqs {
             if req.args.list {
@@ -1005,6 +1053,26 @@ impl AppState {
             let _ = req.reply.try_send("ok".into());
         }
         actions
+    }
+
+    fn drain_pipe(&mut self) -> Vec<DeferredAction> {
+        let mut reqs = Vec::new();
+        if let Some(rx) = self.pipe_rx.as_ref() {
+            while let Ok(req) = rx.try_recv() {
+                reqs.push(req);
+            }
+        }
+        self.drain_pipe_requests(reqs)
+    }
+
+    fn drain_udp(&mut self) -> Vec<DeferredAction> {
+        let mut reqs = Vec::new();
+        if let Some(rx) = self.udp_rx.as_ref() {
+            while let Ok(req) = rx.try_recv() {
+                reqs.push(req);
+            }
+        }
+        self.drain_pipe_requests(reqs)
     }
 
     fn open_settings_file(&self) {
@@ -1040,8 +1108,7 @@ impl AppState {
         acts
     }
 
-    fn handle_hotkey_delta(&mut self, sign: i32) -> Vec<DeferredAction> {
-        let step = self.settings.hotkey_percent.clamp(1, 50) as i32 * sign;
+    fn handle_delta_with_step(&mut self, step: i32) -> Vec<DeferredAction> {
         let updates = apply_linked_delta_with_settings(&self.monitors, &self.settings, step, true);
         if updates.is_empty() {
             return Vec::new();
@@ -1066,6 +1133,11 @@ impl AppState {
         }
         self.update_tray_tooltip();
         vec![DeferredAction::ShowOverlay, DeferredAction::RenderPanel]
+    }
+
+    fn handle_hotkey_delta(&mut self, sign: i32) -> Vec<DeferredAction> {
+        let step = self.settings.hotkey_percent.clamp(1, 50) as i32 * sign;
+        self.handle_delta_with_step(step)
     }
 
     fn run_automation_tick(&mut self) -> Vec<DeferredAction> {
@@ -1425,6 +1497,11 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         add_hotkey_label: pick("SETTINGS_HOTKEYS_ADD", "+ Add Hotkey", "添加快捷键"),
         vcp_auto_label: fixed("Auto", "自动"),
         sun_fixed_label: fixed("Fixed", "固定"),
+        hotkey_step_label: fixed("Hotkey step", "快捷键步进"),
+        overlay_timeout_label: fixed("Overlay", "悬浮条时长"),
+        taskbar_pos_label: fixed("Taskbar", "任务栏位置"),
+        lat_label: fixed("Lat", "纬度"),
+        lon_label: fixed("Lon", "经度"),
     }
 }
 
@@ -1812,6 +1889,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             update_rx: None,
             pipe_server: None,
             pipe_rx: None,
+            udp_server: None,
+            udp_rx: None,
             _power_guard: None,
         }));
 
@@ -1894,8 +1973,22 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 s.pipe_server = Some(srv);
                 s.pipe_rx = Some(rx);
             }
+            if opts.udp_mode || s.settings.udp_enabled {
+                if let Ok((udp, rx)) = UdpCommandServer::start_default(
+                    s.settings.udp_port,
+                    panel_hwnd.0 as isize,
+                    WM_APP_UDP,
+                ) {
+                    s.udp_server = Some(udp);
+                    s.udp_rx = Some(rx);
+                }
+            }
             s._power_guard = PowerNotificationGuard::register(panel_hwnd).ok();
         }
+
+        TASKBAR_WHEEL_TARGET_HWND.store(panel_hwnd.0 as isize, Ordering::Relaxed);
+        let mouse_hook =
+            SetWindowsHookExW(WH_MOUSE_LL, Some(taskbar_wheel_hook_proc), hinstance, 0).ok();
 
         let mut startup_actions = vec![DeferredAction::SyncAutomationTimer];
         if opts.show_on_start {
@@ -1912,12 +2005,20 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             DispatchMessageW(&msg);
         }
 
+        TASKBAR_WHEEL_TARGET_HWND.store(0, Ordering::Relaxed);
+        if let Some(hook) = mouse_hook {
+            let _ = UnhookWindowsHookEx(hook);
+        }
         if let Ok(mut s) = state.try_borrow_mut() {
             unregister_all_hotkeys(panel_hwnd, &mut s.registered_hotkeys);
             if let Some(mut pipe) = s.pipe_server.take() {
                 pipe.shutdown();
             }
             s.pipe_rx = None;
+            if let Some(mut udp) = s.udp_server.take() {
+                udp.shutdown();
+            }
+            s.udp_rx = None;
             s._power_guard = None;
             if let Some(ipc) = s.ipc.take() {
                 ipc.shutdown();
@@ -2387,6 +2488,29 @@ unsafe extern "system" fn panel_wnd_proc(
                 .try_borrow_mut()
                 .ok()
                 .map(|mut s| s.drain_pipe())
+                .unwrap_or_default();
+            execute_actions(state, acts);
+            LRESULT(0)
+        }
+        WM_APP_UDP => {
+            let acts = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.drain_udp())
+                .unwrap_or_default();
+            execute_actions(state, acts);
+            LRESULT(0)
+        }
+        WM_APP_TASKBAR_WHEEL => {
+            let delta = wparam.0 as isize as i32;
+            let sign = if delta > 0 { 1 } else { -1 };
+            let acts = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| {
+                    let step = s.settings.scroll_amount.max(1) as i32 * sign;
+                    s.handle_delta_with_step(step)
+                })
                 .unwrap_or_default();
             execute_actions(state, acts);
             LRESULT(0)
@@ -2950,6 +3074,55 @@ unsafe extern "system" fn settings_wnd_proc(
                             };
                             changed = true;
                         }
+                    }
+                    SettingsHit::OverlayTimeoutMinus => {
+                        s.settings.overlay_timeout_ms =
+                            s.settings.overlay_timeout_ms.saturating_sub(500).max(500);
+                        changed = true;
+                    }
+                    SettingsHit::OverlayTimeoutPlus => {
+                        s.settings.overlay_timeout_ms =
+                            (s.settings.overlay_timeout_ms + 500).min(10_000);
+                        changed = true;
+                    }
+                    SettingsHit::TaskbarPosCycle => {
+                        s.settings.override_taskbar_position =
+                            match s.settings.override_taskbar_position.as_deref() {
+                                None => Some("bottom".into()),
+                                Some("bottom") => Some("top".into()),
+                                Some("top") => Some("left".into()),
+                                Some("left") => Some("right".into()),
+                                _ => None,
+                            };
+                        acts.push(DeferredAction::ResizePanelIfVisible);
+                        changed = true;
+                    }
+                    SettingsHit::SunCalcLatMinus => {
+                        s.settings.suncalc_lat = (s.settings.suncalc_lat - 1.0).clamp(-90.0, 90.0);
+                        changed = true;
+                    }
+                    SettingsHit::SunCalcLatPlus => {
+                        s.settings.suncalc_lat = (s.settings.suncalc_lat + 1.0).clamp(-90.0, 90.0);
+                        changed = true;
+                    }
+                    SettingsHit::SunCalcLonMinus => {
+                        s.settings.suncalc_lon =
+                            (s.settings.suncalc_lon - 1.0).clamp(-180.0, 180.0);
+                        changed = true;
+                    }
+                    SettingsHit::SunCalcLonPlus => {
+                        s.settings.suncalc_lon =
+                            (s.settings.suncalc_lon + 1.0).clamp(-180.0, 180.0);
+                        changed = true;
+                    }
+                    SettingsHit::HotkeyStepMinus => {
+                        s.settings.hotkey_percent =
+                            s.settings.hotkey_percent.saturating_sub(1).max(1);
+                        changed = true;
+                    }
+                    SettingsHit::HotkeyStepPlus => {
+                        s.settings.hotkey_percent = (s.settings.hotkey_percent + 1).min(25);
+                        changed = true;
                     }
                     SettingsHit::HotkeyAdd => {
                         if s.settings.hotkeys.len() < 6 {

@@ -70,10 +70,12 @@ fn main() {
         Err(_) => None,
     };
 
+    let udp_mode = raw_args.iter().any(|a| a.eq_ignore_ascii_case("--udp"));
     let opts = app::LaunchOptions {
         show_on_start: parsed.show_on_start || parsed.panel,
         open_settings: parsed.settings,
         mock_mode: parsed.mock,
+        udp_mode,
         theme_override,
         initial_cli: if parsed.is_action_command() {
             Some(parsed)

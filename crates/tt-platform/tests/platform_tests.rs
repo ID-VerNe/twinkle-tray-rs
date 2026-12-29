@@ -7,7 +7,7 @@ use tt_platform::{
     parse_accelerator, parse_args, parse_cycle_value, parse_pipe_line, parse_vcp_arg,
     point_in_rect, send_pipe_command, serialize_command, split_command_line,
     wheel_delta_to_brightness_step, BrightnessOp, HotkeyCombo, HotkeyCycleState, HotkeyParseError,
-    NamedPipeServer, VcpArg, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    NamedPipeServer, UdpCommandServer, VcpArg, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
 
 #[test]
@@ -303,6 +303,46 @@ fn named_pipe_server_roundtrip_and_clean_shutdown() {
 
     let resp = client.join().unwrap();
     assert_eq!(resp, r#"[{"num":1,"brightness":70}]"#);
+
+    server.shutdown();
+}
+
+#[test]
+fn udp_command_server_roundtrip_and_clean_shutdown() {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    let (mut server, rx) = UdpCommandServer::start("127.0.0.1:0", 0, 0).expect("start udp server");
+    let addr = server.local_addr();
+
+    let client = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set timeout");
+
+    // Test JSON list command
+    client
+        .send_to(br#"{"type":"list","data":false}"#, addr)
+        .unwrap();
+    let req = rx.recv_timeout(Duration::from_secs(2)).expect("recv list");
+    assert!(req.args.list);
+    req.reply
+        .send(r#"[{"num":1,"brightness":55}]"#.to_string())
+        .unwrap();
+
+    let mut buf = [0u8; 512];
+    let (n, _) = client.recv_from(&mut buf).expect("recv list reply");
+    assert_eq!(&buf[..n], br#"[{"num":1,"brightness":55}]"#);
+
+    // Test CLI set command
+    client.send_to(b"--All --Set=80", addr).unwrap();
+    let req = rx.recv_timeout(Duration::from_secs(2)).expect("recv set");
+    assert!(req.args.all);
+    assert_eq!(req.args.brightness, Some(BrightnessOp::Set(80)));
+    req.reply.send("OK".to_string()).unwrap();
+
+    let (n, _) = client.recv_from(&mut buf).expect("recv set reply");
+    assert_eq!(&buf[..n], b"OK");
 
     server.shutdown();
 }

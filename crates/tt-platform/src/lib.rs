@@ -4,6 +4,7 @@ pub mod error;
 pub mod hotkey;
 pub mod pipe;
 pub mod single_instance;
+pub mod udp;
 pub mod window;
 
 pub use autolaunch::{
@@ -28,6 +29,7 @@ pub use single_instance::{
     decode_copydata, find_window_and_forward, send_copydata_command, SingleInstanceGuard,
     COPYDATA_CLI_MAGIC, DEFAULT_MUTEX_NAME,
 };
+pub use udp::{UdpCommandServer, DEFAULT_UDP_PORT};
 pub use window::{
     get_foreground_window_info, is_point_over_taskbar, is_tray_window_class, point_in_rect,
     wheel_delta_to_brightness_step, ActiveWindowInfo, ScrollDirection,
