@@ -1,8 +1,11 @@
+use crate::logging::format_utc_filename_timestamp;
 use crate::storage::{StoragePaths, TransactionalFileSaver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -247,9 +250,165 @@ impl Default for AppSettings {
     }
 }
 
+/// Outcome of loading `settings.json` with `load_settings_checked`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsLoadStatus {
+    /// Settings file existed and deserialized cleanly.
+    Loaded,
+    /// Settings file did not exist (clean first run); defaults were returned.
+    DefaultFirstRun,
+    /// Settings file contained malformed JSON; a timestamped sibling backup was
+    /// created and defaults were returned.
+    RecoveredFromCorrupt { backup_path: PathBuf, error: String },
+    /// Settings file failed to load due to an I/O error or backup creation failed
+    /// (e.g., read-only directory). Defaults were returned and callers should avoid
+    /// silently overwriting the existing file.
+    FallbackWithError { error: String, backup_failed: bool },
+}
+
+/// Result returned by `load_settings_checked`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsLoadResult {
+    pub settings: AppSettings,
+    pub status: SettingsLoadStatus,
+}
+
+impl SettingsLoadResult {
+    /// Returns a user-facing warning message if loading did not succeed cleanly.
+    pub fn warning_message(&self) -> Option<String> {
+        match &self.status {
+            SettingsLoadStatus::Loaded | SettingsLoadStatus::DefaultFirstRun => None,
+            SettingsLoadStatus::RecoveredFromCorrupt { backup_path, .. } => {
+                let name = backup_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("settings.json.corrupt.bak");
+                Some(format!(
+                    "Settings were corrupted and backed up to {name}. Defaults loaded."
+                ))
+            }
+            SettingsLoadStatus::FallbackWithError {
+                error,
+                backup_failed,
+            } => {
+                if *backup_failed {
+                    Some(format!(
+                        "Settings could not be parsed or backed up ({error}). Auto-save paused."
+                    ))
+                } else {
+                    Some(format!(
+                        "Settings could not be read ({error}). Auto-save paused."
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when callers should avoid silently overwriting `settings.json`
+    /// on subsequent saves because an existing file could not be safely backed up.
+    pub fn should_block_overwrite(&self) -> bool {
+        matches!(self.status, SettingsLoadStatus::FallbackWithError { .. })
+    }
+}
+
 /// Resolves the default settings file path via `StoragePaths::default_paths()`.
 pub fn default_settings_path() -> PathBuf {
     StoragePaths::default_paths().settings_file()
+}
+
+/// Copies a corrupt settings file to a timestamped sibling backup, appending a
+/// numeric counter suffix if a backup already exists in the same second.
+fn quarantine_corrupt_settings_file(path: &Path) -> io::Result<PathBuf> {
+    let bytes = fs::read(path)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings.json");
+    let stamp = format_utc_filename_timestamp(SystemTime::now());
+
+    for counter in 0u32..10_000 {
+        let candidate_name = if counter == 0 {
+            format!("{file_name}.corrupt.{stamp}.bak")
+        } else {
+            format!("{file_name}.corrupt.{stamp}.{counter}.bak")
+        };
+        let candidate = parent.join(candidate_name);
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file
+                    .write_all(&bytes)
+                    .and_then(|_| file.flush())
+                    .and_then(|_| file.sync_all())
+                {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique corrupt settings backup filename",
+    ))
+}
+
+/// Loads settings from `path`, reporting status and quarantining malformed JSON
+/// into a timestamped sibling backup instead of silently discarding it.
+pub fn load_settings_checked(path: &Path) -> SettingsLoadResult {
+    match TransactionalFileSaver::read_object::<AppSettings>(path) {
+        Ok(settings) => SettingsLoadResult {
+            settings,
+            status: SettingsLoadStatus::Loaded,
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => SettingsLoadResult {
+            settings: AppSettings::default(),
+            status: SettingsLoadStatus::DefaultFirstRun,
+        },
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let err_msg = err.to_string();
+            match quarantine_corrupt_settings_file(path) {
+                Ok(backup_path) => SettingsLoadResult {
+                    settings: AppSettings::default(),
+                    status: SettingsLoadStatus::RecoveredFromCorrupt {
+                        backup_path,
+                        error: err_msg,
+                    },
+                },
+                Err(backup_err) => SettingsLoadResult {
+                    settings: AppSettings::default(),
+                    status: SettingsLoadStatus::FallbackWithError {
+                        error: format!("{err_msg}; backup failed: {backup_err}"),
+                        backup_failed: true,
+                    },
+                },
+            }
+        }
+        Err(err) => SettingsLoadResult {
+            settings: AppSettings::default(),
+            status: SettingsLoadStatus::FallbackWithError {
+                error: err.to_string(),
+                backup_failed: false,
+            },
+        },
+    }
+}
+
+/// Loads settings from the resolved default path with full status reporting and
+/// corrupt-file quarantine.
+pub fn load_settings_checked_default() -> SettingsLoadResult {
+    load_settings_checked(&default_settings_path())
 }
 
 /// Loads settings from `path`, falling back to `AppSettings::default()` if the file

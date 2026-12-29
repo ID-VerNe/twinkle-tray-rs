@@ -55,7 +55,6 @@ pub struct Palette {
     pub status_ok: D2D1_COLOR_F,
     pub status_warn: D2D1_COLOR_F,
     pub status_err: D2D1_COLOR_F,
-    #[allow(dead_code)]
     pub danger_hover_bg: D2D1_COLOR_F,
     pub badge_bg: D2D1_COLOR_F,
     pub tooltip_bg: D2D1_COLOR_F,

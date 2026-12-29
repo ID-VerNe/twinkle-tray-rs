@@ -216,3 +216,86 @@ impl MonitorInfo {
         ]
     }
 }
+
+/// Orders `monitors` in place according to `display_order`.
+///
+/// Each monitor is matched by `MonitorInfo.key` first (when non-empty), with
+/// `MonitorInfo.id` used as a fallback. Monitors not present in `display_order`
+/// are appended at the end in their original worker order. Duplicate keys in
+/// `display_order` resolve to their earliest position, and ties preserve
+/// original order.
+pub fn sort_monitors_by_display_order(monitors: &mut [MonitorInfo], display_order: &[String]) {
+    if display_order.is_empty() || monitors.len() <= 1 {
+        return;
+    }
+
+    monitors.sort_by_key(|m| {
+        if !m.key.is_empty() {
+            if let Some(pos) = display_order.iter().position(|entry| entry == &m.key) {
+                return pos;
+            }
+        }
+        if !m.id.is_empty() {
+            if let Some(pos) = display_order.iter().position(|entry| entry == &m.id) {
+                return pos;
+            }
+        }
+        usize::MAX
+    });
+}
+
+/// Updates `display_order` after reordering `connected_monitors` while preserving
+/// saved entries for temporarily disconnected monitors in their relative slots.
+pub fn update_display_order_preserving_disconnected(
+    existing_order: &[String],
+    connected_monitors: &[MonitorInfo],
+) -> Vec<String> {
+    use std::collections::HashSet;
+
+    let canonical_key = |m: &MonitorInfo| -> String {
+        if !m.key.is_empty() {
+            m.key.clone()
+        } else {
+            m.id.clone()
+        }
+    };
+
+    let mut connected_keys = connected_monitors.iter().map(canonical_key);
+    let mut seen_connected: HashSet<usize> = HashSet::new();
+    let mut seen_disconnected: HashSet<&str> = HashSet::new();
+    let mut result = Vec::with_capacity(existing_order.len().max(connected_monitors.len()));
+
+    for entry in existing_order {
+        if entry.is_empty() {
+            continue;
+        }
+        let matched_connected = connected_monitors
+            .iter()
+            .position(|m| !m.key.is_empty() && m.key == *entry)
+            .or_else(|| {
+                connected_monitors
+                    .iter()
+                    .position(|m| !m.id.is_empty() && m.id == *entry)
+            });
+
+        if let Some(ci) = matched_connected {
+            if seen_connected.insert(ci) {
+                if let Some(next_key) = connected_keys.next() {
+                    if !next_key.is_empty() {
+                        result.push(next_key);
+                    }
+                }
+            }
+        } else if seen_disconnected.insert(entry.as_str()) {
+            result.push(entry.clone());
+        }
+    }
+
+    for key in connected_keys {
+        if !key.is_empty() {
+            result.push(key);
+        }
+    }
+
+    result
+}

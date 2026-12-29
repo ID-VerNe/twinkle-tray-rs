@@ -21,7 +21,10 @@ pub use feature_values::{
     get_feature_maximum, get_feature_raw_range, scale_feature, unscale_feature,
 };
 pub use logging::{default_logger, format_utc_timestamp, RotatingLogger, DEFAULT_MAX_LOG_BYTES};
-pub use monitor::{InputSource, MonitorInfo, MonitorType};
+pub use monitor::{
+    sort_monitors_by_display_order, update_display_order_preserving_disconnected, InputSource,
+    MonitorInfo, MonitorType,
+};
 pub use protocol::{
     decode_json_line, encode_json_line, Event, Request, Response, WorkerConfig, WorkerMessage,
 };
@@ -30,9 +33,10 @@ pub use sentinel::{
     SentinelGuard, SentinelState,
 };
 pub use settings::{
-    default_settings_path, is_vcp_code_allowed, load_settings, load_settings_or_default,
-    save_settings, AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode,
-    HotkeyBinding, LightSensorConfig, OverlayStyle, ScheduleTransitionSpeed, ThemeMode,
+    default_settings_path, is_vcp_code_allowed, load_settings, load_settings_checked,
+    load_settings_checked_default, load_settings_or_default, save_settings, AdjustmentTimeRule,
+    AppSettings, AutomationPriority, BackdropMode, HotkeyBinding, LightSensorConfig, OverlayStyle,
+    ScheduleTransitionSpeed, SettingsLoadResult, SettingsLoadStatus, ThemeMode,
     DEFAULT_ALLOWED_VCP_CODES,
 };
 pub use storage::{StoragePaths, TransactionalFileSaver};

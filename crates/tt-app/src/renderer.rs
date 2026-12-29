@@ -34,6 +34,84 @@ pub const SETTINGS_WIDTH_DIP: f32 = 720.0;
 pub const SETTINGS_HEIGHT_DIP: f32 = 500.0;
 pub const SETTINGS_SIDEBAR_WIDTH_DIP: f32 = 188.0;
 
+/// Shared overlay window dimensions `(width_dip, height_dip)` for live windows and PNG previews.
+pub fn overlay_dimensions(monitor_count: usize, classic: bool) -> (f32, f32) {
+    if classic {
+        ((26.0 + 40.0 * monitor_count as f32).max(110.0), 138.0)
+    } else {
+        (OVERLAY_WIDTH_DIP, 24.0 + monitor_count as f32 * 28.0)
+    }
+}
+
+/// Pure geometry for a single vertical monitor column in the Classic OSD overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClassicOverlayColumn {
+    pub center_x: f32,
+    pub icon_center: D2D_POINT_2F,
+    pub track_rect: D2D_RECT_F,
+    pub value_rect: D2D_RECT_F,
+}
+
+impl ClassicOverlayColumn {
+    /// Computes the bottom-to-top filled rectangle for `brightness` (clamped to `0..=100`).
+    pub fn fill_rect(&self, brightness: u8) -> D2D_RECT_F {
+        let t = (brightness as f32 / 100.0).clamp(0.0, 1.0);
+        let track_h = (self.track_rect.bottom - self.track_rect.top).max(0.0);
+        let fill_top = self.track_rect.bottom - track_h * t;
+        rect(
+            self.track_rect.left,
+            fill_top,
+            self.track_rect.right,
+            self.track_rect.bottom,
+        )
+    }
+}
+
+/// Computes horizontally centered Classic OSD vertical columns inside `(width, height)`.
+pub fn compute_classic_overlay_columns(
+    monitor_count: usize,
+    width: f32,
+    height: f32,
+) -> Vec<ClassicOverlayColumn> {
+    if monitor_count == 0 {
+        return Vec::new();
+    }
+    let col_w = 40.0;
+    let group_w = monitor_count as f32 * col_w;
+    let start_x = (width - group_w) * 0.5;
+    let icon_y = 22.0;
+    let track_top = 36.0;
+    let track_bottom = (height - 34.0).max(track_top + 4.0);
+    let track_half_w = 2.0;
+    let val_top = height - 28.0;
+    let val_bottom = height - 8.0;
+
+    let mut cols = Vec::with_capacity(monitor_count);
+    for i in 0..monitor_count {
+        let center_x = start_x + (i as f32 + 0.5) * col_w;
+        cols.push(ClassicOverlayColumn {
+            center_x,
+            icon_center: D2D_POINT_2F {
+                x: center_x,
+                y: icon_y,
+            },
+            track_rect: rect(
+                center_x - track_half_w,
+                track_top,
+                center_x + track_half_w,
+                track_bottom,
+            ),
+            value_rect: rect(
+                center_x - col_w * 0.5,
+                val_top,
+                center_x + col_w * 0.5,
+                val_bottom,
+            ),
+        });
+    }
+    cols
+}
+
 pub const FOOTER_HEIGHT_DIP: f32 = 52.0;
 const PANEL_PAD_X: f32 = 20.0;
 const PANEL_PAD_TOP: f32 = 18.0;
@@ -334,20 +412,20 @@ pub struct PanelBanner {
     pub quarantined_monitor_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelHit {
     None,
     BannerRetry,
     BannerReenableDdc,
     BannerDismiss,
-    BrightnessSlider(usize),
-    ContrastSlider(usize),
-    VolumeSlider(usize),
-    SdrSlider(usize),
-    MuteToggle(usize),
-    InputButton(usize, u16),
-    PowerButton(usize),
-    FeaturesToggle(usize),
+    BrightnessSlider(String),
+    ContrastSlider(String),
+    VolumeSlider(String),
+    SdrSlider(String),
+    MuteToggle(String),
+    InputButton(String, u16),
+    PowerButton(String),
+    FeaturesToggle(String),
     FooterPowerButton,
     LinkButton,
     RefreshButton,
@@ -421,6 +499,9 @@ pub enum SettingsHit {
     TrayStylePercent,
     OpenSettingsFile,
     ResetSettings,
+    ConfirmResetSettings,
+    CancelResetSettings,
+    DismissSettingsWarning,
     GenerateReport,
     // Monitors
     MonitorMoveUp(usize),
@@ -507,7 +588,7 @@ pub struct InputPillLayout {
 
 #[derive(Debug, Clone)]
 pub struct MonitorRowLayout {
-    pub index: usize,
+    pub monitor_id: String,
     pub icon_center: D2D_POINT_2F,
     pub name_rect: D2D_RECT_F,
     pub badge_rect: D2D_RECT_F,
@@ -856,7 +937,7 @@ impl PanelLayout {
                 }
 
                 rows.push(MonitorRowLayout {
-                    index: idx,
+                    monitor_id: m.id.clone(),
                     icon_center,
                     name_rect,
                     badge_rect,
@@ -945,6 +1026,10 @@ impl PanelLayout {
         }
     }
 
+    pub fn row_by_id(&self, monitor_id: &str) -> Option<&MonitorRowLayout> {
+        self.rows.iter().find(|r| r.monitor_id == monitor_id)
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> PanelHit {
         if let Some(r) = self.banner_retry_rect {
             if hit_rect(r, x, y) {
@@ -981,40 +1066,40 @@ impl PanelLayout {
         for row in &self.rows {
             if let Some(r) = row.features_toggle_rect {
                 if hit_rect(r, x, y) {
-                    return PanelHit::FeaturesToggle(row.index);
+                    return PanelHit::FeaturesToggle(row.monitor_id.clone());
                 }
             }
             if let Some(r) = row.power_btn_rect {
                 if hit_rect(r, x, y) {
-                    return PanelHit::PowerButton(row.index);
+                    return PanelHit::PowerButton(row.monitor_id.clone());
                 }
             }
             if hit_rect(row.brightness_slider.hit, x, y) {
-                return PanelHit::BrightnessSlider(row.index);
+                return PanelHit::BrightnessSlider(row.monitor_id.clone());
             }
             if let Some(cs) = row.contrast_slider {
                 if hit_rect(cs.hit, x, y) {
-                    return PanelHit::ContrastSlider(row.index);
+                    return PanelHit::ContrastSlider(row.monitor_id.clone());
                 }
             }
             if let Some(mb) = row.mute_btn_rect {
                 if hit_rect(mb, x, y) {
-                    return PanelHit::MuteToggle(row.index);
+                    return PanelHit::MuteToggle(row.monitor_id.clone());
                 }
             }
             if let Some(vs) = row.volume_slider {
                 if hit_rect(vs.hit, x, y) {
-                    return PanelHit::VolumeSlider(row.index);
+                    return PanelHit::VolumeSlider(row.monitor_id.clone());
                 }
             }
             if let Some(ss) = row.sdr_slider {
                 if hit_rect(ss.hit, x, y) {
-                    return PanelHit::SdrSlider(row.index);
+                    return PanelHit::SdrSlider(row.monitor_id.clone());
                 }
             }
             for pill in &row.input_pills {
                 if hit_rect(pill.rect, x, y) {
-                    return PanelHit::InputButton(row.index, pill.code);
+                    return PanelHit::InputButton(row.monitor_id.clone(), pill.code);
                 }
             }
         }
@@ -1078,6 +1163,8 @@ pub struct SettingsLayout {
     pub scroll_y: f32,
     pub max_scroll: f32,
     // General
+    pub warning_banner_rect: Option<D2D_RECT_F>,
+    pub warning_dismiss_btn: Option<D2D_RECT_F>,
     pub theme_btns: [D2D_RECT_F; 3],
     pub backdrop_btns: [D2D_RECT_F; 3],
     pub overlay_style_btns: [D2D_RECT_F; 2],
@@ -1096,7 +1183,9 @@ pub struct SettingsLayout {
     pub sleep_action_btns: [D2D_RECT_F; 2],
     pub open_settings_btn: D2D_RECT_F,
     pub reset_settings_btn: D2D_RECT_F,
-    pub generate_report_btn: D2D_RECT_F,
+    pub reset_confirm_btn: Option<D2D_RECT_F>,
+    pub reset_cancel_btn: Option<D2D_RECT_F>,
+    pub generate_report_btn: Option<D2D_RECT_F>,
     // Monitors
     pub monitor_cards: Vec<MonitorCardLayout>,
     // Features
@@ -1138,6 +1227,7 @@ pub struct SettingsLayout {
 }
 
 impl SettingsLayout {
+    #[allow(clippy::too_many_arguments)]
     pub fn compute(
         width: f32,
         height: f32,
@@ -1146,6 +1236,8 @@ impl SettingsLayout {
         rules_len: usize,
         hotkeys_len: usize,
         scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
     ) -> Self {
         let sb_w = SETTINGS_SIDEBAR_WIDTH_DIP;
         let sidebar_rect = rect(0.0, 0.0, sb_w, height);
@@ -1158,26 +1250,27 @@ impl SettingsLayout {
         let content_left = sb_w + 26.0;
         let content_right = width - 26.0;
         let toggle_w = 42.0;
-        let toggle_h = 21.0;
+        let toggle_h = if has_warning_banner { 20.0 } else { 21.0 };
         let toggle_left = content_right - toggle_w;
+        let seg_h = if has_warning_banner { 23.0 } else { 24.0 };
 
         let make_segs3 = |y: f32| {
             let seg_w = 64.0;
             let seg_gap = 4.0;
             let left = content_right - (seg_w * 3.0 + seg_gap * 2.0);
             [
-                rect(left, y, left + seg_w, y + 24.0),
+                rect(left, y, left + seg_w, y + seg_h),
                 rect(
                     left + seg_w + seg_gap,
                     y,
                     left + seg_w * 2.0 + seg_gap,
-                    y + 24.0,
+                    y + seg_h,
                 ),
                 rect(
                     left + (seg_w + seg_gap) * 2.0,
                     y,
                     left + seg_w * 3.0 + seg_gap * 2.0,
-                    y + 24.0,
+                    y + seg_h,
                 ),
             ]
         };
@@ -1187,42 +1280,97 @@ impl SettingsLayout {
             let seg_gap = 4.0;
             let left = content_right - (seg_w * 2.0 + seg_gap);
             [
-                rect(left, y, left + seg_w, y + 24.0),
+                rect(left, y, left + seg_w, y + seg_h),
                 rect(
                     left + seg_w + seg_gap,
                     y,
                     left + seg_w * 2.0 + seg_gap,
-                    y + 24.0,
+                    y + seg_h,
                 ),
             ]
         };
 
+        // Optional recovery / save warning banner at top of General tab
+        let (warning_banner_rect, warning_dismiss_btn) = if has_warning_banner {
+            let br = rect(content_left, 62.0, content_right, 94.0);
+            let dismiss = rect(
+                br.right - 68.0,
+                br.top + 4.0,
+                br.right - 6.0,
+                br.bottom - 4.0,
+            );
+            (Some(br), Some(dismiss))
+        } else {
+            (None, None)
+        };
+
         // General tab rows (tight clean spacing leaving room for bottom utility buttons)
-        let theme_btns = make_segs3(68.0);
-        let backdrop_btns = make_segs3(98.0);
-        let overlay_style_btns = make_segs2(128.0);
-        let tray_style_btns = make_segs2(158.0);
-        let sleep_action_btns = make_segs2(188.0);
-        let taskbar_pos_btn = rect(content_right - 118.0, 218.0, content_right, 244.0);
-        let toggle_auto_launch = rect(toggle_left, 252.0, content_right, 252.0 + toggle_h);
-        let toggle_linked = rect(toggle_left, 276.0, content_right, 276.0 + toggle_h);
-        let toggle_percentage = rect(toggle_left, 300.0, content_right, 300.0 + toggle_h);
-        let toggle_compact = rect(toggle_left, 324.0, content_right, 324.0 + toggle_h);
-        let toggle_hide_lid = rect(toggle_left, 348.0, content_right, 348.0 + toggle_h);
-        let toggle_mock = rect(toggle_left, 372.0, content_right, 372.0 + toggle_h);
-        let scroll_minus = rect(content_left + 114.0, 404.0, content_left + 138.0, 428.0);
+        let (seg_y0, seg_step, tog_y0, tog_step, step_y) = if has_warning_banner {
+            (100.0, 28.0, 270.0, 22.0, 410.0)
+        } else {
+            (68.0, 30.0, 252.0, 24.0, 404.0)
+        };
+        let theme_btns = make_segs3(seg_y0);
+        let backdrop_btns = make_segs3(seg_y0 + seg_step);
+        let overlay_style_btns = make_segs2(seg_y0 + seg_step * 2.0);
+        let tray_style_btns = make_segs2(seg_y0 + seg_step * 3.0);
+        let sleep_action_btns = make_segs2(seg_y0 + seg_step * 4.0);
+        let tb_y = seg_y0 + seg_step * 5.0;
+        let taskbar_pos_btn = rect(
+            content_right - 118.0,
+            tb_y,
+            content_right,
+            tb_y + seg_h + 2.0,
+        );
+        let toggle_auto_launch = rect(toggle_left, tog_y0, content_right, tog_y0 + toggle_h);
+        let toggle_linked = rect(
+            toggle_left,
+            tog_y0 + tog_step,
+            content_right,
+            tog_y0 + tog_step + toggle_h,
+        );
+        let toggle_percentage = rect(
+            toggle_left,
+            tog_y0 + tog_step * 2.0,
+            content_right,
+            tog_y0 + tog_step * 2.0 + toggle_h,
+        );
+        let toggle_compact = rect(
+            toggle_left,
+            tog_y0 + tog_step * 3.0,
+            content_right,
+            tog_y0 + tog_step * 3.0 + toggle_h,
+        );
+        let toggle_hide_lid = rect(
+            toggle_left,
+            tog_y0 + tog_step * 4.0,
+            content_right,
+            tog_y0 + tog_step * 4.0 + toggle_h,
+        );
+        let toggle_mock = rect(
+            toggle_left,
+            tog_y0 + tog_step * 5.0,
+            content_right,
+            tog_y0 + tog_step * 5.0 + toggle_h,
+        );
+        let scroll_minus = rect(
+            content_left + 114.0,
+            step_y,
+            content_left + 138.0,
+            step_y + 24.0,
+        );
         let scroll_plus = rect(
             scroll_minus.right + 30.0,
-            404.0,
+            step_y,
             scroll_minus.right + 54.0,
-            428.0,
+            step_y + 24.0,
         );
-        let overlay_timeout_plus = rect(content_right - 24.0, 404.0, content_right, 428.0);
+        let overlay_timeout_plus = rect(content_right - 24.0, step_y, content_right, step_y + 24.0);
         let overlay_timeout_minus = rect(
             overlay_timeout_plus.left - 70.0,
-            404.0,
+            step_y,
             overlay_timeout_plus.left - 46.0,
-            428.0,
+            step_y + 24.0,
         );
         let open_settings_btn = rect(
             content_left,
@@ -1236,12 +1384,29 @@ impl SettingsLayout {
             open_settings_btn.right + 120.0,
             height - 14.0,
         );
-        let generate_report_btn = rect(
-            reset_settings_btn.right + 8.0,
-            height - 44.0,
-            reset_settings_btn.right + 134.0,
-            height - 14.0,
-        );
+        let (reset_confirm_btn, reset_cancel_btn, generate_report_btn) = if reset_confirm_pending {
+            let confirm = rect(
+                open_settings_btn.right + 8.0,
+                height - 44.0,
+                open_settings_btn.right + 120.0,
+                height - 14.0,
+            );
+            let cancel = rect(
+                confirm.right + 6.0,
+                height - 44.0,
+                confirm.right + 72.0,
+                height - 14.0,
+            );
+            (Some(confirm), Some(cancel), None)
+        } else {
+            let report = rect(
+                reset_settings_btn.right + 8.0,
+                height - 44.0,
+                reset_settings_btn.right + 134.0,
+                height - 14.0,
+            );
+            (None, None, Some(report))
+        };
 
         // Viewport for scrollable content (keeps cards cleanly above Close button)
         let viewport = rect(content_left - 2.0, 66.0, content_right + 2.0, height - 52.0);
@@ -1573,6 +1738,8 @@ impl SettingsLayout {
             viewport,
             scroll_y: clamped_scroll,
             max_scroll,
+            warning_banner_rect,
+            warning_dismiss_btn,
             theme_btns,
             backdrop_btns,
             overlay_style_btns,
@@ -1591,6 +1758,8 @@ impl SettingsLayout {
             sleep_action_btns,
             open_settings_btn,
             reset_settings_btn,
+            reset_confirm_btn,
+            reset_cancel_btn,
             generate_report_btn,
             monitor_cards,
             toggle_feat_contrast,
@@ -1638,6 +1807,11 @@ impl SettingsLayout {
         }
         match self.active_tab {
             SettingsTab::General => {
+                if let Some(r) = self.warning_dismiss_btn {
+                    if hit_rect(r, x, y) {
+                        return SettingsHit::DismissSettingsWarning;
+                    }
+                }
                 if hit_rect(self.theme_btns[0], x, y) {
                     return SettingsHit::ThemeSystem;
                 }
@@ -1710,11 +1884,23 @@ impl SettingsLayout {
                 if hit_rect(self.open_settings_btn, x, y) {
                     return SettingsHit::OpenSettingsFile;
                 }
-                if hit_rect(self.reset_settings_btn, x, y) {
+                if let Some(confirm_r) = self.reset_confirm_btn {
+                    if hit_rect(confirm_r, x, y) {
+                        return SettingsHit::ConfirmResetSettings;
+                    }
+                }
+                if let Some(cancel_r) = self.reset_cancel_btn {
+                    if hit_rect(cancel_r, x, y) {
+                        return SettingsHit::CancelResetSettings;
+                    }
+                }
+                if self.reset_confirm_btn.is_none() && hit_rect(self.reset_settings_btn, x, y) {
                     return SettingsHit::ResetSettings;
                 }
-                if hit_rect(self.generate_report_btn, x, y) {
-                    return SettingsHit::GenerateReport;
+                if let Some(report_r) = self.generate_report_btn {
+                    if hit_rect(report_r, x, y) {
+                        return SettingsHit::GenerateReport;
+                    }
                 }
             }
             SettingsTab::Monitors => {
@@ -1904,8 +2090,8 @@ pub struct PanelRenderState<'a> {
     pub settings: &'a AppSettings,
     pub worker_status: WorkerStatus,
     pub expanded_features: &'a HashSet<String>,
-    pub hovered: PanelHit,
-    pub active_slider: Option<(usize, SliderKind)>,
+    pub hovered: &'a PanelHit,
+    pub active_slider: Option<(&'a str, SliderKind)>,
     pub backdrop_transparent: bool,
     pub rounded_clip: bool,
     pub banner: Option<&'a PanelBanner>,
@@ -1948,6 +2134,8 @@ pub struct SettingsRenderState<'a> {
     pub scroll_y: f32,
     pub update: UpdateViewState<'a>,
     pub report_status: Option<&'a str>,
+    pub settings_warning: Option<&'a str>,
+    pub reset_confirm_pending: bool,
     pub strings: &'a PanelStrings,
 }
 
@@ -1965,6 +2153,7 @@ pub struct RenderResources {
     pub fmt_button: IDWriteTextFormat,
     pub fmt_pill: IDWriteTextFormat,
     pub fmt_overlay_val: IDWriteTextFormat,
+    pub fmt_overlay_val_center: IDWriteTextFormat,
     pub fmt_caption: IDWriteTextFormat,
 }
 
@@ -2090,6 +2279,14 @@ impl RenderResources {
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
             )?;
 
+            let fmt_overlay_val_center = make_text_format(
+                &dwrite_factory,
+                w!("Segoe UI Variable Text"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                13.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+
             let fmt_caption = make_text_format(
                 &dwrite_factory,
                 w!("Segoe UI Variable Small"),
@@ -2112,6 +2309,7 @@ impl RenderResources {
                 fmt_button,
                 fmt_pill,
                 fmt_overlay_val,
+                fmt_overlay_val_center,
                 fmt_caption,
             })
         }
@@ -2264,7 +2462,7 @@ pub fn draw_brightness_panel(
             draw_empty_state(rt, res, palette, state.hovered, state.strings, layout);
         } else {
             for row in &layout.rows {
-                if let Some(m) = state.monitors.get(row.index) {
+                if let Some(m) = state.monitors.iter().find(|m| m.id == row.monitor_id) {
                     draw_monitor_row(rt, res, palette, state, row, m, layout.compact);
                 }
             }
@@ -2312,7 +2510,7 @@ pub fn draw_brightness_panel(
             res,
             palette,
             layout.power_btn,
-            state.hovered == PanelHit::FooterPowerButton,
+            *state.hovered == PanelHit::FooterPowerButton,
             false,
             IconKind::Power,
         );
@@ -2321,7 +2519,7 @@ pub fn draw_brightness_panel(
             res,
             palette,
             layout.link_btn,
-            state.hovered == PanelHit::LinkButton,
+            *state.hovered == PanelHit::LinkButton,
             state.settings.linked_levels,
             IconKind::Link,
         );
@@ -2330,7 +2528,7 @@ pub fn draw_brightness_panel(
             res,
             palette,
             layout.refresh_btn,
-            state.hovered == PanelHit::RefreshButton,
+            *state.hovered == PanelHit::RefreshButton,
             false,
             IconKind::Refresh,
         );
@@ -2339,7 +2537,7 @@ pub fn draw_brightness_panel(
             res,
             palette,
             layout.settings_btn,
-            state.hovered == PanelHit::SettingsButton,
+            *state.hovered == PanelHit::SettingsButton,
             false,
             IconKind::Settings,
         );
@@ -2472,7 +2670,7 @@ fn draw_panel_banner(
                 r,
                 &state.strings.retry,
                 false,
-                state.hovered == PanelHit::BannerRetry,
+                *state.hovered == PanelHit::BannerRetry,
             );
         }
         if let Some(r) = layout.banner_reenable_rect {
@@ -2483,7 +2681,7 @@ fn draw_panel_banner(
                 r,
                 &state.strings.reenable_ddc_label,
                 true,
-                state.hovered == PanelHit::BannerReenableDdc,
+                *state.hovered == PanelHit::BannerReenableDdc,
             );
         }
         if let Some(r) = layout.banner_dismiss_rect {
@@ -2494,7 +2692,7 @@ fn draw_panel_banner(
                 r,
                 &state.strings.dismiss_label,
                 false,
-                state.hovered == PanelHit::BannerDismiss,
+                *state.hovered == PanelHit::BannerDismiss,
             );
         }
     }
@@ -2504,7 +2702,7 @@ fn draw_empty_state(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
     palette: &Palette,
-    hovered: PanelHit,
+    hovered: &PanelHit,
     strings: &PanelStrings,
     layout: &PanelLayout,
 ) {
@@ -2544,7 +2742,7 @@ fn draw_empty_state(
             let _ = res.fmt_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
         if let Some(btn_rect) = layout.empty_retry_rect {
-            let bg = if hovered == PanelHit::RetryButton {
+            let bg = if *hovered == PanelHit::RetryButton {
                 palette.button_hover
             } else {
                 palette.button_bg
@@ -2639,7 +2837,8 @@ fn draw_monitor_row(
 
         // Per-monitor Power / Sleep button
         if let Some(power_rect) = row.power_btn_rect {
-            let hovered = state.hovered == PanelHit::PowerButton(row.index);
+            let hovered =
+                matches!(state.hovered, PanelHit::PowerButton(id) if id == &row.monitor_id);
             let active = !monitor.power_on;
             draw_small_icon_btn(
                 rt,
@@ -2658,7 +2857,8 @@ fn draw_monitor_row(
 
         // Expand/collapse features chevron
         if let Some(toggle_rect) = row.features_toggle_rect {
-            let hovered = state.hovered == PanelHit::FeaturesToggle(row.index);
+            let hovered =
+                matches!(state.hovered, PanelHit::FeaturesToggle(id) if id == &row.monitor_id);
             let expanded = state.expanded_features.contains(&monitor.id);
             draw_small_icon_btn(
                 rt,
@@ -2679,8 +2879,11 @@ fn draw_monitor_row(
         }
 
         // Main Brightness slider
-        let is_hover = state.hovered == PanelHit::BrightnessSlider(row.index);
-        let is_drag = state.active_slider == Some((row.index, SliderKind::Brightness));
+        let is_hover =
+            matches!(state.hovered, PanelHit::BrightnessSlider(id) if id == &row.monitor_id);
+        let is_drag = state
+            .active_slider
+            .is_some_and(|(id, kind)| id == row.monitor_id && kind == SliderKind::Brightness);
         let main_value = if uses_gamma_slider(monitor, state.settings) {
             monitor.gamma_brightness.unwrap_or(monitor.brightness)
         } else {
@@ -2720,8 +2923,11 @@ fn draw_monitor_row(
                 IconKind::Contrast,
                 &secondary_brush,
             );
-            let c_hover = state.hovered == PanelHit::ContrastSlider(row.index);
-            let c_drag = state.active_slider == Some((row.index, SliderKind::Contrast));
+            let c_hover =
+                matches!(state.hovered, PanelHit::ContrastSlider(id) if id == &row.monitor_id);
+            let c_drag = state
+                .active_slider
+                .is_some_and(|(id, kind)| id == row.monitor_id && kind == SliderKind::Contrast);
             draw_fluent_slider(
                 rt,
                 palette,
@@ -2745,7 +2951,8 @@ fn draw_monitor_row(
         if let (Some(v_slider), Some(v_val_rect), Some(mute_rect)) =
             (row.volume_slider, row.volume_value_rect, row.mute_btn_rect)
         {
-            let m_hover = state.hovered == PanelHit::MuteToggle(row.index);
+            let m_hover =
+                matches!(state.hovered, PanelHit::MuteToggle(id) if id == &row.monitor_id);
             let icon = if monitor.muted {
                 IconKind::VolumeMuted
             } else {
@@ -2769,8 +2976,11 @@ fn draw_monitor_row(
                 icon_col,
             );
 
-            let v_hover = state.hovered == PanelHit::VolumeSlider(row.index);
-            let v_drag = state.active_slider == Some((row.index, SliderKind::Volume));
+            let v_hover =
+                matches!(state.hovered, PanelHit::VolumeSlider(id) if id == &row.monitor_id);
+            let v_drag = state
+                .active_slider
+                .is_some_and(|(id, kind)| id == row.monitor_id && kind == SliderKind::Volume);
             let v_alpha = if monitor.muted { alpha * 0.45 } else { alpha };
             draw_fluent_slider(
                 rt,
@@ -2805,8 +3015,10 @@ fn draw_monitor_row(
                 .sdr_white_level_nits
                 .map(|n| ((n - 80.0) / 4.0).clamp(0.0, 100.0).round() as u8)
                 .unwrap_or(50);
-            let s_hover = state.hovered == PanelHit::SdrSlider(row.index);
-            let s_drag = state.active_slider == Some((row.index, SliderKind::Sdr));
+            let s_hover = matches!(state.hovered, PanelHit::SdrSlider(id) if id == &row.monitor_id);
+            let s_drag = state
+                .active_slider
+                .is_some_and(|(id, kind)| id == row.monitor_id && kind == SliderKind::Sdr);
             draw_fluent_slider(
                 rt,
                 palette,
@@ -2842,7 +3054,10 @@ fn draw_monitor_row(
             }
             for pill in &row.input_pills {
                 let active = monitor.current_input == Some(pill.code);
-                let hovered = state.hovered == PanelHit::InputButton(row.index, pill.code);
+                let hovered = matches!(
+                    state.hovered,
+                    PanelHit::InputButton(id, code) if id == &row.monitor_id && *code == pill.code
+                );
                 draw_input_pill(
                     rt,
                     res,
@@ -3113,9 +3328,36 @@ pub fn draw_overlay(
             Err(_) => return,
         };
 
+        if classic {
+            let cols = compute_classic_overlay_columns(monitors.len(), width, height);
+            for (m, col) in monitors.iter().zip(cols.iter()) {
+                let icon = if m.is_internal || m.monitor_type == MonitorType::Wmi {
+                    IconKind::Laptop
+                } else {
+                    IconKind::Monitor
+                };
+                draw_vector_icon(rt, res, col.icon_center, 6.5, icon, &sec_brush);
+
+                rt.FillRectangle(&col.track_rect, &track_brush);
+                let fill = col.fill_rect(m.brightness);
+                if fill.bottom > fill.top {
+                    rt.FillRectangle(&fill, &fill_brush);
+                }
+
+                draw_text(
+                    rt,
+                    &format!("{}", m.brightness),
+                    &res.fmt_overlay_val_center,
+                    &col.value_rect,
+                    &text_brush,
+                );
+            }
+            return;
+        }
+
         let mut y = 12.0;
-        let track_half = if classic { 1.0 } else { 2.0 };
-        let track_r = if classic { 0.0 } else { 2.0 };
+        let track_half = 2.0;
+        let track_r = 2.0;
         for m in monitors {
             let cy = y + 14.0;
             let icon = if m.is_internal || m.monitor_type == MonitorType::Wmi {
@@ -3179,6 +3421,8 @@ pub fn draw_settings_window(
             state.settings.adjustment_times.len(),
             state.settings.hotkeys.len(),
             state.scroll_y,
+            state.reset_confirm_pending,
+            state.settings_warning.is_some(),
         );
 
         let bg_color = if state.backdrop_transparent {
@@ -3402,11 +3646,54 @@ unsafe fn draw_tab_general(
     let cl = layout.content_left;
     let s = state.strings;
 
+    if let (Some(warn_msg), Some(br)) = (state.settings_warning, layout.warning_banner_rect) {
+        let fill = with_alpha(palette.status_warn, 0.14);
+        let border = with_alpha(palette.status_warn, 0.55);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: br,
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        if let Ok(bg_brush) = rt.CreateSolidColorBrush(&fill, None) {
+            rt.FillRoundedRectangle(&rr, &bg_brush);
+        }
+        if let Ok(border_brush) = rt.CreateSolidColorBrush(&border, None) {
+            rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+        }
+        let msg_right = layout
+            .warning_dismiss_btn
+            .map(|d| d.left - 8.0)
+            .unwrap_or(br.right - 8.0);
+        draw_text(
+            rt,
+            warn_msg,
+            &res.fmt_caption,
+            &rect(br.left + 10.0, br.top + 2.0, msg_right, br.bottom - 2.0),
+            text_brush,
+        );
+        if let Some(dismiss_r) = layout.warning_dismiss_btn {
+            draw_segment_button(
+                rt,
+                res,
+                palette,
+                dismiss_r,
+                &s.dismiss_label,
+                false,
+                state.hovered == SettingsHit::DismissSettingsWarning,
+            );
+        }
+    }
+
     draw_text(
         rt,
         &s.theme_label,
         &res.fmt_body,
-        &rect(cl, 70.0, cl + 180.0, 98.0),
+        &rect(
+            cl,
+            layout.theme_btns[0].top,
+            cl + 180.0,
+            layout.theme_btns[0].bottom,
+        ),
         text_brush,
     );
     let theme_labels = [
@@ -3440,7 +3727,12 @@ unsafe fn draw_tab_general(
         rt,
         &s.backdrop_label,
         &res.fmt_body,
-        &rect(cl, 102.0, cl + 180.0, 130.0),
+        &rect(
+            cl,
+            layout.backdrop_btns[0].top,
+            cl + 180.0,
+            layout.backdrop_btns[0].bottom,
+        ),
         text_brush,
     );
     let bd_labels = [
@@ -3474,7 +3766,12 @@ unsafe fn draw_tab_general(
         rt,
         &s.overlay_style_label,
         &res.fmt_body,
-        &rect(cl, 134.0, cl + 180.0, 162.0),
+        &rect(
+            cl,
+            layout.overlay_style_btns[0].top,
+            cl + 180.0,
+            layout.overlay_style_btns[0].bottom,
+        ),
         text_brush,
     );
     draw_segment_button(
@@ -3500,7 +3797,12 @@ unsafe fn draw_tab_general(
         rt,
         &s.tray_style_label,
         &res.fmt_body,
-        &rect(cl, 166.0, cl + 180.0, 194.0),
+        &rect(
+            cl,
+            layout.tray_style_btns[0].top,
+            cl + 180.0,
+            layout.tray_style_btns[0].bottom,
+        ),
         text_brush,
     );
     let is_percent = state
@@ -3530,7 +3832,12 @@ unsafe fn draw_tab_general(
         rt,
         &s.sleep_action_label,
         &res.fmt_body,
-        &rect(cl, 188.0, cl + 180.0, 216.0),
+        &rect(
+            cl,
+            layout.sleep_action_btns[0].top,
+            cl + 180.0,
+            layout.sleep_action_btns[0].bottom,
+        ),
         text_brush,
     );
     let is_ddc_sleep = state.settings.sleep_action.eq_ignore_ascii_case("ddc");
@@ -3557,7 +3864,12 @@ unsafe fn draw_tab_general(
         rt,
         &s.taskbar_pos_label,
         &res.fmt_body,
-        &rect(cl, 218.0, layout.taskbar_pos_btn.left - 12.0, 244.0),
+        &rect(
+            cl,
+            layout.taskbar_pos_btn.top,
+            layout.taskbar_pos_btn.left - 12.0,
+            layout.taskbar_pos_btn.bottom,
+        ),
         text_brush,
     );
     let tb_label = match state
@@ -3636,7 +3948,12 @@ unsafe fn draw_tab_general(
         rt,
         &s.scroll_step_label,
         &res.fmt_body,
-        &rect(cl, 404.0, layout.scroll_minus.left - 6.0, 428.0),
+        &rect(
+            cl,
+            layout.scroll_minus.top,
+            layout.scroll_minus.left - 6.0,
+            layout.scroll_minus.bottom,
+        ),
         text_brush,
     );
     draw_segment_button(
@@ -3654,9 +3971,9 @@ unsafe fn draw_tab_general(
         &res.fmt_button,
         &rect(
             layout.scroll_minus.right,
-            404.0,
+            layout.scroll_minus.top,
             layout.scroll_plus.left,
-            428.0,
+            layout.scroll_minus.bottom,
         ),
         text_brush,
     );
@@ -3676,9 +3993,9 @@ unsafe fn draw_tab_general(
         &res.fmt_body,
         &rect(
             layout.scroll_plus.right + 16.0,
-            404.0,
+            layout.overlay_timeout_minus.top,
             layout.overlay_timeout_minus.left - 6.0,
-            428.0,
+            layout.overlay_timeout_minus.bottom,
         ),
         text_brush,
     );
@@ -3698,9 +4015,9 @@ unsafe fn draw_tab_general(
         &res.fmt_button,
         &rect(
             layout.overlay_timeout_minus.right,
-            404.0,
+            layout.overlay_timeout_minus.top,
             layout.overlay_timeout_plus.left,
-            428.0,
+            layout.overlay_timeout_minus.bottom,
         ),
         text_brush,
     );
@@ -3724,24 +4041,47 @@ unsafe fn draw_tab_general(
         false,
         state.hovered == SettingsHit::OpenSettingsFile,
     );
-    draw_segment_button(
-        rt,
-        res,
-        palette,
-        layout.reset_settings_btn,
-        &s.reset_settings_label,
-        false,
-        state.hovered == SettingsHit::ResetSettings,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        palette,
-        layout.generate_report_btn,
-        &s.generate_report_label,
-        false,
-        state.hovered == SettingsHit::GenerateReport,
-    );
+    if let (Some(confirm_r), Some(cancel_r)) = (layout.reset_confirm_btn, layout.reset_cancel_btn) {
+        draw_danger_button(
+            rt,
+            res,
+            palette,
+            confirm_r,
+            "Confirm reset",
+            true,
+            state.hovered == SettingsHit::ConfirmResetSettings,
+        );
+        draw_segment_button(
+            rt,
+            res,
+            palette,
+            cancel_r,
+            "Cancel",
+            false,
+            state.hovered == SettingsHit::CancelResetSettings,
+        );
+    } else {
+        draw_danger_button(
+            rt,
+            res,
+            palette,
+            layout.reset_settings_btn,
+            &s.reset_settings_label,
+            false,
+            state.hovered == SettingsHit::ResetSettings,
+        );
+    }
+    if let Some(report_r) = layout.generate_report_btn {
+        draw_segment_button(
+            rt,
+            res,
+            palette,
+            report_r,
+            &s.generate_report_label,
+            false,
+            state.hovered == SettingsHit::GenerateReport,
+        );
+    }
     if let Some(status) = state.report_status {
         draw_text(
             rt,
@@ -5179,6 +5519,66 @@ fn draw_segment_button(
     }
 }
 
+fn draw_danger_button(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    palette: &Palette,
+    r: D2D_RECT_F,
+    label: &str,
+    filled: bool,
+    hovered: bool,
+) {
+    unsafe {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        let bg = if filled {
+            if hovered {
+                with_alpha(palette.status_err, 0.90)
+            } else {
+                palette.status_err
+            }
+        } else if hovered {
+            palette.danger_hover_bg
+        } else {
+            palette.button_bg
+        };
+        if let Ok(b) = rt.CreateSolidColorBrush(&bg, None) {
+            rt.FillRoundedRectangle(&rr, &b);
+        }
+        if !filled {
+            let border_col = with_alpha(palette.status_err, if hovered { 0.85 } else { 0.55 });
+            if let Ok(border) = rt.CreateSolidColorBrush(&border_col, None) {
+                rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            }
+        }
+        let fg = if filled {
+            if palette.is_dark {
+                D2D1_COLOR_F {
+                    r: 0.08,
+                    g: 0.08,
+                    b: 0.08,
+                    a: 1.0,
+                }
+            } else {
+                D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                }
+            }
+        } else {
+            palette.status_err
+        };
+        if let Ok(t) = rt.CreateSolidColorBrush(&fg, None) {
+            draw_text(rt, label, &res.fmt_button, &r, &t);
+        }
+    }
+}
+
 fn draw_toggle(rt: &ID2D1RenderTarget, palette: &Palette, r: D2D_RECT_F, on: bool, hovered: bool) {
     unsafe {
         let radius = (r.bottom - r.top) * 0.5;
@@ -6068,4 +6468,92 @@ pub const fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
 #[inline]
 fn hit_rect(r: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_dimensions_match_win11_and_classic_specs() {
+        for count in [1usize, 2, 3, 6] {
+            let (w11, h11) = overlay_dimensions(count, false);
+            assert_eq!(w11, OVERLAY_WIDTH_DIP);
+            assert_eq!(h11, 24.0 + count as f32 * 28.0);
+
+            let (wc, hc) = overlay_dimensions(count, true);
+            assert_eq!(wc, (26.0 + 40.0 * count as f32).max(110.0));
+            assert_eq!(hc, 138.0);
+        }
+        assert_eq!(overlay_dimensions(1, true), (110.0, 138.0));
+        assert_eq!(overlay_dimensions(2, true), (110.0, 138.0));
+        assert_eq!(overlay_dimensions(3, true), (146.0, 138.0));
+        assert_eq!(overlay_dimensions(6, true), (266.0, 138.0));
+    }
+
+    #[test]
+    fn classic_overlay_column_geometry_bounds_centering_and_clamping() {
+        for count in [1usize, 2, 3, 6] {
+            let (w, h) = overlay_dimensions(count, true);
+            let cols = compute_classic_overlay_columns(count, w, h);
+            assert_eq!(cols.len(), count);
+
+            // Group is horizontally centered within [0, w].
+            let left_margin = cols.first().unwrap().value_rect.left;
+            let right_margin = w - cols.last().unwrap().value_rect.right;
+            assert!(
+                (left_margin - right_margin).abs() < 1e-4,
+                "count={count}: left_margin={left_margin}, right_margin={right_margin}"
+            );
+            assert!(left_margin >= 0.0);
+
+            for (i, col) in cols.iter().enumerate() {
+                assert!(col.icon_center.x > 0.0 && col.icon_center.x < w);
+                assert!(col.icon_center.y > 0.0 && col.icon_center.y < col.track_rect.top);
+                assert!(col.track_rect.left >= 0.0 && col.track_rect.right <= w);
+                assert!(col.track_rect.bottom > col.track_rect.top);
+                assert!(col.value_rect.left >= 0.0 && col.value_rect.right <= w);
+                assert!(col.value_rect.top > col.track_rect.bottom);
+                assert!(col.value_rect.bottom <= h);
+
+                if i > 0 {
+                    assert!(
+                        col.value_rect.left >= cols[i - 1].value_rect.right - 1e-4,
+                        "columns overlap at count={count}, idx={i}"
+                    );
+                }
+
+                // 0% and 100% (and >100% clamped) bottom-to-top fill rects.
+                let f0 = col.fill_rect(0);
+                assert_eq!(f0.top, col.track_rect.bottom);
+                assert_eq!(f0.bottom, col.track_rect.bottom);
+
+                let f100 = col.fill_rect(100);
+                assert_eq!(f100.top, col.track_rect.top);
+                assert_eq!(f100.bottom, col.track_rect.bottom);
+
+                let f200 = col.fill_rect(200);
+                assert_eq!(f200.top, col.track_rect.top);
+                assert_eq!(f200.bottom, col.track_rect.bottom);
+            }
+        }
+    }
+
+    #[test]
+    fn panel_layout_hit_test_returns_stable_monitor_ids() {
+        let monitors = MonitorInfo::mock_monitors();
+        let settings = AppSettings::default();
+        let expanded = HashSet::new();
+        // Simulate hiding monitor 0 so only monitor 1 is visible.
+        let vis = &monitors[1..];
+        let layout = PanelLayout::compute_with_settings(PANEL_WIDTH_DIP, vis, &expanded, &settings);
+        assert_eq!(layout.rows.len(), 1);
+        assert_eq!(layout.rows[0].monitor_id, monitors[1].id);
+        assert!(layout.row_by_id(&monitors[1].id).is_some());
+        assert!(layout.row_by_id(&monitors[0].id).is_none());
+
+        let sr = layout.rows[0].brightness_slider;
+        let hit = layout.hit_test((sr.hit.left + sr.hit.right) * 0.5, sr.center_y);
+        assert_eq!(hit, PanelHit::BrightnessSlider(monitors[1].id.clone()));
+    }
 }

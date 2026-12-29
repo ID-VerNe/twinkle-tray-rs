@@ -23,9 +23,9 @@ use windows::Win32::System::Com::{
 use crate::ipc::WorkerStatus;
 use crate::memory::{current_process_memory, MemoryStats};
 use crate::renderer::{
-    draw_brightness_panel, draw_overlay, draw_settings_window, PanelHit, PanelLayout,
-    PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsRenderState, SettingsTab,
-    UpdateViewState, OVERLAY_WIDTH_DIP, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    draw_brightness_panel, draw_overlay, draw_settings_window, overlay_dimensions, PanelHit,
+    PanelLayout, PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsRenderState,
+    SettingsTab, UpdateViewState, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark};
 
@@ -180,7 +180,7 @@ unsafe fn render_panel_inner(
             settings: &settings,
             worker_status: WorkerStatus::Mock,
             expanded_features: &expanded,
-            hovered: PanelHit::None,
+            hovered: &PanelHit::None,
             active_slider: None,
             backdrop_transparent: false,
             rounded_clip: true,
@@ -246,6 +246,8 @@ unsafe fn render_settings_inner(
                     action_enabled: true,
                 },
                 report_status: None,
+                settings_warning: None,
+                reset_confirm_pending: false,
                 strings: &strings,
             };
             draw_settings_window(
@@ -273,8 +275,7 @@ unsafe fn render_overlay_inner(
         read_windows_accent_color(),
     );
     let monitors = MonitorInfo::mock_monitors();
-    let width = OVERLAY_WIDTH_DIP;
-    let height = 24.0 + monitors.len() as f32 * 28.0;
+    let (width, height) = overlay_dimensions(monitors.len(), classic);
 
     render_to_png(&res, output_path, width, height, |rt| {
         draw_overlay(rt, &res, &palette, &monitors, width, height, classic);
