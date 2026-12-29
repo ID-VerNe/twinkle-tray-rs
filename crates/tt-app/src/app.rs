@@ -7,18 +7,23 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use tt_automation::light_sensor::{
-    FakeLightSensor, LightSensorBackend, LuxCurvePoint, WindowsAmbientLightSensor,
+    get_brightness_from_lux_bounds, FakeLightSensor, LightSensorBackend, WindowsAmbientLightSensor,
 };
 use tt_automation::power::{decode_power_broadcast, LidState, PowerEvent, PowerNotificationGuard};
-use tt_automation::scheduler::{AdjustmentEvent, SchedulerConfig, TimeScheduler};
+use tt_automation::scheduler::{
+    arbitrate_automation_target, compute_transition_step, AdjustmentEvent, AdjustmentSpeed,
+    ArbitrationMode, LerpResult, LocalTimeSnapshot, ScheduledAction, SchedulerConfig, TickOptions,
+    TimeScheduler,
+};
+use tt_automation::suncalc::{date_to_unix_ms, unix_ms_to_date};
 use tt_core::{
     apply_linked_delta_with_settings, average_tray_brightness, default_logger,
     default_settings_path, format_tray_tooltip, format_utc_timestamp, get_calibrated_value,
     is_vcp_code_allowed, load_settings_or_default, remap_from_hardware, remap_to_hardware,
     resolve_calibration_points, resolve_remap, save_settings, set_monitor_remap,
-    split_extended_minimum, AdjustmentTimeRule, AppSettings, BackdropMode, DdcQuarantine,
-    DdcSentinel, HotkeyBinding, MonitorInfo, OverlayStyle, StoragePaths, ThemeMode, WorkerConfig,
-    EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+    split_extended_minimum, AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode,
+    DdcQuarantine, DdcSentinel, HotkeyBinding, MonitorInfo, OverlayStyle, ScheduleTransitionSpeed,
+    StoragePaths, ThemeMode, WorkerConfig, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -33,7 +38,9 @@ use tt_updater::{
     UpdateManifest, UpdateStatus, DEFAULT_FEED_URL,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
@@ -47,6 +54,8 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -126,6 +135,8 @@ const APP_VERSION: &str = env!("TWINKLE_TRAY_VERSION");
 const TIMER_OVERLAY_HIDE: usize = 1;
 const TIMER_MEMORY_REFRESH: usize = 2;
 const TIMER_AUTOMATION: usize = 3;
+const TIMER_TRANSITION: usize = 4;
+const WAKE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const HOTKEY_UP_ID: i32 = 1;
 const HOTKEY_DOWN_ID: i32 = 2;
@@ -160,6 +171,7 @@ enum DeferredAction {
     RenderSettings,
     ShowTrayMenu { panel_visible: bool },
     SyncAutomationTimer,
+    SyncTransitionTimer,
     ReregisterHotkeys,
     PromptMonitorRename { index: usize },
 }
@@ -207,6 +219,11 @@ struct AppState {
     worker_mem: Option<MemoryStats>,
     current_lux: Option<f64>,
     last_toggle_time: Instant,
+    scheduler: TimeScheduler,
+    startup_schedule_checked: bool,
+    pending_wake_catchup: Option<Instant>,
+    active_transitions: HashMap<String, (u8, AdjustmentSpeed)>,
+    transition_timer_interval_ms: Option<u64>,
 
     registered_hotkeys: Vec<RegisteredHotkey>,
     pending_cli: Option<CliArgs>,
@@ -1024,6 +1041,15 @@ impl AppState {
 
         let mut actions = Vec::new();
         if got_monitors {
+            if !self.startup_schedule_checked {
+                self.startup_schedule_checked = true;
+                actions.extend(self.run_startup_schedule_check());
+            }
+            if let Some(since) = self.pending_wake_catchup.take() {
+                if since.elapsed() <= WAKE_CATCHUP_TIMEOUT {
+                    actions.extend(self.run_wake_catchup_check());
+                }
+            }
             if let Some(cli) = self.pending_cli.take() {
                 actions.extend(self.apply_cli_command(&cli));
             }
@@ -1039,7 +1065,7 @@ impl AppState {
     fn apply_cli_command(&mut self, cli: &CliArgs) -> Vec<DeferredAction> {
         let mut actions = Vec::new();
         if cli.use_time {
-            actions.extend(self.run_automation_tick());
+            actions.extend(self.run_forced_time_check());
         }
         if cli.settings {
             actions.push(DeferredAction::ShowSettings);
@@ -1074,16 +1100,24 @@ impl AppState {
 
         if let Some(op) = cli.brightness {
             let mut changed = false;
+            let mut cancelled_ids = Vec::with_capacity(targets.len());
             for &idx in &targets {
-                if let Some(cur) = self.monitors.get(idx).map(|m| m.brightness) {
-                    let next = match op {
-                        BrightnessOp::Set(v) => v.clamp(0, 100) as u8,
-                        BrightnessOp::Offset(d) => (cur as i32 + d).clamp(0, 100) as u8,
-                    };
-                    if self.dispatch_brightness_route(idx, next, true) {
-                        changed = true;
-                    }
+                let Some((id, current_b)) =
+                    self.monitors.get(idx).map(|m| (m.id.clone(), m.brightness))
+                else {
+                    continue;
+                };
+                let next = match op {
+                    BrightnessOp::Set(v) => v.clamp(0, 100) as u8,
+                    BrightnessOp::Offset(d) => (current_b as i32 + d).clamp(0, 100) as u8,
+                };
+                if self.dispatch_brightness_route(idx, next, true) {
+                    cancelled_ids.push(id);
+                    changed = true;
                 }
+            }
+            if self.cancel_transitions_for(&cancelled_ids) {
+                actions.push(DeferredAction::SyncTransitionTimer);
             }
             if changed {
                 self.update_tray_tooltip();
@@ -1133,10 +1167,16 @@ impl AppState {
 
         let now = Instant::now();
         let should_send = force_send || self.last_ipc_send.elapsed() >= Duration::from_millis(55);
+        let mut cancelled_ids: Vec<String> = Vec::with_capacity(updates.len());
         for (id, val) in &updates {
             if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
-                let _ = self.dispatch_brightness_route(idx, *val, should_send);
+                if self.dispatch_brightness_route(idx, *val, should_send) {
+                    cancelled_ids.push(id.clone());
+                }
             }
+        }
+        if self.cancel_transitions_for(&cancelled_ids) && self.active_transitions.is_empty() {
+            self.stop_transition_timer_now();
         }
 
         if should_send {
@@ -1311,12 +1351,19 @@ impl AppState {
         self.settings = AppSettings::default();
         self.settings.use_mock_monitors = keep_mock;
         self.settings_scroll_y = 0.0;
+        self.sync_scheduler_config();
+        self.scheduler.clear_last_event();
+        self.pending_wake_catchup = None;
+        let cancelled = self.cancel_all_transitions();
         self.save_settings();
         self.sync_worker_config();
         self.refresh_or_reconnect(true);
         let mut acts = self.refresh_palette();
         self.update_tray_tooltip();
         acts.push(DeferredAction::SyncAutomationTimer);
+        if cancelled {
+            acts.push(DeferredAction::SyncTransitionTimer);
+        }
         acts.push(DeferredAction::ReregisterHotkeys);
         acts.push(DeferredAction::ResizePanelIfVisible);
         acts
@@ -1328,18 +1375,25 @@ impl AppState {
             return Vec::new();
         }
         let mut changed = false;
+        let mut cancelled_ids: Vec<String> = Vec::with_capacity(updates.len());
         for (id, val) in &updates {
             if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
                 if self.dispatch_brightness_route(idx, *val, true) {
+                    cancelled_ids.push(id.clone());
                     changed = true;
                 }
             }
         }
+        let cancelled = self.cancel_transitions_for(&cancelled_ids);
         if !changed {
             return Vec::new();
         }
         self.update_tray_tooltip();
-        vec![DeferredAction::ShowOverlay, DeferredAction::RenderPanel]
+        let mut acts = vec![DeferredAction::ShowOverlay, DeferredAction::RenderPanel];
+        if cancelled {
+            acts.push(DeferredAction::SyncTransitionTimer);
+        }
+        acts
     }
 
     fn handle_hotkey_delta(&mut self, sign: i32) -> Vec<DeferredAction> {
@@ -1347,10 +1401,240 @@ impl AppState {
         self.handle_delta_with_step(step)
     }
 
-    fn run_automation_tick(&mut self) -> Vec<DeferredAction> {
-        let mut changed = false;
+    fn sync_scheduler_config(&mut self) {
+        self.scheduler.config = build_scheduler_config(&self.settings);
+    }
 
-        if self.settings.light_sensor.enabled {
+    fn cancel_transitions_for(&mut self, ids: &[String]) -> bool {
+        let mut removed = false;
+        for id in ids {
+            if self.active_transitions.remove(id).is_some() {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    fn cancel_all_transitions(&mut self) -> bool {
+        if self.active_transitions.is_empty() {
+            false
+        } else {
+            self.active_transitions.clear();
+            true
+        }
+    }
+
+    fn stop_transition_timer_now(&mut self) {
+        if self.transition_timer_interval_ms.take().is_some() && !self.panel_hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(self.panel_hwnd, TIMER_TRANSITION);
+            }
+        }
+    }
+
+    fn resolve_action_target_for_monitor(action: &ScheduledAction, m: &MonitorInfo) -> Option<u8> {
+        if let Some(LerpResult::Individual(map)) = action.lerp.as_ref() {
+            if let Some(&v) = map.get(&m.key).or_else(|| map.get(&m.id)) {
+                return Some(v.min(100));
+            }
+        }
+        if let Some(&v) = action
+            .event
+            .event
+            .monitors
+            .get(&m.key)
+            .or_else(|| action.event.event.monitors.get(&m.id))
+        {
+            return if v < 0 {
+                None
+            } else {
+                Some(v.clamp(0, 100) as u8)
+            };
+        }
+        if let Some(LerpResult::Linked(v)) = action.lerp {
+            return Some(v.min(100));
+        }
+        Some(action.event.event.brightness.min(100))
+    }
+
+    fn apply_scheduled_action(&mut self, action: &ScheduledAction) -> Vec<DeferredAction> {
+        let mut changed = false;
+        let mut need_timer_sync = false;
+        let instant = action.instant || action.speed == AdjustmentSpeed::Instant;
+
+        for idx in 0..self.monitors.len() {
+            let (id, cur_b, disabled, target_opt) = {
+                let m = &self.monitors[idx];
+                (
+                    m.id.clone(),
+                    m.brightness,
+                    m.disabled,
+                    Self::resolve_action_target_for_monitor(action, m),
+                )
+            };
+            if disabled {
+                continue;
+            }
+            let Some(target) = target_opt else {
+                continue;
+            };
+            if cur_b == target {
+                if self.active_transitions.remove(&id).is_some() {
+                    need_timer_sync = true;
+                }
+                continue;
+            }
+            if instant {
+                if self.active_transitions.remove(&id).is_some() {
+                    need_timer_sync = true;
+                }
+                if self.dispatch_brightness_route(idx, target, true) {
+                    changed = true;
+                }
+            } else {
+                let step = compute_transition_step(cur_b, target, action.speed);
+                if self.dispatch_brightness_route(idx, step.next_brightness, true) {
+                    changed = true;
+                    if step.done {
+                        if self.active_transitions.remove(&id).is_some() {
+                            need_timer_sync = true;
+                        }
+                    } else {
+                        self.active_transitions.insert(id, (target, action.speed));
+                        need_timer_sync = true;
+                    }
+                } else if self.active_transitions.remove(&id).is_some() {
+                    need_timer_sync = true;
+                }
+            }
+        }
+
+        let mut actions = Vec::new();
+        if need_timer_sync {
+            actions.push(DeferredAction::SyncTransitionTimer);
+        }
+        if changed {
+            self.update_tray_tooltip();
+            actions.push(DeferredAction::RenderPanel);
+            actions.push(DeferredAction::RenderSettings);
+        }
+        actions
+    }
+
+    fn step_active_transitions(&mut self) -> Vec<DeferredAction> {
+        if self.active_transitions.is_empty() {
+            return vec![DeferredAction::SyncTransitionTimer];
+        }
+        let entries: Vec<(String, u8, AdjustmentSpeed)> = self
+            .active_transitions
+            .iter()
+            .map(|(id, &(target, speed))| (id.clone(), target, speed))
+            .collect();
+        let mut changed = false;
+        let mut completed_any = false;
+
+        for (id, target, speed) in entries {
+            let Some(idx) = self.monitors.iter().position(|m| m.id == id) else {
+                self.active_transitions.remove(&id);
+                completed_any = true;
+                continue;
+            };
+            if self.monitors[idx].disabled {
+                self.active_transitions.remove(&id);
+                completed_any = true;
+                continue;
+            }
+            let cur = self.monitors[idx].brightness;
+            let step = compute_transition_step(cur, target, speed);
+            if step.next_brightness != cur {
+                if self.dispatch_brightness_route(idx, step.next_brightness, true) {
+                    changed = true;
+                } else {
+                    self.active_transitions.remove(&id);
+                    completed_any = true;
+                    continue;
+                }
+            }
+            if step.done {
+                self.active_transitions.remove(&id);
+                completed_any = true;
+            }
+        }
+
+        let mut actions = Vec::new();
+        if completed_any {
+            actions.push(DeferredAction::SyncTransitionTimer);
+        }
+        if changed {
+            self.update_tray_tooltip();
+            actions.push(DeferredAction::RenderPanel);
+        }
+        actions
+    }
+
+    fn run_startup_schedule_check(&mut self) -> Vec<DeferredAction> {
+        if !self.settings.adjustment_times.iter().any(|r| r.enabled) {
+            return Vec::new();
+        }
+        let snap = windows_local_time_snapshot();
+        if let Some(action) = self
+            .scheduler
+            .on_startup_with_tz(&snap, windows_utc_offset_minutes)
+        {
+            self.apply_scheduled_action(&action)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn run_wake_catchup_check(&mut self) -> Vec<DeferredAction> {
+        if !self.settings.check_time_at_startup_after_sleep
+            || !self.settings.adjustment_times.iter().any(|r| r.enabled)
+        {
+            return Vec::new();
+        }
+        let snap = windows_local_time_snapshot();
+        if let Some(action) = self.scheduler.on_resume_after_sleep_with_tz(
+            &snap,
+            windows_utc_offset_minutes,
+            self.settings.wake_catchup_window_minutes,
+        ) {
+            self.apply_scheduled_action(&action)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn run_forced_time_check(&mut self) -> Vec<DeferredAction> {
+        if !self.settings.adjustment_times.iter().any(|r| r.enabled) {
+            return Vec::new();
+        }
+        let snap = windows_local_time_snapshot();
+        if let Some(action) = self.scheduler.evaluate_tick_with_tz(
+            &snap,
+            windows_utc_offset_minutes,
+            TickOptions {
+                force: true,
+                instant: true,
+                paused: false,
+                user_idle_dimmed: false,
+            },
+        ) {
+            self.apply_scheduled_action(&action)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn run_automation_tick(&mut self) -> Vec<DeferredAction> {
+        if self
+            .pending_wake_catchup
+            .is_some_and(|since| since.elapsed() > WAKE_CATCHUP_TIMEOUT)
+        {
+            self.pending_wake_catchup = None;
+        }
+
+        let sensor_target = if self.settings.light_sensor.enabled {
             let lux = if self.settings.light_sensor.source == "fake" {
                 let mut fake = FakeLightSensor::new(220.0);
                 fake.read_lux().ok()
@@ -1359,80 +1643,138 @@ impl AppState {
                 win.read_lux().ok()
             };
             self.current_lux = lux;
-            if let Some(l) = lux {
-                let curve: Vec<LuxCurvePoint> = self
-                    .settings
-                    .light_sensor
-                    .curve
-                    .iter()
-                    .map(|&(lux_pt, brightness)| LuxCurvePoint {
-                        lux: lux_pt,
-                        brightness: brightness as f64,
-                    })
-                    .collect();
-                let target = tt_automation::light_sensor::get_brightness_from_curve(
+            lux.map(|l| {
+                get_brightness_from_lux_bounds(
                     l,
-                    &curve,
+                    self.settings.light_sensor.min_lux,
+                    self.settings.light_sensor.max_lux,
                     self.settings.light_sensor.min_brightness,
                     self.settings.light_sensor.max_brightness,
-                );
-                for idx in 0..self.monitors.len() {
-                    if self.monitors[idx].brightness != target
-                        && self.dispatch_brightness_route(idx, target, true)
-                    {
-                        changed = true;
-                    }
-                }
-            }
-        } else if self.settings.adjustment_times.iter().any(|r| r.enabled) {
-            let events: Vec<AdjustmentEvent> = self
-                .settings
-                .adjustment_times
-                .iter()
-                .filter(|r| r.enabled)
-                .map(|r| AdjustmentEvent {
-                    time: r.time.clone(),
-                    brightness: r.brightness,
-                    use_sun_calc: false,
-                    sun_calc: None,
-                    offset: 0,
-                    monitors: r
-                        .individual_monitors
-                        .iter()
-                        .map(|(k, &v)| (k.clone(), v as i16))
-                        .collect(),
-                })
-                .collect();
-            let config = SchedulerConfig {
-                adjustment_times: events,
-                ..Default::default()
-            };
-            let (hour, min) = current_local_hh_mm();
-            let now_min = (hour as i32) * 60 + (min as i32);
-            let best = config
-                .adjustment_times
-                .iter()
-                .filter_map(|e| tt_automation::scheduler::parse_time(&e.time).map(|m| (m, e)))
-                .filter(|(m, _)| *m <= now_min)
-                .max_by_key(|(m, _)| *m)
-                .map(|(_, e)| e.brightness);
-            if let Some(target) = best {
-                for idx in 0..self.monitors.len() {
-                    if self.monitors[idx].brightness != target
-                        && self.dispatch_brightness_route(idx, target, true)
-                    {
-                        changed = true;
-                    }
-                }
-            }
-            let _ = TimeScheduler::new(config);
-        }
-
-        if changed {
-            self.update_tray_tooltip();
-            vec![DeferredAction::RenderPanel, DeferredAction::RenderSettings]
+                )
+            })
         } else {
-            Vec::new()
+            None
+        };
+
+        let has_schedule = self.settings.adjustment_times.iter().any(|r| r.enabled);
+        let snap = windows_local_time_snapshot();
+        let mode = to_arbitration_mode(self.settings.automation_priority);
+
+        match mode {
+            ArbitrationMode::LightSensorWithScheduleFallback => {
+                if let Some(target) = sensor_target {
+                    let mut actions = Vec::new();
+                    if self.cancel_all_transitions() {
+                        actions.push(DeferredAction::SyncTransitionTimer);
+                    }
+                    let mut changed = false;
+                    for idx in 0..self.monitors.len() {
+                        if self.monitors[idx].brightness != target
+                            && self.dispatch_brightness_route(idx, target, true)
+                        {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.update_tray_tooltip();
+                        actions.push(DeferredAction::RenderPanel);
+                        actions.push(DeferredAction::RenderSettings);
+                    }
+                    actions
+                } else if has_schedule {
+                    if let Some(action) = self.scheduler.evaluate_tick_with_tz(
+                        &snap,
+                        windows_utc_offset_minutes,
+                        TickOptions::default(),
+                    ) {
+                        self.apply_scheduled_action(&action)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            ArbitrationMode::ScheduleOverridesLightSensor => {
+                if has_schedule {
+                    if let Some(action) = self.scheduler.evaluate_tick_with_tz(
+                        &snap,
+                        windows_utc_offset_minutes,
+                        TickOptions::default(),
+                    ) {
+                        self.apply_scheduled_action(&action)
+                    } else {
+                        Vec::new()
+                    }
+                } else if let Some(target) = sensor_target {
+                    let mut changed = false;
+                    for idx in 0..self.monitors.len() {
+                        if self.monitors[idx].brightness != target
+                            && self.dispatch_brightness_route(idx, target, true)
+                        {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.update_tray_tooltip();
+                        vec![DeferredAction::RenderPanel, DeferredAction::RenderSettings]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+            ArbitrationMode::ScheduleCapsLightSensor => {
+                if let Some(s_target) = sensor_target {
+                    let cap_action = if has_schedule {
+                        self.scheduler
+                            .active_action_with_tz(&snap, windows_utc_offset_minutes)
+                    } else {
+                        None
+                    };
+                    let mut actions = Vec::new();
+                    if self.cancel_all_transitions() {
+                        actions.push(DeferredAction::SyncTransitionTimer);
+                    }
+                    let mut changed = false;
+                    for idx in 0..self.monitors.len() {
+                        if self.monitors[idx].disabled {
+                            continue;
+                        }
+                        let sched_cap = cap_action.as_ref().and_then(|a| {
+                            Self::resolve_action_target_for_monitor(a, &self.monitors[idx])
+                        });
+                        if let Some(target) =
+                            arbitrate_automation_target(mode, Some(s_target), sched_cap)
+                        {
+                            if self.monitors[idx].brightness != target
+                                && self.dispatch_brightness_route(idx, target, true)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.update_tray_tooltip();
+                        actions.push(DeferredAction::RenderPanel);
+                        actions.push(DeferredAction::RenderSettings);
+                    }
+                    actions
+                } else if has_schedule {
+                    if let Some(action) = self.scheduler.evaluate_tick_with_tz(
+                        &snap,
+                        windows_utc_offset_minutes,
+                        TickOptions::default(),
+                    ) {
+                        self.apply_scheduled_action(&action)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -2266,6 +2608,31 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     }
                 }
             }
+            DeferredAction::SyncTransitionTimer => {
+                let params = state.try_borrow_mut().ok().map(|mut s| {
+                    let desired = s
+                        .active_transitions
+                        .values()
+                        .map(|(_, speed)| speed.step_interval_ms().max(15))
+                        .min();
+                    let changed = desired != s.transition_timer_interval_ms;
+                    if changed {
+                        s.transition_timer_interval_ms = desired;
+                    }
+                    (s.panel_hwnd, desired, changed)
+                });
+                if let Some((hwnd, desired, changed)) = params {
+                    if changed {
+                        unsafe {
+                            if let Some(ms) = desired {
+                                let _ = SetTimer(hwnd, TIMER_TRANSITION, ms as u32, None);
+                            } else {
+                                let _ = KillTimer(hwnd, TIMER_TRANSITION);
+                            }
+                        }
+                    }
+                }
+            }
             DeferredAction::ReregisterHotkeys => {
                 if let Ok(mut s) = state.try_borrow_mut() {
                     let hwnd = s.panel_hwnd;
@@ -2362,6 +2729,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             }
         );
 
+        let initial_scheduler = TimeScheduler::new(build_scheduler_config(&settings));
         let state = Rc::new(RefCell::new(AppState {
             res: None,
             settings,
@@ -2403,6 +2771,11 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             worker_mem: None,
             current_lux: None,
             last_toggle_time: Instant::now() - Duration::from_secs(1),
+            scheduler: initial_scheduler,
+            startup_schedule_checked: false,
+            pending_wake_catchup: None,
+            active_transitions: HashMap::new(),
+            transition_timer_interval_ms: None,
             registered_hotkeys: Vec::new(),
             pending_cli: opts.initial_cli,
             storage_paths,
@@ -3029,6 +3402,13 @@ unsafe extern "system" fn panel_wnd_proc(
                     .map(|mut s| s.run_automation_tick())
                     .unwrap_or_default();
                 execute_actions(state, acts);
+            } else if wparam.0 == TIMER_TRANSITION {
+                let acts = state
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut s| s.step_active_transitions())
+                    .unwrap_or_default();
+                execute_actions(state, acts);
             }
             LRESULT(0)
         }
@@ -3115,19 +3495,12 @@ unsafe extern "system" fn panel_wnd_proc(
             if let Some(ev) = decode_power_broadcast(wparam.0, lparam.0) {
                 match ev {
                     PowerEvent::ResumeAutomatic | PowerEvent::ResumeSuspend => {
-                        let acts = state
-                            .try_borrow_mut()
-                            .ok()
-                            .map(|mut s| {
-                                s.refresh_or_reconnect(false);
-                                if s.settings.check_time_at_startup_after_sleep {
-                                    s.run_automation_tick()
-                                } else {
-                                    Vec::new()
-                                }
-                            })
-                            .unwrap_or_default();
-                        execute_actions(state, acts);
+                        if let Ok(mut s) = state.try_borrow_mut() {
+                            s.refresh_or_reconnect(false);
+                            if s.settings.check_time_at_startup_after_sleep {
+                                s.pending_wake_catchup = Some(Instant::now());
+                            }
+                        }
                     }
                     PowerEvent::LidStateChanged(lid_state) => {
                         let acts = state
@@ -3535,6 +3908,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     SettingsHit::TimeRuleToggle(i) => {
                         if let Some(r) = s.settings.adjustment_times.get_mut(i) {
                             r.enabled = !r.enabled;
+                            s.sync_scheduler_config();
                             acts.push(DeferredAction::SyncAutomationTimer);
                             changed = true;
                         }
@@ -3544,6 +3918,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
                             let next = (mins + 1440 - 30) % 1440;
                             r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                            s.sync_scheduler_config();
                             changed = true;
                         }
                     }
@@ -3552,24 +3927,28 @@ unsafe extern "system" fn settings_wnd_proc(
                             let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
                             let next = (mins + 30) % 1440;
                             r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                            s.sync_scheduler_config();
                             changed = true;
                         }
                     }
                     SettingsHit::TimeRuleBrightMinus(i) => {
                         if let Some(r) = s.settings.adjustment_times.get_mut(i) {
                             r.brightness = r.brightness.saturating_sub(5);
+                            s.sync_scheduler_config();
                             changed = true;
                         }
                     }
                     SettingsHit::TimeRuleBrightPlus(i) => {
                         if let Some(r) = s.settings.adjustment_times.get_mut(i) {
                             r.brightness = (r.brightness + 5).min(100);
+                            s.sync_scheduler_config();
                             changed = true;
                         }
                     }
                     SettingsHit::TimeRuleRemove(i) => {
                         if i < s.settings.adjustment_times.len() {
                             s.settings.adjustment_times.remove(i);
+                            s.sync_scheduler_config();
                             acts.push(DeferredAction::SyncAutomationTimer);
                             changed = true;
                         }
@@ -3588,6 +3967,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 enabled: true,
                                 ..Default::default()
                             });
+                            s.sync_scheduler_config();
                             acts.push(DeferredAction::SyncAutomationTimer);
                             changed = true;
                         }
@@ -3673,6 +4053,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 Some("goldenHour") => Some("dusk".into()),
                                 _ => None,
                             };
+                            s.sync_scheduler_config();
                             changed = true;
                         }
                     }
@@ -3724,20 +4105,60 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     SettingsHit::SunCalcLatMinus => {
                         s.settings.suncalc_lat = (s.settings.suncalc_lat - 1.0).clamp(-90.0, 90.0);
+                        s.sync_scheduler_config();
                         changed = true;
                     }
                     SettingsHit::SunCalcLatPlus => {
                         s.settings.suncalc_lat = (s.settings.suncalc_lat + 1.0).clamp(-90.0, 90.0);
+                        s.sync_scheduler_config();
                         changed = true;
                     }
                     SettingsHit::SunCalcLonMinus => {
                         s.settings.suncalc_lon =
                             (s.settings.suncalc_lon - 1.0).clamp(-180.0, 180.0);
+                        s.sync_scheduler_config();
                         changed = true;
                     }
                     SettingsHit::SunCalcLonPlus => {
                         s.settings.suncalc_lon =
                             (s.settings.suncalc_lon + 1.0).clamp(-180.0, 180.0);
+                        s.sync_scheduler_config();
+                        changed = true;
+                    }
+                    SettingsHit::TimeSpeedCycle => {
+                        s.settings.adjustment_time_speed = match s.settings.adjustment_time_speed {
+                            ScheduleTransitionSpeed::Instant => ScheduleTransitionSpeed::Slow,
+                            ScheduleTransitionSpeed::Slow => ScheduleTransitionSpeed::Medium,
+                            ScheduleTransitionSpeed::Medium => ScheduleTransitionSpeed::Fast,
+                            ScheduleTransitionSpeed::Fast => ScheduleTransitionSpeed::VeryFast,
+                            ScheduleTransitionSpeed::VeryFast => ScheduleTransitionSpeed::Instant,
+                        };
+                        s.sync_scheduler_config();
+                        changed = true;
+                    }
+                    SettingsHit::TimeToggleAnimate => {
+                        s.settings.adjustment_time_animate = !s.settings.adjustment_time_animate;
+                        s.sync_scheduler_config();
+                        changed = true;
+                    }
+                    SettingsHit::TimeToggleWakeCatchup => {
+                        s.settings.check_time_at_startup_after_sleep =
+                            !s.settings.check_time_at_startup_after_sleep;
+                        s.sync_scheduler_config();
+                        changed = true;
+                    }
+                    SettingsHit::TimePriorityCycle => {
+                        s.settings.automation_priority = match s.settings.automation_priority {
+                            AutomationPriority::LightSensorWithScheduleFallback => {
+                                AutomationPriority::ScheduleOverridesLightSensor
+                            }
+                            AutomationPriority::ScheduleOverridesLightSensor => {
+                                AutomationPriority::ScheduleCapsLightSensor
+                            }
+                            AutomationPriority::ScheduleCapsLightSensor => {
+                                AutomationPriority::LightSensorWithScheduleFallback
+                            }
+                        };
                         changed = true;
                     }
                     SettingsHit::HotkeyStepMinus => {
@@ -3855,16 +4276,108 @@ unsafe extern "system" fn settings_wnd_proc(
     }
 }
 
-fn current_local_hh_mm() -> (u8, u8) {
-    // Minimal Win32 GetLocalTime via SystemTime isn't needed; use Unix seconds fallback for simplicity.
-    let secs = std::time::SystemTime::now()
+fn to_scheduler_speed(speed: ScheduleTransitionSpeed) -> AdjustmentSpeed {
+    match speed {
+        ScheduleTransitionSpeed::Instant => AdjustmentSpeed::Instant,
+        ScheduleTransitionSpeed::Slow => AdjustmentSpeed::Slow,
+        ScheduleTransitionSpeed::Medium => AdjustmentSpeed::Medium,
+        ScheduleTransitionSpeed::Fast => AdjustmentSpeed::Fast,
+        ScheduleTransitionSpeed::VeryFast => AdjustmentSpeed::VeryFast,
+    }
+}
+
+fn to_arbitration_mode(priority: AutomationPriority) -> ArbitrationMode {
+    match priority {
+        AutomationPriority::LightSensorWithScheduleFallback => {
+            ArbitrationMode::LightSensorWithScheduleFallback
+        }
+        AutomationPriority::ScheduleOverridesLightSensor => {
+            ArbitrationMode::ScheduleOverridesLightSensor
+        }
+        AutomationPriority::ScheduleCapsLightSensor => ArbitrationMode::ScheduleCapsLightSensor,
+    }
+}
+
+fn build_scheduler_config(settings: &AppSettings) -> SchedulerConfig {
+    let events: Vec<AdjustmentEvent> = settings
+        .adjustment_times
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| {
+            let sun_calc = r.sun_event.clone().filter(|s| !s.is_empty());
+            AdjustmentEvent {
+                time: r.time.clone(),
+                use_sun_calc: sun_calc.is_some(),
+                sun_calc,
+                offset: r.offset_minutes,
+                brightness: r.brightness.min(100),
+                monitors: r
+                    .individual_monitors
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v as i16))
+                    .collect(),
+            }
+        })
+        .collect();
+    let has_individual = events.iter().any(|e| !e.monitors.is_empty());
+    SchedulerConfig {
+        adjustment_times: events,
+        adjustment_time_individual_displays: has_individual,
+        adjustment_time_speed: to_scheduler_speed(settings.adjustment_time_speed),
+        adjustment_time_animate: settings.adjustment_time_animate,
+        adjustment_time_latitude: settings.suncalc_lat,
+        adjustment_time_longitude: settings.suncalc_lon,
+        check_time_at_startup: settings.check_time_at_startup,
+        check_time_at_startup_after_sleep: settings.check_time_at_startup_after_sleep,
+    }
+}
+
+fn windows_utc_offset_minutes(utc_ms: i64) -> i32 {
+    let (year, month, day, hour, minute, second) = unix_ms_to_date(utc_ms);
+    if !(1601..=30827).contains(&year) {
+        return 0;
+    }
+    let utc_st = SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: month as u16,
+        wDayOfWeek: 0,
+        wDay: day as u16,
+        wHour: hour as u16,
+        wMinute: minute as u16,
+        wSecond: second as u16,
+        wMilliseconds: 0,
+    };
+    let mut local_st = SYSTEMTIME::default();
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut local_st) }.is_ok();
+    if !ok {
+        return 0;
+    }
+    let utc_aligned_ms = date_to_unix_ms(year, month, day, hour, minute, second);
+    let local_ms = date_to_unix_ms(
+        local_st.wYear as i32,
+        local_st.wMonth as u32,
+        local_st.wDay as u32,
+        local_st.wHour as u32,
+        local_st.wMinute as u32,
+        local_st.wSecond as u32,
+    );
+    ((local_ms - utc_aligned_ms) / 60_000) as i32
+}
+
+fn windows_local_time_snapshot() -> LocalTimeSnapshot {
+    let local_st = unsafe { GetLocalTime() };
+    let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let day_secs = (secs % 86_400) as u32;
-    let hour = (day_secs / 3600) as u8;
-    let min = ((day_secs % 3600) / 60) as u8;
-    (hour, min)
+        .as_millis() as i64;
+    let utc_offset_minutes = windows_utc_offset_minutes(unix_ms);
+    LocalTimeSnapshot {
+        day: local_st.wDay as u32,
+        hour: local_st.wHour as u32,
+        minute: local_st.wMinute as u32,
+        unix_ms,
+        utc_offset_minutes,
+    }
 }
 
 fn ensure_rt(

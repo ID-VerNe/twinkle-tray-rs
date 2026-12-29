@@ -219,32 +219,22 @@ fn julian_cycle(d: f64, lw: f64) -> f64 {
     (d - J0 - lw / (2.0 * PI)).round()
 }
 
+/// Compute the Julian cycle key used by [`get_times`] for caching solar calculations.
+#[inline]
+pub(crate) fn julian_cycle_for_unix_ms(unix_ms: i64, lon_deg: f64) -> f64 {
+    let lw = RAD * -lon_deg;
+    let d = to_days(unix_ms as f64);
+    julian_cycle(d, lw)
+}
+
 #[inline]
 fn approx_transit(ht: f64, lw: f64, n: f64) -> f64 {
     J0 + (ht + lw) / (2.0 * PI) + n
 }
 
 #[inline]
-fn solar_transit_j(ds: f64, m: f64, l: f64) -> f64 {
-    J2000 + ds + 0.0053 * m.sin() - 0.0069 * (2.0 * l).sin()
-}
-
-#[inline]
-fn hour_angle(h: f64, phi: f64, dec: f64) -> f64 {
-    let x = (h.sin() - phi.sin() * dec.sin()) / (phi.cos() * dec.cos());
-    x.acos()
-}
-
-#[inline]
 fn observer_angle(height_m: f64) -> f64 {
     -2.076 * height_m.max(0.0).sqrt() / 60.0
-}
-
-#[inline]
-fn get_set_j(h: f64, lw: f64, phi: f64, dec: f64, n: f64, m: f64, l: f64) -> f64 {
-    let w = hour_angle(h, phi, dec);
-    let a = approx_transit(w, lw, n);
-    solar_transit_j(a, m, l)
 }
 
 /// Calculate the sun's position for a given UTC Unix timestamp (ms) and coordinates (degrees).
@@ -281,7 +271,11 @@ pub fn get_times(unix_ms: i64, lat_deg: f64, lon_deg: f64, height_m: f64) -> Sun
     let l = ecliptic_longitude(m);
     let dec = declination(l, 0.0);
 
-    let j_noon = solar_transit_j(ds, m, l);
+    let sin_phi_sin_dec = phi.sin() * dec.sin();
+    let cos_phi_cos_dec = phi.cos() * dec.cos();
+    let transit_corr = 0.0053 * m.sin() - 0.0069 * (2.0 * l).sin();
+
+    let j_noon = J2000 + ds + transit_corr;
 
     let mut result = SunTimes {
         solar_noon: from_julian(j_noon),
@@ -300,7 +294,9 @@ pub fn get_times(unix_ms: i64, lat_deg: f64, lon_deg: f64, height_m: f64) -> Sun
 
     for (angle, rise_name, set_name) in pairs {
         let h0 = (angle + dh) * RAD;
-        let j_set = get_set_j(h0, lw, phi, dec, n, m, l);
+        let w = ((h0.sin() - sin_phi_sin_dec) / cos_phi_cos_dec).acos();
+        let a = approx_transit(w, lw, n);
+        let j_set = J2000 + a + transit_corr;
         let j_rise = j_noon - (j_set - j_noon);
 
         let rise = from_julian(j_rise);

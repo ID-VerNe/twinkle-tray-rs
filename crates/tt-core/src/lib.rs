@@ -31,8 +31,9 @@ pub use sentinel::{
 };
 pub use settings::{
     default_settings_path, is_vcp_code_allowed, load_settings, load_settings_or_default,
-    save_settings, AdjustmentTimeRule, AppSettings, BackdropMode, HotkeyBinding, LightSensorConfig,
-    OverlayStyle, ThemeMode, DEFAULT_ALLOWED_VCP_CODES,
+    save_settings, AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode,
+    HotkeyBinding, LightSensorConfig, OverlayStyle, ScheduleTransitionSpeed, ThemeMode,
+    DEFAULT_ALLOWED_VCP_CODES,
 };
 pub use storage::{StoragePaths, TransactionalFileSaver};
 pub use tray_percentage::{
