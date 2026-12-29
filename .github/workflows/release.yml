@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Timestamp version in China Standard Time (UTC+8): <yyyy>.<MMdd>.<HHmmss>.
+          $dt = [DateTime]::UtcNow.AddHours(8)
+          while ($true) {
+            $stamp = $dt
+            $version = '{0:yyyy}.{0:MMdd}.{0:HHmmss}' -f $stamp
+            if (-not (git tag --list ("v" + $version))) { break }
+            $dt = $dt.AddSeconds(1)
+          }
+          # Windows PE version resources require 4 fields <= 65535.
+          $winVersion = '{0:yyyy}.{0:MMdd}.{0:HHmm}.0' -f $stamp
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "win_version=$winVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Next release: v$version (UTC+8 CalVer, PE version $winVersion)"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        env:
+          TWINKLE_TRAY_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: cargo build --release --workspace --locked
+
+      - name: Package portable build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $stage = "dist\portable\twinkle-tray-rs-$version"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\release\twinkle-tray-rs.exe' $stage
+          Copy-Item 'target\release\tt-monitor.exe' $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\twinkle-tray-rs-$version-portable-x64.zip" -Force
+          Remove-Item -Recurse -Force 'dist\portable'
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Generate update manifest
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:UPDATE_SIGNING_KEY) {
+            python -m pip install --quiet cryptography
+          }
+          $prevTag = git describe --tags --abbrev=0 2>$null
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { 'HEAD' }
+          $lines = git log $range --pretty=format:'- %s (%h)'
+          if (-not $lines) { $lines = '- Maintenance release' }
+          $notes = "## Changes`n`n$lines`n"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Set-Content -Path 'dist\release-notes.md' -Value $notes -Encoding utf8
+          python scripts/generate_update_manifest.py `
+            --version '${{ steps.version.outputs.version }}' `
+            --tag '${{ steps.version.outputs.tag }}' `
+            --dist-dir dist `
+            --notes-file 'dist\release-notes.md' `
+            --repo '${{ github.repository }}'
+          if ($LASTEXITCODE -ne 0) { throw "update manifest generation failed with exit code $LASTEXITCODE" }
+          Get-Content dist\update.json -TotalCount 20
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Twinkle Tray RS ${{ needs.build.outputs.tag }}
+          body_path: dist/release-notes.md
+          fail_on_unmatched_files: false
+          files: |
+            dist/twinkle-tray-rs-${{ needs.build.outputs.version }}-portable-x64.zip
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
+            dist/update.json

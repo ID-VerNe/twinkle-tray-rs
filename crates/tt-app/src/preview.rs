@@ -24,7 +24,7 @@ use crate::memory::{current_process_memory, MemoryStats};
 use crate::renderer::{
     draw_brightness_panel, draw_overlay, draw_settings_window, PanelHit, PanelLayout,
     PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsRenderState, SettingsTab,
-    OVERLAY_WIDTH_DIP, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    UpdateViewState, OVERLAY_WIDTH_DIP, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark};
 
@@ -222,6 +222,14 @@ unsafe fn render_settings_inner(
             hovered: SettingsHit::None,
             backdrop_transparent: false,
             scroll_y: 0.0,
+            update: UpdateViewState {
+                app_version: "2026.1229.181200",
+                storage_path: "%LOCALAPPDATA%\\TwinkleTrayRs",
+                status_text: "Up to date (latest checked just now)",
+                button_label: "Check for updates",
+                progress: None,
+                action_enabled: true,
+            },
             strings: &strings,
         };
         draw_settings_window(

@@ -13,6 +13,7 @@ tt-core = { path = "../tt-core" }
 tt-i18n = { path = "../tt-i18n" }
 tt-automation = { path = "../tt-automation" }
 tt-platform = { path = "../tt-platform" }
+tt-updater = { path = "../tt-updater" }
 serde_json.workspace = true
 windows = { version = "0.58", features = [
     "Foundation_Numerics",

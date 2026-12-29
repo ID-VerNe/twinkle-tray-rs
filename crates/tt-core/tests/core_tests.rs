@@ -10,7 +10,8 @@ use tt_core::{
     save_settings, scale_feature, scale_volume, sdr_nits_to_percent, set_monitor_remap,
     split_extended_minimum, unscale_feature, unscale_volume, uses_gamma_slider,
     AdjustmentTimeRule, AppSettings, BackdropMode, DdcSentinel, Event, HotkeyBinding, InputSource,
-    MonitorInfo, MonitorType, OverlayStyle, Request, Response, ThemeMode,
+    MonitorInfo, MonitorType, OverlayStyle, Request, Response, StoragePaths, ThemeMode,
+    TransactionalFileSaver,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -501,4 +502,55 @@ fn extended_minimum_splits_hw_and_gamma() {
     assert_eq!(split_extended_minimum(20, 20), (0, 100));
     assert_eq!(split_extended_minimum(60, 20), (50, 100));
     assert_eq!(split_extended_minimum(100, 20), (100, 100));
+}
+
+#[test]
+fn storage_paths_and_portable_detection() {
+    let dir = temp_file("storage_dir");
+    let paths = StoragePaths::new(&dir);
+    assert!(!paths.is_portable());
+    assert_eq!(paths.settings_file(), dir.join("settings.json"));
+    assert_eq!(paths.known_displays_file(), dir.join("known-displays.json"));
+    assert_eq!(paths.update_state_file(), dir.join("update-state.json"));
+    assert_eq!(paths.sentinel_file(), dir.join("ddc-unstable.json"));
+    assert_eq!(paths.updates_dir(), dir.join("updates"));
+    assert_eq!(paths.logs_dir(), dir.join("logs"));
+    assert_eq!(paths.log_file(), dir.join("logs").join("twinkle-tray-rs.log"));
+
+    assert!(!StoragePaths::is_portable_exe_dir(&dir));
+    paths.ensure_dirs().unwrap();
+    assert!(paths.updates_dir().is_dir());
+    assert!(paths.logs_dir().is_dir());
+
+    fs::write(dir.join("portable"), b"").unwrap();
+    assert!(StoragePaths::is_portable_exe_dir(&dir));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transactional_file_saver_atomic_roundtrip() {
+    let dir = temp_file("tx_saver");
+    let target = dir.join("nested").join("config.json");
+
+    TransactionalFileSaver::write_text(&target, "hello").unwrap();
+    assert_eq!(TransactionalFileSaver::read_text(&target).unwrap(), "hello");
+
+    let settings = AppSettings {
+        panel_width: 390,
+        language: "zh_Hans".to_string(),
+        ..Default::default()
+    };
+    TransactionalFileSaver::write_object(&target, &settings).unwrap();
+    let loaded: AppSettings = TransactionalFileSaver::read_object(&target).unwrap();
+    assert_eq!(loaded, settings);
+
+    // Ensure no leftover .tmp files remain after successful atomic rename.
+    let entries: Vec<_> = fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries, vec!["config.json".to_string()]);
+
+    let _ = fs::remove_dir_all(&dir);
 }

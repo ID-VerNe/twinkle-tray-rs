@@ -101,6 +101,11 @@ pub struct PanelStrings {
     pub memory_title: Cow<'static, str>,
     pub current_reading_label: Cow<'static, str>,
     pub unavailable_label: Cow<'static, str>,
+    pub storage_label: Cow<'static, str>,
+    pub updates_title: Cow<'static, str>,
+    pub check_updates_label: Cow<'static, str>,
+    pub update_available_label: Cow<'static, str>,
+    pub up_to_date_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -159,6 +164,11 @@ impl Default for PanelStrings {
             memory_title: Cow::Borrowed("Live Memory Footprint"),
             current_reading_label: Cow::Borrowed("Current Reading"),
             unavailable_label: Cow::Borrowed("Unavailable"),
+            storage_label: Cow::Borrowed("Data"),
+            updates_title: Cow::Borrowed("Software Updates"),
+            check_updates_label: Cow::Borrowed("Check for updates"),
+            update_available_label: Cow::Borrowed("Update available"),
+            up_to_date_label: Cow::Borrowed("Up to date"),
         }
     }
 }
@@ -283,6 +293,8 @@ pub enum SettingsHit {
     SensorMinBrightPlus,
     SensorMaxBrightMinus,
     SensorMaxBrightPlus,
+    // About / Updater
+    CheckOrApplyUpdate,
     CloseButton,
 }
 
@@ -820,6 +832,8 @@ pub struct SettingsLayout {
     pub sensor_min_bright_plus: D2D_RECT_F,
     pub sensor_max_bright_minus: D2D_RECT_F,
     pub sensor_max_bright_plus: D2D_RECT_F,
+    // About / Updater
+    pub update_btn: D2D_RECT_F,
     pub close_btn: D2D_RECT_F,
 }
 
@@ -1009,6 +1023,7 @@ impl SettingsLayout {
         let sensor_max_bright_plus = rect(col2_right - sbtn_w, sr2_y, col2_right, sr2_y + sbtn_h);
         let sensor_max_bright_minus = rect(sensor_max_bright_plus.left - 76.0, sr2_y, sensor_max_bright_plus.left - 52.0, sr2_y + sbtn_h);
 
+        let update_btn = rect(content_right - 14.0 - 148.0, 200.0, content_right - 14.0, 230.0);
         let close_btn = rect(content_right - 82.0, height - 44.0, content_right, height - 14.0);
 
         Self {
@@ -1051,6 +1066,7 @@ impl SettingsLayout {
             sensor_min_bright_plus,
             sensor_max_bright_minus,
             sensor_max_bright_plus,
+            update_btn,
             close_btn,
         }
     }
@@ -1230,7 +1246,11 @@ impl SettingsLayout {
                     return SettingsHit::SensorMaxBrightPlus;
                 }
             }
-            SettingsTab::About => {}
+            SettingsTab::About => {
+                if hit_rect(self.update_btn, x, y) {
+                    return SettingsHit::CheckOrApplyUpdate;
+                }
+            }
         }
         SettingsHit::None
     }
@@ -1248,6 +1268,29 @@ pub struct PanelRenderState<'a> {
     pub strings: &'a PanelStrings,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateViewState<'a> {
+    pub app_version: &'a str,
+    pub storage_path: &'a str,
+    pub status_text: &'a str,
+    pub button_label: &'a str,
+    pub progress: Option<u8>,
+    pub action_enabled: bool,
+}
+
+impl Default for UpdateViewState<'static> {
+    fn default() -> Self {
+        Self {
+            app_version: "0.1.0",
+            storage_path: "",
+            status_text: "Up to date",
+            button_label: "Check for updates",
+            progress: None,
+            action_enabled: true,
+        }
+    }
+}
+
 pub struct SettingsRenderState<'a> {
     pub settings: &'a AppSettings,
     pub monitors: &'a [MonitorInfo],
@@ -1259,6 +1302,7 @@ pub struct SettingsRenderState<'a> {
     pub hovered: SettingsHit,
     pub backdrop_transparent: bool,
     pub scroll_y: f32,
+    pub update: UpdateViewState<'a>,
     pub strings: &'a PanelStrings,
 }
 
@@ -2763,29 +2807,91 @@ unsafe fn draw_tab_about(
     let cl = layout.content_left;
     let cr = layout.content_right;
     let s = state.strings;
+    let upd = &state.update;
 
-    let about_card = rect(cl, 74.0, cr, 152.0);
+    // Identity + CalVer + active storage path card
+    let about_card = rect(cl, 74.0, cr, 168.0);
     draw_card_bg(rt, palette, about_card);
-    draw_text(rt, "Twinkle Tray RS  v0.1.0", &res.fmt_body_semibold, &rect(cl + 14.0, 86.0, cr - 14.0, 110.0), text_brush);
+    draw_text(
+        rt,
+        &format!("Twinkle Tray RS  v{}", upd.app_version),
+        &res.fmt_body_semibold,
+        &rect(cl + 14.0, 84.0, cr - 14.0, 108.0),
+        text_brush,
+    );
     draw_text(
         rt,
         &s.about_subtitle,
         &res.fmt_caption,
-        &rect(cl + 14.0, 108.0, cr - 14.0, 128.0),
+        &rect(cl + 14.0, 106.0, cr - 14.0, 126.0),
         sec_brush,
+    );
+    let storage_line = if upd.storage_path.is_empty() {
+        "github.com/ID-VerNe/twinkle-tray-rs".to_string()
+    } else {
+        format!("{}: {}", s.storage_label, upd.storage_path)
+    };
+    draw_text(
+        rt,
+        &storage_line,
+        &res.fmt_caption,
+        &rect(cl + 14.0, 124.0, cr - 14.0, 144.0),
+        muted_brush,
     );
     draw_text(
         rt,
-        "github.com/xanderfrangos/twinkle-tray",
+        "github.com/ID-VerNe/twinkle-tray-rs",
         &res.fmt_caption,
-        &rect(cl + 14.0, 126.0, cr - 14.0, 146.0),
+        &rect(cl + 14.0, 142.0, cr - 14.0, 162.0),
         muted_brush,
     );
 
+    // Software Updates card
+    let upd_card = rect(cl, 180.0, cr, 266.0);
+    draw_card_bg(rt, palette, upd_card);
+    draw_text(
+        rt,
+        &s.updates_title,
+        &res.fmt_body_semibold,
+        &rect(cl + 14.0, 190.0, layout.update_btn.left - 12.0, 212.0),
+        text_brush,
+    );
+    draw_text(
+        rt,
+        upd.status_text,
+        &res.fmt_caption,
+        &rect(cl + 14.0, 212.0, layout.update_btn.left - 12.0, 234.0),
+        sec_brush,
+    );
+
+    // Update button (muted visual when disabled)
+    let btn_hovered = upd.action_enabled && state.hovered == SettingsHit::CheckOrApplyUpdate;
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.update_btn,
+        upd.button_label,
+        upd.action_enabled && upd.progress.is_none() && upd.button_label != s.check_updates_label.as_ref(),
+        btn_hovered,
+    );
+
+    if let Some(pct) = upd.progress {
+        let bar_r = rect(cl + 14.0, 246.0, cr - 14.0, 252.0);
+        if let Ok(tr) = rt.CreateSolidColorBrush(&palette.track_bg, None) {
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_r, radiusX: 3.0, radiusY: 3.0 }, &tr);
+        }
+        let frac = (pct.min(100) as f32) / 100.0;
+        let fill_r = rect(bar_r.left, bar_r.top, bar_r.left + (bar_r.right - bar_r.left) * frac, bar_r.bottom);
+        if let Ok(fb) = rt.CreateSolidColorBrush(&palette.accent_fill, None) {
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fill_r, radiusX: 3.0, radiusY: 3.0 }, &fb);
+        }
+    }
+
     // Live memory card
-    let mem_card = rect(cl, 168.0, cr, 304.0);
+    let mem_card = rect(cl, 278.0, cr, 412.0);
     draw_card_bg(rt, palette, mem_card);
-    draw_text(rt, &s.memory_title, &res.fmt_body_semibold, &rect(cl + 14.0, 180.0, cr - 14.0, 204.0), text_brush);
+    draw_text(rt, &s.memory_title, &res.fmt_body_semibold, &rect(cl + 14.0, 290.0, cr - 14.0, 314.0), text_brush);
 
     let worker_ws = state.worker_mem.map(|m| m.working_set_mb).unwrap_or(0.0);
     let worker_priv = state.worker_mem.map(|m| m.private_mb).unwrap_or(0.0);
@@ -2807,12 +2913,12 @@ unsafe fn draw_tab_about(
     };
     let total_line = format!("Combined Total:             {:.2} MB Working Set", total_ws);
 
-    draw_text(rt, &ui_line, &res.fmt_caption, &rect(cl + 14.0, 210.0, cr - 14.0, 230.0), sec_brush);
-    draw_text(rt, &worker_line, &res.fmt_caption, &rect(cl + 14.0, 230.0, cr - 14.0, 250.0), sec_brush);
-    draw_text(rt, &total_line, &res.fmt_body_semibold, &rect(cl + 14.0, 254.0, cr - 14.0, 276.0), text_brush);
+    draw_text(rt, &ui_line, &res.fmt_caption, &rect(cl + 14.0, 320.0, cr - 14.0, 340.0), sec_brush);
+    draw_text(rt, &worker_line, &res.fmt_caption, &rect(cl + 14.0, 340.0, cr - 14.0, 360.0), sec_brush);
+    draw_text(rt, &total_line, &res.fmt_body_semibold, &rect(cl + 14.0, 364.0, cr - 14.0, 386.0), text_brush);
 
     // Visual memory bar relative to 64 MB budget
-    let bar_r = rect(cl + 14.0, 282.0, cr - 14.0, 290.0);
+    let bar_r = rect(cl + 14.0, 392.0, cr - 14.0, 400.0);
     let budget = 64.0f32;
     if let Ok(tr) = rt.CreateSolidColorBrush(&palette.track_bg, None) {
         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_r, radiusX: 4.0, radiusY: 4.0 }, &tr);

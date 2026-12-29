@@ -1,6 +1,6 @@
+use crate::storage::{StoragePaths, TransactionalFileSaver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -188,36 +188,15 @@ impl Default for AppSettings {
     }
 }
 
-/// Resolves the default settings file path.
-///
-/// Prefers portable mode (`<exe_dir>/config/settings.json`) if the `config/` directory
-/// exists beside the executable; otherwise uses `%APPDATA%\twinkle-tray-rs\settings.json`.
+/// Resolves the default settings file path via `StoragePaths::default_paths()`.
 pub fn default_settings_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let portable_dir = dir.join("config");
-            if portable_dir.is_dir() {
-                return portable_dir.join("settings.json");
-            }
-        }
-    }
-
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata)
-            .join("twinkle-tray-rs")
-            .join("settings.json");
-    }
-
-    PathBuf::from("settings.json")
+    StoragePaths::default_paths().settings_file()
 }
 
 /// Loads settings from `path`, falling back to `AppSettings::default()` if the file
 /// is missing, unreadable, or malformed JSON.
 pub fn load_settings(path: &Path) -> AppSettings {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppSettings::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
+    TransactionalFileSaver::read_object(path).unwrap_or_default()
 }
 
 /// Loads settings from the resolved default path.
@@ -225,14 +204,7 @@ pub fn load_settings_or_default() -> AppSettings {
     load_settings(&default_settings_path())
 }
 
-/// Saves settings as pretty JSON, creating parent directories if needed.
+/// Saves settings atomically as pretty JSON using `TransactionalFileSaver`.
 pub fn save_settings(path: &Path, settings: &AppSettings) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    fs::write(path, json)
+    TransactionalFileSaver::write_object(path, settings)
 }

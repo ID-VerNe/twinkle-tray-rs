@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use tt_automation::light_sensor::{
@@ -12,8 +13,12 @@ use tt_core::{
     apply_linked_delta_with_settings, default_settings_path, format_tray_tooltip,
     load_settings_or_default, remap_from_hardware, remap_to_hardware, resolve_remap,
     save_settings, set_monitor_remap, split_extended_minimum, AdjustmentTimeRule, AppSettings,
-    BackdropMode, HotkeyBinding, MonitorInfo, OverlayStyle, ThemeMode,
+    BackdropMode, HotkeyBinding, MonitorInfo, OverlayStyle, StoragePaths, ThemeMode,
     EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+};
+use tt_updater::{
+    check_for_updates, download_and_verify, select_portable_asset, write_apply_script,
+    UpdateManifest, UpdateStatus, DEFAULT_FEED_URL,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -58,8 +63,8 @@ use crate::memory::{current_process_memory, process_memory_by_pid, MemoryStats};
 use crate::renderer::{
     draw_brightness_panel, draw_overlay, draw_settings_window, PanelHit, PanelLayout,
     PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsLayout,
-    SettingsRenderState, SettingsTab, SliderKind, OVERLAY_WIDTH_DIP, PANEL_WIDTH_DIP,
-    SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    SettingsRenderState, SettingsTab, SliderKind, UpdateViewState, OVERLAY_WIDTH_DIP,
+    PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{
     apply_dwm_styling, build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark,
@@ -70,9 +75,12 @@ use crate::tray::{
     MENU_TOGGLE_PANEL, WM_APP_TRAY,
 };
 
+const WM_APP_UPDATE: u32 = 0x8000 + 3; // WM_APP + 3
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
 const WM_RBUTTONUP_MSG: u32 = 0x0205;
+
+const APP_VERSION: &str = env!("TWINKLE_TRAY_VERSION");
 
 const TIMER_OVERLAY_HIDE: usize = 1;
 const TIMER_MEMORY_REFRESH: usize = 2;
@@ -159,6 +167,11 @@ struct AppState {
 
     registered_hotkeys: Vec<RegisteredHotkey>,
     pending_cli: Option<CliArgs>,
+
+    storage_paths: StoragePaths,
+    storage_label: String,
+    update_status: UpdateStatus,
+    update_rx: Option<Receiver<UpdateStatus>>,
 }
 
 impl AppState {
@@ -402,6 +415,50 @@ impl AppState {
         };
         unsafe {
             rt.BeginDraw();
+            let (u_status, u_btn, u_prog, u_enabled) = match &self.update_status {
+                UpdateStatus::Idle => (
+                    String::new(),
+                    self.panel_strings.check_updates_label.to_string(),
+                    None,
+                    true,
+                ),
+                UpdateStatus::Checking => (
+                    "Checking...".to_string(),
+                    "Checking...".to_string(),
+                    None,
+                    false,
+                ),
+                UpdateStatus::UpToDate { current } => (
+                    format!("{} (v{current})", self.panel_strings.up_to_date_label),
+                    self.panel_strings.check_updates_label.to_string(),
+                    None,
+                    true,
+                ),
+                UpdateStatus::Available { manifest } => (
+                    format!("{} v{}", self.panel_strings.update_available_label, manifest.version),
+                    "Download & Install".to_string(),
+                    None,
+                    true,
+                ),
+                UpdateStatus::Downloading { version, percent } => (
+                    format!("Downloading v{version}... {percent}%"),
+                    format!("{percent}%"),
+                    Some(*percent),
+                    false,
+                ),
+                UpdateStatus::ReadyToInstall { version, .. } => (
+                    format!("Installing v{version}..."),
+                    "Restarting...".to_string(),
+                    Some(100),
+                    false,
+                ),
+                UpdateStatus::Error(err) => (
+                    format!("Error: {err}"),
+                    self.panel_strings.check_updates_label.to_string(),
+                    None,
+                    true,
+                ),
+            };
             let state = SettingsRenderState {
                 settings: &self.settings,
                 monitors: &self.monitors,
@@ -414,6 +471,14 @@ impl AppState {
                 hovered: self.settings_hover,
                 backdrop_transparent,
                 strings: &self.panel_strings,
+                update: UpdateViewState {
+                    app_version: APP_VERSION,
+                    storage_path: &self.storage_label,
+                    status_text: &u_status,
+                    button_label: &u_btn,
+                    progress: u_prog,
+                    action_enabled: u_enabled,
+                },
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
                 draw_settings_window(
@@ -1018,6 +1083,147 @@ impl AppState {
         }
     }
 
+    fn trigger_update_action(&mut self) {
+        match self.update_status.clone() {
+            UpdateStatus::Checking
+            | UpdateStatus::Downloading { .. }
+            | UpdateStatus::ReadyToInstall { .. } => {}
+            UpdateStatus::Available { manifest } => {
+                self.start_update_download(manifest);
+            }
+            UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error(_) => {
+                self.start_update_check();
+            }
+        }
+    }
+
+    fn start_update_check(&mut self) {
+        self.update_status = UpdateStatus::Checking;
+        let (tx, rx) = mpsc::channel::<UpdateStatus>();
+        self.update_rx = Some(rx);
+        let hwnd_val = self.panel_hwnd.0 as isize;
+        std::thread::Builder::new()
+            .name("tt-update-check".into())
+            .spawn(move || {
+                let status = match check_for_updates(DEFAULT_FEED_URL, APP_VERSION) {
+                    Ok(Some(manifest)) => UpdateStatus::Available { manifest },
+                    Ok(None) => UpdateStatus::UpToDate {
+                        current: APP_VERSION.to_string(),
+                    },
+                    Err(e) => UpdateStatus::Error(e.to_string()),
+                };
+                let _ = tx.send(status);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        HWND(hwnd_val as *mut _),
+                        WM_APP_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            })
+            .ok();
+    }
+
+    fn start_update_download(&mut self, manifest: UpdateManifest) {
+        let Some(asset) = select_portable_asset(&manifest).cloned() else {
+            self.update_status = UpdateStatus::Error("no portable asset in manifest".into());
+            return;
+        };
+        let dest_dir = self.storage_paths.updates_dir();
+        let version = manifest.version.clone();
+        self.update_status = UpdateStatus::Downloading {
+            version: version.clone(),
+            percent: 0,
+        };
+        let (tx, rx) = mpsc::channel::<UpdateStatus>();
+        self.update_rx = Some(rx);
+        let hwnd_val = self.panel_hwnd.0 as isize;
+        std::thread::Builder::new()
+            .name("tt-update-dl".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let ver_prog = version.clone();
+                let result = download_and_verify(&asset, &dest_dir, move |pct| {
+                    let _ = tx_prog.send(UpdateStatus::Downloading {
+                        version: ver_prog.clone(),
+                        percent: pct,
+                    });
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            HWND(hwnd_val as *mut _),
+                            WM_APP_UPDATE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+                let status = match result {
+                    Ok(path) => UpdateStatus::ReadyToInstall { version, path },
+                    Err(e) => UpdateStatus::Error(e.to_string()),
+                };
+                let _ = tx.send(status);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        HWND(hwnd_val as *mut _),
+                        WM_APP_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            })
+            .ok();
+    }
+
+    fn drain_update_events(&mut self) -> bool {
+        let mut updates = Vec::new();
+        if let Some(rx) = self.update_rx.as_ref() {
+            while let Ok(st) = rx.try_recv() {
+                updates.push(st);
+            }
+        }
+        let mut quit = false;
+        for st in updates {
+            let clear_rx = matches!(
+                st,
+                UpdateStatus::UpToDate { .. }
+                    | UpdateStatus::Available { .. }
+                    | UpdateStatus::ReadyToInstall { .. }
+                    | UpdateStatus::Error(_)
+            );
+            if let UpdateStatus::ReadyToInstall { ref path, .. } = st {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        let exe_name = exe
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("twinkle-tray-rs.exe");
+                        let pid = std::process::id();
+                        if let Ok(script) = write_apply_script(path, dir, exe_name, pid) {
+                            let _ = std::process::Command::new("powershell.exe")
+                                .args([
+                                    "-NoProfile",
+                                    "-ExecutionPolicy",
+                                    "Bypass",
+                                    "-WindowStyle",
+                                    "Hidden",
+                                    "-File",
+                                    &script.to_string_lossy(),
+                                ])
+                                .spawn();
+                            quit = true;
+                        }
+                    }
+                }
+            }
+            self.update_status = st;
+            if clear_rx {
+                self.update_rx = None;
+            }
+        }
+        quit
+    }
+
     fn toggle_in_vec(vec: &mut Vec<String>, id: &str) {
         if let Some(pos) = vec.iter().position(|x| x == id) {
             vec.remove(pos);
@@ -1094,6 +1300,11 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         memory_title: fixed("Memory Footprint (Live)", "实时内存占用"),
         current_reading_label: fixed("Current lux", "当前照度"),
         unavailable_label: fixed("unavailable", "不可用"),
+        storage_label: fixed("Storage", "数据目录"),
+        updates_title: fixed("Software Updates", "软件更新"),
+        check_updates_label: fixed("Check for updates", "检查更新"),
+        update_available_label: fixed("Update available", "发现新版本"),
+        up_to_date_label: fixed("Up to date", "已是最新"),
     }
 }
 
@@ -1404,6 +1615,16 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         let is_win11 = is_windows_11();
         let accent_rgb = read_windows_accent_color();
         let palette = build_palette(resolve_is_dark(settings.theme), is_win11, accent_rgb);
+        let storage_paths = StoragePaths::default_paths();
+        let storage_label = format!(
+            "{} ({})",
+            storage_paths.base_dir.display(),
+            if storage_paths.is_portable() {
+                "portable"
+            } else {
+                "AppData"
+            }
+        );
 
         let state = Rc::new(RefCell::new(AppState {
             res: None,
@@ -1448,6 +1669,10 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             last_toggle_time: Instant::now() - Duration::from_secs(1),
             registered_hotkeys: Vec::new(),
             pending_cli: opts.initial_cli,
+            storage_paths,
+            storage_label,
+            update_status: UpdateStatus::Idle,
+            update_rx: None,
         }));
 
         let state_ptr_panel = Rc::into_raw(state.clone());
@@ -1938,6 +2163,19 @@ unsafe extern "system" fn panel_wnd_proc(
                 .map(|mut s| s.drain_ipc())
                 .unwrap_or_default();
             execute_actions(state, acts);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE => {
+            let quit = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.drain_update_events())
+                .unwrap_or(false);
+            if quit {
+                PostQuitMessage(0);
+            } else {
+                execute_actions(state, vec![DeferredAction::RenderSettings]);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -2482,6 +2720,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         s.settings.light_sensor.max_brightness =
                             (s.settings.light_sensor.max_brightness + 5).min(100);
                         changed = true;
+                    }
+                    SettingsHit::CheckOrApplyUpdate => {
+                        s.trigger_update_action();
+                        acts.push(DeferredAction::RenderSettings);
                     }
                     SettingsHit::CloseButton => {
                         acts.push(DeferredAction::HideSettings);

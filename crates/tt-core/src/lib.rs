@@ -4,6 +4,7 @@ pub mod monitor;
 pub mod protocol;
 pub mod sentinel;
 pub mod settings;
+pub mod storage;
 pub mod tray_percentage;
 pub mod volume_values;
 
@@ -24,6 +25,7 @@ pub use settings::{
     AdjustmentTimeRule, AppSettings, BackdropMode, HotkeyBinding, LightSensorConfig, OverlayStyle,
     ThemeMode,
 };
+pub use storage::{StoragePaths, TransactionalFileSaver};
 pub use tray_percentage::{
     average_tray_brightness, format_tray_tooltip, is_visible_brightness_monitor, uses_gamma_slider,
 };

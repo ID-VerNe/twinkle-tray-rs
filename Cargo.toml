@@ -5,12 +5,13 @@ members = [
     "crates/tt-i18n",
     "crates/tt-automation",
     "crates/tt-platform",
+    "crates/tt-updater",
     "crates/tt-monitor",
     "crates/tt-app",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "2026.1229.181200"
 edition = "2021"
 license = "MIT"
 

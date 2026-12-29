@@ -106,12 +106,7 @@ impl Drop for SentinelGuard<'_> {
     }
 }
 
-/// Returns the default sentinel file path (`%APPDATA%\twinkle-tray-rs\ddc-unstable.json`).
+/// Returns the default sentinel file path via `StoragePaths::default_paths()`.
 pub fn default_sentinel_path() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata)
-            .join("twinkle-tray-rs")
-            .join("ddc-unstable.json");
-    }
-    PathBuf::from("ddc-unstable.json")
+    crate::storage::StoragePaths::default_paths().sentinel_file()
 }

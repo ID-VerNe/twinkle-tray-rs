@@ -1,0 +1,16 @@
+[package]
+name = "tt-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tt-core = { path = "../tt-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+] }
