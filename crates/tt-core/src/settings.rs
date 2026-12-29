@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -152,6 +154,7 @@ pub struct AppSettings {
     pub hotkeys_break_linked_levels: bool,
     pub panel_width: u32,
     pub use_acrylic: bool,
+    pub hardware_rendering: bool,
     pub show_percentage: bool,
     pub hide_closed_lid: bool,
     pub poll_interval_ms: u64,
@@ -209,6 +212,7 @@ impl Default for AppSettings {
             hotkeys_break_linked_levels: true,
             panel_width: 356,
             use_acrylic: false,
+            hardware_rendering: false,
             show_percentage: true,
             hide_closed_lid: false,
             poll_interval_ms: 500,
@@ -439,4 +443,195 @@ pub const DEFAULT_ALLOWED_VCP_CODES: &[u8] = &[0x10, 0x12, 0x60, 0x62, 0x8D];
 /// Returns `true` if `code` is permitted to be written via `SetVCPFeature`.
 pub fn is_vcp_code_allowed(code: u8, allow_arbitrary_vcp: bool) -> bool {
     allow_arbitrary_vcp || DEFAULT_ALLOWED_VCP_CODES.contains(&code)
+}
+
+#[derive(Default)]
+struct SettingsWriterState {
+    pending: Option<AppSettings>,
+    last_enqueued: Option<Instant>,
+    shutdown: bool,
+}
+
+/// Debounced, coalescing background settings writer backed by `TransactionalFileSaver`.
+///
+/// Rapid calls to [`SettingsWriter::enqueue`] overwrite the in-memory pending snapshot
+/// without blocking the caller on disk I/O. A dedicated background thread waits for the
+/// debounce window to elapse, then atomically writes the latest snapshot outside any lock.
+/// Dropping or calling [`SettingsWriter::flush_and_shutdown`] immediately flushes the
+/// latest pending snapshot before joining the worker thread.
+pub struct SettingsWriter {
+    shared: Arc<(Mutex<SettingsWriterState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+pub type SaveResultCallback = Box<dyn Fn(Result<(), String>) + Send + 'static>;
+
+impl SettingsWriter {
+    pub fn start(path: PathBuf, debounce: Duration, on_result: Option<SaveResultCallback>) -> Self {
+        let shared = Arc::new((Mutex::new(SettingsWriterState::default()), Condvar::new()));
+        let worker_shared = shared.clone();
+        let handle = thread::Builder::new()
+            .name("tt-settings-writer".into())
+            .spawn(move || {
+                let (lock, cv) = &*worker_shared;
+                loop {
+                    let snapshot = {
+                        let Ok(mut state) = lock.lock() else {
+                            return;
+                        };
+                        loop {
+                            if state.pending.is_none() {
+                                if state.shutdown {
+                                    return;
+                                }
+                                let Ok(guard) = cv.wait(state) else {
+                                    return;
+                                };
+                                state = guard;
+                                continue;
+                            }
+
+                            if !state.shutdown && !debounce.is_zero() {
+                                if let Some(last) = state.last_enqueued {
+                                    let elapsed = last.elapsed();
+                                    if elapsed < debounce {
+                                        let remaining = debounce - elapsed;
+                                        let Ok((guard, _)) = cv.wait_timeout(state, remaining)
+                                        else {
+                                            return;
+                                        };
+                                        state = guard;
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            state.last_enqueued = None;
+                            break state.pending.take();
+                        }
+                    };
+
+                    if let Some(settings) = snapshot {
+                        let res = save_settings(&path, &settings).map_err(|e| e.to_string());
+                        if let Some(cb) = on_result.as_ref() {
+                            cb(res);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self { shared, handle }
+    }
+
+    /// Enqueues a settings snapshot to be written asynchronously after the debounce window.
+    /// Never blocks on disk I/O.
+    pub fn enqueue(&self, settings: AppSettings) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            if !state.shutdown {
+                state.pending = Some(settings);
+                state.last_enqueued = Some(Instant::now());
+                cv.notify_one();
+            }
+        }
+    }
+
+    /// Flushes any pending settings snapshot immediately and joins the background writer thread.
+    pub fn flush_and_shutdown(&mut self) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SettingsWriter {
+    fn drop(&mut self) {
+        self.flush_and_shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("tt-core-{tag}-{}-{nanos}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn hardware_rendering_defaults_false_for_legacy_json_and_roundtrips() {
+        let legacy = r#"{"theme":"dark","compact_panel":true}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("legacy json should parse");
+        assert!(!parsed.hardware_rendering);
+        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert!(parsed.compact_panel);
+
+        let updated = AppSettings {
+            hardware_rendering: true,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&updated).expect("serialize");
+        let roundtrip: AppSettings = serde_json::from_str(&encoded).expect("deserialize");
+        assert!(roundtrip.hardware_rendering);
+    }
+
+    #[test]
+    fn settings_writer_coalesces_rapid_updates_and_flushes_on_exit() {
+        let dir = unique_test_dir("settings-writer");
+        let path = dir.join("settings.json");
+        let write_count = Arc::new(AtomicUsize::new(0));
+        let write_count_cb = write_count.clone();
+
+        let mut writer = SettingsWriter::start(
+            path.clone(),
+            Duration::from_millis(80),
+            Some(Box::new(move |res| {
+                assert!(res.is_ok(), "settings write should succeed: {res:?}");
+                write_count_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+
+        let start = Instant::now();
+        for i in 1u8..=15 {
+            let s = AppSettings {
+                scroll_amount: i,
+                hardware_rendering: i % 2 == 1,
+                ..Default::default()
+            };
+            writer.enqueue(s);
+        }
+        // Enqueueing 15 rapid snapshots must not block on disk I/O.
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "enqueue should return immediately"
+        );
+
+        // Clean flush on exit must write the latest snapshot immediately without waiting full debounce.
+        writer.flush_and_shutdown();
+
+        let saved = load_settings(&path);
+        assert_eq!(saved.scroll_amount, 15);
+        assert!(saved.hardware_rendering);
+        assert!(
+            write_count.load(Ordering::SeqCst) >= 1 && write_count.load(Ordering::SeqCst) <= 2,
+            "rapid updates should coalesce instead of writing 15 times (got {})",
+            write_count.load(Ordering::SeqCst)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

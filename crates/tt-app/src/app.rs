@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use tt_automation::light_sensor::{
-    get_brightness_from_lux_bounds, FakeLightSensor, LightSensorBackend, WindowsAmbientLightSensor,
-};
+use tt_automation::light_sensor::{get_brightness_from_lux_bounds, LightSensorWorker, SensorKind};
 use tt_automation::power::{decode_power_broadcast, LidState, PowerEvent, PowerNotificationGuard};
 use tt_automation::scheduler::{
     arbitrate_automation_target, compute_transition_step, AdjustmentEvent, AdjustmentSpeed,
@@ -24,7 +22,7 @@ use tt_core::{
     sort_monitors_by_display_order, split_extended_minimum,
     update_display_order_preserving_disconnected, AdjustmentTimeRule, AppSettings,
     AutomationPriority, BackdropMode, DdcQuarantine, DdcSentinel, HotkeyBinding, MonitorInfo,
-    OverlayStyle, ScheduleTransitionSpeed, StoragePaths, ThemeMode, WorkerConfig,
+    OverlayStyle, ScheduleTransitionSpeed, SettingsWriter, StoragePaths, ThemeMode, WorkerConfig,
     EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
@@ -34,7 +32,7 @@ use tt_platform::hotkey::{parse_accelerator, register_hotkey, unregister_hotkey}
 use tt_platform::pipe::{NamedPipeServer, PipeRequest};
 use tt_platform::single_instance::decode_copydata;
 use tt_platform::udp::UdpCommandServer;
-use tt_platform::window::is_point_over_taskbar;
+use tt_platform::window::TaskbarRectCache;
 use tt_updater::{
     check_for_updates, download_and_verify, select_portable_asset, write_apply_script,
     UpdateManifest, UpdateStatus, DEFAULT_FEED_URL,
@@ -48,15 +46,17 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -67,27 +67,32 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_BROADCAST,
-    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SC_MONITORPOWER, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PeekMessageW, PostMessageW,
+    PostQuitMessage, PostThreadMessageW, RegisterClassExW, SendNotifyMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
+    WM_QUIT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 
-use crate::ipc::{find_worker_exe, IpcClient, IpcMessage, WorkerStatus, WM_APP_IPC};
-use crate::memory::{current_process_memory, process_memory_by_pid, MemoryStats};
+use crate::ipc::{
+    find_worker_exe, start_ipc_reaper, IpcClient, IpcMessage, IpcReaper, WorkerStatus, WM_APP_IPC,
+};
+use crate::memory::{
+    current_process_memory, memory_stats_pair_display_eq, process_memory_by_pid, MemoryStats,
+};
 use crate::renderer::{
     draw_brightness_panel, draw_overlay, draw_settings_window, overlay_dimensions, BannerSeverity,
-    PanelBanner, PanelHit, PanelLayout, PanelRenderState, PanelStrings, RenderResources,
-    SettingsHit, SettingsLayout, SettingsRenderState, SettingsTab, SliderKind, UpdateViewState,
-    PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    BrushCache, PanelBanner, PanelHit, PanelLayout, PanelLayoutCache, PanelRenderState,
+    PanelStrings, RenderResources, SettingsHit, SettingsLayout, SettingsLayoutCache,
+    SettingsRenderState, SettingsTab, SliderKind, UpdateViewState, PANEL_WIDTH_DIP,
+    SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{
     apply_dwm_styling, build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark,
@@ -103,9 +108,77 @@ const WM_APP_PIPE: u32 = 0x8000 + 4; // WM_APP + 4
 const WM_APP_UDP: u32 = 0x8000 + 5; // WM_APP + 5
 const WM_APP_TASKBAR_WHEEL: u32 = 0x8000 + 6; // WM_APP + 6
 const WM_APP_REPORT: u32 = 0x8000 + 7; // WM_APP + 7
+const WM_APP_SETTINGS_SAVED: u32 = 0x8000 + 8; // WM_APP + 8
+const WM_APP_LIGHT_SENSOR: u32 = 0x8000 + 9; // WM_APP + 9
+const WM_APP_AUTOLAUNCH: u32 = 0x8000 + 10; // WM_APP + 10
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static TASKBAR_WHEEL_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_RECT_CACHE: TaskbarRectCache = TaskbarRectCache::new();
+
+fn post_app_message(hwnd_raw: isize, msg: u32) {
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd_raw as *mut _), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Dedicated OS thread hosting the global `WH_MOUSE_LL` hook and its own minimal message pump,
+/// isolating system-wide mouse dispatch from any work on the main UI thread.
+struct MouseHookThread {
+    thread_id: u32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MouseHookThread {
+    fn start(hinstance: HINSTANCE) -> Option<Self> {
+        let hinst_raw = hinstance.0 as usize;
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<u32>>(1);
+        let handle = std::thread::Builder::new()
+            .name("tt-mouse-hook".to_string())
+            .spawn(move || unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                let tid = GetCurrentThreadId();
+                let hinst = HINSTANCE(hinst_raw as *mut _);
+                let Ok(hook) =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(taskbar_wheel_hook_proc), hinst, 0)
+                else {
+                    let _ = ready_tx.send(None);
+                    return;
+                };
+                let _ = ready_tx.send(Some(tid));
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+            })
+            .ok()?;
+
+        match ready_rx.recv() {
+            Ok(Some(thread_id)) => Some(Self {
+                thread_id,
+                handle: Some(handle),
+            }),
+            _ => {
+                let _ = handle.join();
+                None
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        TASKBAR_WHEEL_TARGET_HWND.store(0, Ordering::Relaxed);
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 unsafe extern "system" fn taskbar_wheel_hook_proc(
     code: i32,
@@ -114,7 +187,7 @@ unsafe extern "system" fn taskbar_wheel_hook_proc(
 ) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        if is_point_over_taskbar(info.pt.x, info.pt.y) {
+        if TASKBAR_RECT_CACHE.contains_point(info.pt.x, info.pt.y) {
             let hwnd_val = TASKBAR_WHEEL_TARGET_HWND.load(Ordering::Relaxed);
             if hwnd_val != 0 {
                 let delta = ((info.mouseData >> 16) as i16) as isize;
@@ -174,8 +247,38 @@ enum DeferredAction {
     ShowTrayMenu { panel_visible: bool },
     SyncAutomationTimer,
     SyncTransitionTimer,
+    SyncMemoryTimer,
     ReregisterHotkeys,
     PromptMonitorRename { index: usize },
+}
+
+#[derive(Default)]
+struct RenderTargetSlot {
+    rt: Option<ID2D1HwndRenderTarget>,
+    brushes: BrushCache,
+}
+
+impl RenderTargetSlot {
+    fn clear(&mut self) {
+        // Drop device-dependent brushes strictly before releasing the render target.
+        self.brushes.clear();
+        self.rt = None;
+    }
+}
+
+fn should_arm_memory_timer(settings_visible: bool, tab: SettingsTab) -> bool {
+    settings_visible && tab == SettingsTab::About
+}
+
+fn render_target_type_candidates(hardware_rendering: bool) -> &'static [D2D1_RENDER_TARGET_TYPE] {
+    if hardware_rendering {
+        &[
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        ]
+    } else {
+        &[D2D1_RENDER_TARGET_TYPE_SOFTWARE]
+    }
 }
 
 struct RegisteredHotkey {
@@ -196,12 +299,19 @@ struct AppState {
     overlay_hwnd: HWND,
     settings_hwnd: HWND,
 
-    panel_rt: Option<ID2D1HwndRenderTarget>,
-    overlay_rt: Option<ID2D1HwndRenderTarget>,
-    settings_rt: Option<ID2D1HwndRenderTarget>,
+    panel_rt: RenderTargetSlot,
+    overlay_rt: RenderTargetSlot,
+    settings_rt: RenderTargetSlot,
+    panel_layout_cache: PanelLayoutCache,
+    settings_layout_cache: SettingsLayoutCache,
 
     tray: Option<TrayIcon>,
     ipc: Option<IpcClient>,
+    ipc_reaper: Option<IpcReaper>,
+    settings_writer: Option<SettingsWriter>,
+    settings_save_rx: Option<Receiver<Result<(), String>>>,
+    light_sensor_worker: Option<LightSensorWorker>,
+    autolaunch_rx: Option<Receiver<Result<bool, String>>>,
     worker_status: WorkerStatus,
     monitors: Vec<MonitorInfo>,
     expanded_features: HashSet<String>,
@@ -379,6 +489,12 @@ impl AppState {
         self.res.as_ref()
     }
 
+    fn drop_all_render_targets(&mut self) {
+        self.panel_rt.clear();
+        self.overlay_rt.clear();
+        self.settings_rt.clear();
+    }
+
     fn release_graphics_if_idle(&mut self) {
         let any_visible = unsafe {
             IsWindowVisible(self.panel_hwnd).as_bool()
@@ -386,9 +502,7 @@ impl AppState {
                 || IsWindowVisible(self.settings_hwnd).as_bool()
         };
         if !any_visible {
-            self.panel_rt = None;
-            self.overlay_rt = None;
-            self.settings_rt = None;
+            self.drop_all_render_targets();
             self.res = None;
         }
     }
@@ -511,14 +625,30 @@ impl AppState {
             .collect()
     }
 
-    fn panel_layout(&self) -> PanelLayout {
-        let vis = self.panel_visible_monitors();
-        PanelLayout::compute_with_banner(
+    fn panel_layout_cached(&mut self) -> (&PanelLayout, &[usize]) {
+        let (indices, layout) = self.panel_layout_cache.get_or_compute(
             PANEL_WIDTH_DIP,
-            &vis,
+            &self.monitors,
             &self.expanded_features,
             &self.settings,
+            self.lid_closed,
             self.panel_banner.as_ref(),
+        );
+        (layout, indices)
+    }
+
+    fn settings_layout_cached(&mut self) -> &SettingsLayout {
+        let has_warning = self.active_settings_warning().is_some();
+        self.settings_layout_cache.get_or_compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            self.settings_tab,
+            self.monitors.len(),
+            self.settings.adjustment_times.len(),
+            self.settings.hotkeys.len(),
+            self.settings_scroll_y,
+            self.reset_confirm_pending,
+            has_warning,
         )
     }
 
@@ -532,6 +662,10 @@ impl AppState {
             }
             return;
         }
+        if let Some(writer) = self.settings_writer.as_ref() {
+            writer.enqueue(self.settings.clone());
+            return;
+        }
         match save_settings(&default_settings_path(), &self.settings) {
             Ok(()) => {
                 self.settings_save_warning = None;
@@ -543,6 +677,57 @@ impl AppState {
         }
     }
 
+    fn drain_settings_save_results(&mut self) -> bool {
+        let mut changed = false;
+        let mut results = Vec::new();
+        if let Some(rx) = self.settings_save_rx.as_ref() {
+            while let Ok(res) = rx.try_recv() {
+                results.push(res);
+            }
+        }
+        for res in results {
+            let next_warning = match res {
+                Ok(()) => None,
+                Err(err) => {
+                    default_logger()
+                        .error("tt-app", &format!("failed to save settings.json: {err}"));
+                    Some(format!("Failed to save settings: {err}"))
+                }
+            };
+            if self.settings_save_warning != next_warning {
+                self.settings_save_warning = next_warning;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn drain_autolaunch_results(&mut self) -> bool {
+        let mut changed = false;
+        let mut results = Vec::new();
+        if let Some(rx) = self.autolaunch_rx.as_ref() {
+            while let Ok(res) = rx.try_recv() {
+                results.push(res);
+            }
+        }
+        for res in results {
+            match res {
+                Ok(enabled) => {
+                    if self.settings.auto_launch != enabled {
+                        self.settings.auto_launch = enabled;
+                        self.save_settings();
+                    }
+                    changed = true;
+                }
+                Err(err) => {
+                    default_logger()
+                        .error("tt-app", &format!("failed to update auto-launch: {err}"));
+                }
+            }
+        }
+        changed
+    }
+
     fn render_panel(&mut self) {
         if !unsafe { IsWindowVisible(self.panel_hwnd).as_bool() } {
             return;
@@ -550,23 +735,29 @@ impl AppState {
         if self.res.is_none() {
             self.res = RenderResources::new().ok();
         }
-        let Some(res) = self.res.as_ref() else {
-            return;
-        };
-        let vis_monitors = self.panel_visible_monitors();
-        let layout = PanelLayout::compute_with_banner(
-            PANEL_WIDTH_DIP,
-            &vis_monitors,
-            &self.expanded_features,
-            &self.settings,
-            self.panel_banner.as_ref(),
-        );
         let dpi = window_dpi(self.panel_hwnd);
         let backdrop_transparent = self.is_win11 && self.settings.backdrop != BackdropMode::Solid;
+        let hw = self.settings.hardware_rendering;
 
-        let rt = match ensure_rt(&mut self.panel_rt, res, self.panel_hwnd, dpi) {
-            Some(r) => r,
-            None => return,
+        let rt = {
+            let Some(res) = self.res.as_ref() else {
+                return;
+            };
+            match ensure_rt(&mut self.panel_rt, res, self.panel_hwnd, dpi, hw) {
+                Some(r) => r,
+                None => return,
+            }
+        };
+        let (visible_indices, layout) = self.panel_layout_cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &self.monitors,
+            &self.expanded_features,
+            &self.settings,
+            self.lid_closed,
+            self.panel_banner.as_ref(),
+        );
+        let Some(res) = self.res.as_ref() else {
+            return;
         };
         unsafe {
             rt.BeginDraw();
@@ -575,7 +766,8 @@ impl AppState {
                 .as_ref()
                 .map(|(id, kind)| (id.as_str(), *kind));
             let state = PanelRenderState {
-                monitors: &vis_monitors,
+                monitors: &self.monitors,
+                visible_indices: Some(visible_indices),
                 settings: &self.settings,
                 worker_status: self.worker_status,
                 expanded_features: &self.expanded_features,
@@ -587,10 +779,18 @@ impl AppState {
                 strings: &self.panel_strings,
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
-                draw_brightness_panel(&base, res, &self.palette, &state, &layout);
+                draw_brightness_panel(
+                    &base,
+                    res,
+                    &mut self.panel_rt.brushes,
+                    &self.palette,
+                    &state,
+                    layout,
+                );
             }
             if rt.EndDraw(None, None).is_err() {
-                self.panel_rt = None;
+                self.panel_rt.clear();
+                let _ = InvalidateRect(self.panel_hwnd, None, false);
             }
         }
     }
@@ -602,15 +802,21 @@ impl AppState {
         if self.res.is_none() {
             self.res = RenderResources::new().ok();
         }
-        let Some(res) = self.res.as_ref() else {
-            return;
-        };
         let dpi = window_dpi(self.overlay_hwnd);
         let classic = self.settings.overlay_style == OverlayStyle::Classic;
         let (width, height) = overlay_dimensions(self.monitors.len(), classic);
-        let rt = match ensure_rt(&mut self.overlay_rt, res, self.overlay_hwnd, dpi) {
-            Some(r) => r,
-            None => return,
+        let hw = self.settings.hardware_rendering;
+        let rt = {
+            let Some(res) = self.res.as_ref() else {
+                return;
+            };
+            match ensure_rt(&mut self.overlay_rt, res, self.overlay_hwnd, dpi, hw) {
+                Some(r) => r,
+                None => return,
+            }
+        };
+        let Some(res) = self.res.as_ref() else {
+            return;
         };
         unsafe {
             rt.BeginDraw();
@@ -618,6 +824,7 @@ impl AppState {
                 draw_overlay(
                     &base,
                     res,
+                    &mut self.overlay_rt.brushes,
                     &self.palette,
                     &self.monitors,
                     width,
@@ -626,7 +833,8 @@ impl AppState {
                 );
             }
             if rt.EndDraw(None, None).is_err() {
-                self.overlay_rt = None;
+                self.overlay_rt.clear();
+                let _ = InvalidateRect(self.overlay_hwnd, None, false);
             }
         }
     }
@@ -638,14 +846,32 @@ impl AppState {
         if self.res.is_none() {
             self.res = RenderResources::new().ok();
         }
-        let Some(res) = self.res.as_ref() else {
-            return;
-        };
         let dpi = window_dpi(self.settings_hwnd);
         let backdrop_transparent = self.is_win11 && self.settings.backdrop != BackdropMode::Solid;
-        let rt = match ensure_rt(&mut self.settings_rt, res, self.settings_hwnd, dpi) {
-            Some(r) => r,
-            None => return,
+        let hw = self.settings.hardware_rendering;
+        let rt = {
+            let Some(res) = self.res.as_ref() else {
+                return;
+            };
+            match ensure_rt(&mut self.settings_rt, res, self.settings_hwnd, dpi, hw) {
+                Some(r) => r,
+                None => return,
+            }
+        };
+        let has_warning = self.active_settings_warning().is_some();
+        let layout = self.settings_layout_cache.get_or_compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            self.settings_tab,
+            self.monitors.len(),
+            self.settings.adjustment_times.len(),
+            self.settings.hotkeys.len(),
+            self.settings_scroll_y,
+            self.reset_confirm_pending,
+            has_warning,
+        );
+        let Some(res) = self.res.as_ref() else {
+            return;
         };
         unsafe {
             rt.BeginDraw();
@@ -696,6 +922,10 @@ impl AppState {
                     true,
                 ),
             };
+            let settings_warning = self
+                .settings_save_warning
+                .as_deref()
+                .or(self.settings_load_warning.as_deref());
             let state = SettingsRenderState {
                 settings: &self.settings,
                 monitors: &self.monitors,
@@ -704,7 +934,6 @@ impl AppState {
                 worker_mem: self.worker_mem,
                 worker_status: self.worker_status,
                 current_lux: self.current_lux,
-                scroll_y: self.settings_scroll_y,
                 hovered: self.settings_hover,
                 backdrop_transparent,
                 strings: &self.panel_strings,
@@ -717,31 +946,33 @@ impl AppState {
                     action_enabled: u_enabled,
                 },
                 report_status: self.report_status.as_deref(),
-                settings_warning: self.active_settings_warning(),
-                reset_confirm_pending: self.reset_confirm_pending,
+                settings_warning,
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
                 draw_settings_window(
                     &base,
                     res,
+                    &mut self.settings_rt.brushes,
                     &self.palette,
                     &state,
-                    SETTINGS_WIDTH_DIP,
-                    SETTINGS_HEIGHT_DIP,
+                    layout,
                 );
             }
             if rt.EndDraw(None, None).is_err() {
-                self.settings_rt = None;
+                self.settings_rt.clear();
+                let _ = InvalidateRect(self.settings_hwnd, None, false);
             }
         }
     }
 
-    fn compute_panel_rect(&self) -> (HWND, i32, i32, i32, i32) {
-        let layout = self.panel_layout();
+    fn compute_panel_rect(&mut self) -> (HWND, i32, i32, i32, i32) {
+        let (layout, _) = self.panel_layout_cached();
+        let layout_width = layout.width;
+        let layout_height = layout.height;
         let dpi = window_dpi(self.panel_hwnd);
         let scale = dpi / 96.0;
-        let w = (layout.width * scale).round() as i32;
-        let h = (layout.height * scale).round() as i32;
+        let w = (layout_width * scale).round() as i32;
+        let h = (layout_height * scale).round() as i32;
 
         let mut cursor = POINT::default();
         unsafe {
@@ -823,9 +1054,9 @@ impl AppState {
         }
     }
 
-    fn update_memory_stats(&mut self) {
-        self.self_mem = current_process_memory();
-        self.worker_mem = self.ipc.as_ref().and_then(|c| {
+    fn update_memory_stats(&mut self) -> bool {
+        let new_self = current_process_memory();
+        let new_worker = self.ipc.as_ref().and_then(|c| {
             let pid = c.worker_pid();
             if pid > 0 {
                 process_memory_by_pid(pid)
@@ -833,11 +1064,20 @@ impl AppState {
                 None
             }
         });
+        let unchanged =
+            memory_stats_pair_display_eq(self.self_mem, self.worker_mem, new_self, new_worker);
+        self.self_mem = new_self;
+        self.worker_mem = new_worker;
+        !unchanged
     }
 
     fn restart_ipc(&mut self) {
         if let Some(old) = self.ipc.take() {
-            old.shutdown();
+            if let Some(reaper) = self.ipc_reaper.as_ref() {
+                reaper.retire(old);
+            } else {
+                old.shutdown();
+            }
         }
         self.worker_status = if self.settings.use_mock_monitors {
             WorkerStatus::Mock
@@ -903,6 +1143,8 @@ impl AppState {
                     sort_monitors_by_display_order(&mut list, &self.settings.display_order);
                     let count_changed = list.len() != self.monitors.len();
                     self.monitors = list;
+                    self.panel_layout_cache.invalidate();
+                    TASKBAR_RECT_CACHE.refresh();
                     got_monitors = true;
                     need_panel_repaint = true;
                     need_tooltip = true;
@@ -1384,8 +1626,14 @@ impl AppState {
 
     fn reset_settings(&mut self) -> Vec<DeferredAction> {
         let keep_mock = self.settings.use_mock_monitors;
+        let prev_hw = self.settings.hardware_rendering;
         self.settings = AppSettings::default();
         self.settings.use_mock_monitors = keep_mock;
+        if prev_hw != self.settings.hardware_rendering {
+            self.drop_all_render_targets();
+        }
+        self.panel_layout_cache.invalidate();
+        self.settings_layout_cache.invalidate();
         self.settings_scroll_y = 0.0;
         self.sync_scheduler_config();
         self.scheduler.clear_last_event();
@@ -1662,6 +1910,41 @@ impl AppState {
         }
     }
 
+    fn sensor_target_from_lux(&self, lux: Option<f64>) -> Option<u8> {
+        if !self.settings.light_sensor.enabled {
+            return None;
+        }
+        lux.map(|l| {
+            get_brightness_from_lux_bounds(
+                l,
+                self.settings.light_sensor.min_lux,
+                self.settings.light_sensor.max_lux,
+                self.settings.light_sensor.min_brightness,
+                self.settings.light_sensor.max_brightness,
+            )
+        })
+    }
+
+    fn drain_light_sensor_readings(&mut self) -> Vec<DeferredAction> {
+        let mut latest = None;
+        if let Some(worker) = self.light_sensor_worker.as_ref() {
+            while let Some(reading) = worker.try_recv() {
+                latest = Some(reading);
+            }
+        }
+        let Some(lux) = latest else {
+            return Vec::new();
+        };
+        let lux_changed = self.current_lux != lux;
+        self.current_lux = lux;
+        let sensor_target = self.sensor_target_from_lux(self.current_lux);
+        let mut acts = self.apply_automation_arbitration(sensor_target);
+        if lux_changed && self.settings_tab == SettingsTab::LightSensor {
+            acts.push(DeferredAction::RenderSettings);
+        }
+        acts
+    }
+
     fn run_automation_tick(&mut self) -> Vec<DeferredAction> {
         if self
             .pending_wake_catchup
@@ -1670,28 +1953,22 @@ impl AppState {
             self.pending_wake_catchup = None;
         }
 
-        let sensor_target = if self.settings.light_sensor.enabled {
-            let lux = if self.settings.light_sensor.source == "fake" {
-                let mut fake = FakeLightSensor::new(220.0);
-                fake.read_lux().ok()
+        if self.settings.light_sensor.enabled {
+            let kind = if self.settings.light_sensor.source == "fake" {
+                SensorKind::Fake
             } else {
-                let mut win = WindowsAmbientLightSensor::new();
-                win.read_lux().ok()
+                SensorKind::Windows
             };
-            self.current_lux = lux;
-            lux.map(|l| {
-                get_brightness_from_lux_bounds(
-                    l,
-                    self.settings.light_sensor.min_lux,
-                    self.settings.light_sensor.max_lux,
-                    self.settings.light_sensor.min_brightness,
-                    self.settings.light_sensor.max_brightness,
-                )
-            })
-        } else {
-            None
-        };
+            if let Some(worker) = self.light_sensor_worker.as_ref() {
+                let _ = worker.request_poll(kind);
+            }
+        }
 
+        let sensor_target = self.sensor_target_from_lux(self.current_lux);
+        self.apply_automation_arbitration(sensor_target)
+    }
+
+    fn apply_automation_arbitration(&mut self, sensor_target: Option<u8>) -> Vec<DeferredAction> {
         let has_schedule = self.settings.adjustment_times.iter().any(|r| r.enabled);
         let snap = windows_local_time_snapshot();
         let mode = to_arbitration_mode(self.settings.automation_priority);
@@ -2296,6 +2573,11 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
             "合盖时隐藏内置屏",
             "闔蓋時隱藏內建螢幕",
         ),
+        hardware_rendering_label: fixed(
+            "Hardware rendering (GPU)",
+            "硬件渲染 (GPU)",
+            "硬體渲染 (GPU)",
+        ),
         use_mock_label: fixed("Use mock monitors", "使用模拟显示器", "使用模擬顯示器"),
         scroll_step_label: fixed("Scroll step (%)", "滚轮步进 (%)", "滾輪步進 (%)"),
         feat_contrast_title: pick("PANEL_LABEL_CONTRAST", "Contrast (0x12)", "对比度 (0x12)"),
@@ -2507,7 +2789,7 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 }
                 if let Ok(mut s) = state.try_borrow_mut() {
                     s.panel_active_slider = None;
-                    s.panel_rt = None;
+                    s.panel_rt.clear();
                     s.last_toggle_time = Instant::now();
                     s.release_graphics_if_idle();
                 }
@@ -2548,20 +2830,23 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 if let Ok(mut s) = state.try_borrow_mut() {
-                    s.overlay_rt = None;
+                    s.overlay_rt.clear();
                     s.release_graphics_if_idle();
                 }
             }
             DeferredAction::ShowSettings => {
-                let Some((hwnd, is_dark, bd, is_win11)) =
+                let Some((hwnd, is_dark, bd, is_win11, tab)) =
                     state.try_borrow_mut().ok().map(|mut s| {
-                        s.update_memory_stats();
+                        if s.settings_tab == SettingsTab::About {
+                            let _ = s.update_memory_stats();
+                        }
                         let _ = s.ensure_res();
                         (
                             s.settings_hwnd,
                             s.is_dark(),
                             s.effective_backdrop(),
                             s.is_win11,
+                            s.settings_tab,
                         )
                     })
                 else {
@@ -2571,7 +2856,11 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     apply_dwm_styling(hwnd, is_dark, bd, is_win11);
                     let _ = ShowWindow(hwnd, SW_SHOW);
                     let _ = SetForegroundWindow(hwnd);
-                    let _ = SetTimer(hwnd, TIMER_MEMORY_REFRESH, 1000, None);
+                    if should_arm_memory_timer(true, tab) {
+                        let _ = SetTimer(hwnd, TIMER_MEMORY_REFRESH, 1000, None);
+                    } else {
+                        let _ = KillTimer(hwnd, TIMER_MEMORY_REFRESH);
+                    }
                 }
                 if let Ok(mut s) = state.try_borrow_mut() {
                     s.render_settings();
@@ -2587,7 +2876,7 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 if let Ok(mut s) = state.try_borrow_mut() {
-                    s.settings_rt = None;
+                    s.settings_rt.clear();
                     s.release_graphics_if_idle();
                 }
             }
@@ -2640,6 +2929,22 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                             let _ = SetTimer(hwnd, TIMER_AUTOMATION, 30_000, None);
                         } else {
                             let _ = KillTimer(hwnd, TIMER_AUTOMATION);
+                        }
+                    }
+                }
+            }
+            DeferredAction::SyncMemoryTimer => {
+                let params = state
+                    .try_borrow()
+                    .ok()
+                    .map(|s| (s.settings_hwnd, s.settings_tab));
+                if let Some((hwnd, tab)) = params {
+                    unsafe {
+                        let visible = IsWindowVisible(hwnd).as_bool();
+                        if should_arm_memory_timer(visible, tab) {
+                            let _ = SetTimer(hwnd, TIMER_MEMORY_REFRESH, 1000, None);
+                        } else {
+                            let _ = KillTimer(hwnd, TIMER_MEMORY_REFRESH);
                         }
                     }
                 }
@@ -2790,11 +3095,18 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             panel_hwnd: HWND::default(),
             overlay_hwnd: HWND::default(),
             settings_hwnd: HWND::default(),
-            panel_rt: None,
-            overlay_rt: None,
-            settings_rt: None,
+            panel_rt: RenderTargetSlot::default(),
+            overlay_rt: RenderTargetSlot::default(),
+            settings_rt: RenderTargetSlot::default(),
+            panel_layout_cache: PanelLayoutCache::new(),
+            settings_layout_cache: SettingsLayoutCache::new(),
             tray: None,
             ipc: None,
+            ipc_reaper: None,
+            settings_writer: None,
+            settings_save_rx: None,
+            light_sensor_worker: None,
+            autolaunch_rx: None,
             worker_status: if opts.mock_mode {
                 WorkerStatus::Mock
             } else {
@@ -2912,6 +3224,21 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             s.panel_hwnd = panel_hwnd;
             s.overlay_hwnd = overlay_hwnd;
             s.settings_hwnd = settings_hwnd;
+            let panel_hwnd_raw = panel_hwnd.0 as isize;
+            let (save_tx, save_rx) = mpsc::channel();
+            s.settings_save_rx = Some(save_rx);
+            s.settings_writer = Some(SettingsWriter::start(
+                default_settings_path(),
+                Duration::from_millis(250),
+                Some(Box::new(move |res| {
+                    let _ = save_tx.send(res);
+                    post_app_message(panel_hwnd_raw, WM_APP_SETTINGS_SAVED);
+                })),
+            ));
+            s.light_sensor_worker = Some(LightSensorWorker::start(Some(Box::new(move || {
+                post_app_message(panel_hwnd_raw, WM_APP_LIGHT_SENSOR);
+            }))));
+            s.ipc_reaper = Some(start_ipc_reaper());
             s.tray = Some(TrayIcon::new(panel_hwnd, taskbar_uses_dark_theme()));
             let initial_cfg = s.worker_config();
             s.ipc = Some(IpcClient::start(
@@ -2940,9 +3267,9 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             s._power_guard = PowerNotificationGuard::register(panel_hwnd).ok();
         }
 
+        TASKBAR_RECT_CACHE.refresh();
         TASKBAR_WHEEL_TARGET_HWND.store(panel_hwnd.0 as isize, Ordering::Relaxed);
-        let mouse_hook =
-            SetWindowsHookExW(WH_MOUSE_LL, Some(taskbar_wheel_hook_proc), hinstance, 0).ok();
+        let mouse_hook = MouseHookThread::start(hinstance);
 
         let mut startup_actions = vec![DeferredAction::SyncAutomationTimer];
         if opts.show_on_start {
@@ -2959,9 +3286,11 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             DispatchMessageW(&msg);
         }
 
+        // Unhook the dedicated WH_MOUSE_LL thread FIRST so mouse input is never stalled
+        // while we flush settings or join background workers on exit.
         TASKBAR_WHEEL_TARGET_HWND.store(0, Ordering::Relaxed);
-        if let Some(hook) = mouse_hook {
-            let _ = UnhookWindowsHookEx(hook);
+        if let Some(hook_thread) = mouse_hook {
+            hook_thread.stop();
         }
         if let Ok(mut s) = state.try_borrow_mut() {
             unregister_all_hotkeys(panel_hwnd, &mut s.registered_hotkeys);
@@ -2974,8 +3303,19 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             }
             s.udp_rx = None;
             s._power_guard = None;
+            if let Some(mut sensor) = s.light_sensor_worker.take() {
+                sensor.shutdown();
+            }
+            if let Some(mut writer) = s.settings_writer.take() {
+                writer.flush_and_shutdown();
+            }
+            s.settings_save_rx = None;
+            s.autolaunch_rx = None;
             if let Some(ipc) = s.ipc.take() {
                 ipc.shutdown();
+            }
+            if let Some(mut reaper) = s.ipc_reaper.take() {
+                reaper.shutdown();
             }
             s.tray = None;
         }
@@ -3047,7 +3387,7 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_DPICHANGED => {
             if let Ok(mut s) = state.try_borrow_mut() {
-                s.panel_rt = None;
+                s.panel_rt.clear();
             }
             execute_actions(state, vec![DeferredAction::ResizePanelIfVisible]);
             LRESULT(0)
@@ -3100,14 +3440,16 @@ unsafe extern "system" fn panel_wnd_proc(
                     s.panel_tracking_mouse = true;
                 }
                 if let Some((monitor_id, kind)) = s.panel_active_slider.clone() {
-                    let layout = s.panel_layout();
-                    if let Some(row) = layout.row_by_id(&monitor_id) {
-                        let rect_opt = match kind {
+                    let slider_opt = {
+                        let (layout, _) = s.panel_layout_cached();
+                        layout.row_by_id(&monitor_id).map(|row| match kind {
                             SliderKind::Brightness => Some(row.brightness_slider),
                             SliderKind::Contrast => row.contrast_slider,
                             SliderKind::Volume => row.volume_slider,
                             SliderKind::Sdr => row.sdr_slider,
-                        };
+                        })
+                    };
+                    if let Some(rect_opt) = slider_opt {
                         if let Some(sr) = rect_opt {
                             let val = sr.value_from_x(x);
                             s.apply_slider_change(&monitor_id, kind, val, false);
@@ -3119,8 +3461,10 @@ unsafe extern "system" fn panel_wnd_proc(
                         s.render_panel();
                     }
                 } else {
-                    let layout = s.panel_layout();
-                    let hit = layout.hit_test(x, y);
+                    let hit = {
+                        let (layout, _) = s.panel_layout_cached();
+                        layout.hit_test(x, y)
+                    };
                     if hit != s.panel_hover {
                         s.panel_hover = hit;
                         s.render_panel();
@@ -3142,8 +3486,26 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_dip(hwnd, lparam);
             let actions = if let Ok(mut s) = state.try_borrow_mut() {
-                let layout = s.panel_layout();
-                let hit = layout.hit_test(x, y);
+                let (hit, slider_val) = {
+                    let (layout, _) = s.panel_layout_cached();
+                    let hit = layout.hit_test(x, y);
+                    let slider_val = match &hit {
+                        PanelHit::BrightnessSlider(id) => layout
+                            .row_by_id(id)
+                            .map(|row| row.brightness_slider.value_from_x(x)),
+                        PanelHit::ContrastSlider(id) => layout
+                            .row_by_id(id)
+                            .and_then(|row| row.contrast_slider.map(|cs| cs.value_from_x(x))),
+                        PanelHit::VolumeSlider(id) => layout
+                            .row_by_id(id)
+                            .and_then(|row| row.volume_slider.map(|vs| vs.value_from_x(x))),
+                        PanelHit::SdrSlider(id) => layout
+                            .row_by_id(id)
+                            .and_then(|row| row.sdr_slider.map(|ss| ss.value_from_x(x))),
+                        _ => None,
+                    };
+                    (hit, slider_val)
+                };
                 let mut acts = Vec::new();
                 match hit {
                     PanelHit::BannerRetry => {
@@ -3168,8 +3530,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         acts.push(DeferredAction::ResizePanelIfVisible);
                     }
                     PanelHit::BrightnessSlider(monitor_id) => {
-                        if let Some(row) = layout.row_by_id(&monitor_id) {
-                            let val = row.brightness_slider.value_from_x(x);
+                        if let Some(val) = slider_val {
                             s.panel_active_slider =
                                 Some((monitor_id.clone(), SliderKind::Brightness));
                             let _ = SetCapture(hwnd);
@@ -3177,35 +3538,25 @@ unsafe extern "system" fn panel_wnd_proc(
                         }
                     }
                     PanelHit::ContrastSlider(monitor_id) => {
-                        if let Some(row) = layout.row_by_id(&monitor_id) {
-                            if let Some(cs) = row.contrast_slider {
-                                let val = cs.value_from_x(x);
-                                s.panel_active_slider =
-                                    Some((monitor_id.clone(), SliderKind::Contrast));
-                                let _ = SetCapture(hwnd);
-                                s.apply_slider_change(&monitor_id, SliderKind::Contrast, val, true);
-                            }
+                        if let Some(val) = slider_val {
+                            s.panel_active_slider =
+                                Some((monitor_id.clone(), SliderKind::Contrast));
+                            let _ = SetCapture(hwnd);
+                            s.apply_slider_change(&monitor_id, SliderKind::Contrast, val, true);
                         }
                     }
                     PanelHit::VolumeSlider(monitor_id) => {
-                        if let Some(row) = layout.row_by_id(&monitor_id) {
-                            if let Some(vs) = row.volume_slider {
-                                let val = vs.value_from_x(x);
-                                s.panel_active_slider =
-                                    Some((monitor_id.clone(), SliderKind::Volume));
-                                let _ = SetCapture(hwnd);
-                                s.apply_slider_change(&monitor_id, SliderKind::Volume, val, true);
-                            }
+                        if let Some(val) = slider_val {
+                            s.panel_active_slider = Some((monitor_id.clone(), SliderKind::Volume));
+                            let _ = SetCapture(hwnd);
+                            s.apply_slider_change(&monitor_id, SliderKind::Volume, val, true);
                         }
                     }
                     PanelHit::SdrSlider(monitor_id) => {
-                        if let Some(row) = layout.row_by_id(&monitor_id) {
-                            if let Some(ss) = row.sdr_slider {
-                                let val = ss.value_from_x(x);
-                                s.panel_active_slider = Some((monitor_id.clone(), SliderKind::Sdr));
-                                let _ = SetCapture(hwnd);
-                                s.apply_slider_change(&monitor_id, SliderKind::Sdr, val, true);
-                            }
+                        if let Some(val) = slider_val {
+                            s.panel_active_slider = Some((monitor_id.clone(), SliderKind::Sdr));
+                            let _ = SetCapture(hwnd);
+                            s.apply_slider_change(&monitor_id, SliderKind::Sdr, val, true);
                         }
                     }
                     PanelHit::MuteToggle(monitor_id) => {
@@ -3444,6 +3795,37 @@ unsafe extern "system" fn panel_wnd_proc(
             execute_actions(state, vec![DeferredAction::RenderSettings]);
             LRESULT(0)
         }
+        WM_APP_SETTINGS_SAVED => {
+            let changed = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.drain_settings_save_results())
+                .unwrap_or(false);
+            if changed {
+                execute_actions(state, vec![DeferredAction::RenderSettings]);
+            }
+            LRESULT(0)
+        }
+        WM_APP_LIGHT_SENSOR => {
+            let acts = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.drain_light_sensor_readings())
+                .unwrap_or_default();
+            execute_actions(state, acts);
+            LRESULT(0)
+        }
+        WM_APP_AUTOLAUNCH => {
+            let changed = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.drain_autolaunch_results())
+                .unwrap_or(false);
+            if changed {
+                execute_actions(state, vec![DeferredAction::RenderSettings]);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_AUTOMATION {
                 let acts = state
@@ -3536,6 +3918,7 @@ unsafe extern "system" fn panel_wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            TASKBAR_RECT_CACHE.refresh();
             if let Ok(s) = state.try_borrow() {
                 s.refresh_or_reconnect(false);
             }
@@ -3579,6 +3962,7 @@ unsafe extern "system" fn panel_wnd_proc(
             LRESULT(1)
         }
         WM_SETTINGCHANGE => {
+            TASKBAR_RECT_CACHE.refresh();
             let mut acts = state
                 .try_borrow_mut()
                 .ok()
@@ -3686,8 +4070,12 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_MEMORY_REFRESH {
                 if let Ok(mut s) = state.try_borrow_mut() {
-                    s.update_memory_stats();
-                    s.render_settings();
+                    let visible = IsWindowVisible(hwnd).as_bool();
+                    if !should_arm_memory_timer(visible, s.settings_tab) {
+                        let _ = KillTimer(hwnd, TIMER_MEMORY_REFRESH);
+                    } else if s.update_memory_stats() {
+                        s.render_settings();
+                    }
                 }
             }
             LRESULT(0)
@@ -3705,18 +4093,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     let _ = TrackMouseEvent(&mut tme);
                     s.settings_tracking_mouse = true;
                 }
-                let hit = SettingsLayout::compute(
-                    SETTINGS_WIDTH_DIP,
-                    SETTINGS_HEIGHT_DIP,
-                    s.settings_tab,
-                    s.monitors.len(),
-                    s.settings.adjustment_times.len(),
-                    s.settings.hotkeys.len(),
-                    s.settings_scroll_y,
-                    s.reset_confirm_pending,
-                    s.active_settings_warning().is_some(),
-                )
-                .hit_test(x, y);
+                let hit = s.settings_layout_cached().hit_test(x, y);
                 if hit != s.settings_hover {
                     s.settings_hover = hit;
                     s.render_settings();
@@ -3737,20 +4114,10 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
             if let Ok(mut s) = state.try_borrow_mut() {
-                let layout = SettingsLayout::compute(
-                    SETTINGS_WIDTH_DIP,
-                    SETTINGS_HEIGHT_DIP,
-                    s.settings_tab,
-                    s.monitors.len(),
-                    s.settings.adjustment_times.len(),
-                    s.settings.hotkeys.len(),
-                    s.settings_scroll_y,
-                    s.reset_confirm_pending,
-                    s.active_settings_warning().is_some(),
-                );
-                if layout.max_scroll > 0.0 {
+                let max_scroll = s.settings_layout_cached().max_scroll;
+                if max_scroll > 0.0 {
                     let step = if delta > 0 { -36.0 } else { 36.0 };
-                    let next = (s.settings_scroll_y + step).clamp(0.0, layout.max_scroll);
+                    let next = (s.settings_scroll_y + step).clamp(0.0, max_scroll);
                     if (next - s.settings_scroll_y).abs() > 0.5 {
                         s.settings_scroll_y = next;
                         s.render_settings();
@@ -3762,18 +4129,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_dip(hwnd, lparam);
             let acts = if let Ok(mut s) = state.try_borrow_mut() {
-                let hit = SettingsLayout::compute(
-                    SETTINGS_WIDTH_DIP,
-                    SETTINGS_HEIGHT_DIP,
-                    s.settings_tab,
-                    s.monitors.len(),
-                    s.settings.adjustment_times.len(),
-                    s.settings.hotkeys.len(),
-                    s.settings_scroll_y,
-                    s.reset_confirm_pending,
-                    s.active_settings_warning().is_some(),
-                )
-                .hit_test(x, y);
+                let hit = s.settings_layout_cached().hit_test(x, y);
                 let mut acts = Vec::new();
                 let mut changed = false;
                 match hit {
@@ -3782,6 +4138,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         s.settings_scroll_y = 0.0;
                         s.settings_hover = SettingsHit::None;
                         s.reset_confirm_pending = false;
+                        if tab == SettingsTab::About {
+                            let _ = s.update_memory_stats();
+                        }
+                        acts.push(DeferredAction::SyncMemoryTimer);
                         acts.push(DeferredAction::RenderSettings);
                     }
                     SettingsHit::ThemeSystem => {
@@ -3824,15 +4184,20 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     SettingsHit::ToggleAutoLaunch => {
                         let next = !s.settings.auto_launch;
-                        let ok = if next {
-                            autolaunch::enable_current_exe().is_ok()
-                        } else {
-                            autolaunch::disable().is_ok()
-                        };
-                        if ok {
-                            s.settings.auto_launch = next;
-                            changed = true;
-                        }
+                        let panel_hwnd_raw = s.panel_hwnd.0 as isize;
+                        let (tx, rx) = mpsc::channel();
+                        s.autolaunch_rx = Some(rx);
+                        let _ = std::thread::Builder::new()
+                            .name("tt-autolaunch".to_string())
+                            .spawn(move || {
+                                let res = if next {
+                                    autolaunch::enable_current_exe().map(|()| true)
+                                } else {
+                                    autolaunch::disable().map(|()| false)
+                                };
+                                let _ = tx.send(res.map_err(|e| e.to_string()));
+                                post_app_message(panel_hwnd_raw, WM_APP_AUTOLAUNCH);
+                            });
                     }
                     SettingsHit::ToggleLinked => {
                         s.settings.linked_levels = !s.settings.linked_levels;
@@ -3855,10 +4220,16 @@ unsafe extern "system" fn settings_wnd_proc(
                         acts.push(DeferredAction::ResizePanelIfVisible);
                         changed = true;
                     }
+                    SettingsHit::ToggleHardwareRendering => {
+                        s.settings.hardware_rendering = !s.settings.hardware_rendering;
+                        s.drop_all_render_targets();
+                        acts.push(DeferredAction::RenderPanel);
+                        changed = true;
+                    }
                     SettingsHit::ToggleMock => {
                         s.settings.use_mock_monitors = !s.settings.use_mock_monitors;
                         s.restart_ipc();
-                        s.update_memory_stats();
+                        let _ = s.update_memory_stats();
                         changed = true;
                     }
                     SettingsHit::ScrollMinus => {
@@ -4462,12 +4833,13 @@ fn windows_local_time_snapshot() -> LocalTimeSnapshot {
 }
 
 fn ensure_rt(
-    slot: &mut Option<ID2D1HwndRenderTarget>,
+    slot: &mut RenderTargetSlot,
     res: &RenderResources,
     hwnd: HWND,
     dpi: f32,
+    hardware_rendering: bool,
 ) -> Option<ID2D1HwndRenderTarget> {
-    if let Some(rt) = slot.as_ref() {
+    if let Some(rt) = slot.rt.as_ref() {
         unsafe {
             rt.SetDpi(dpi, dpi);
         }
@@ -4478,16 +4850,6 @@ fn ensure_rt(
         let _ = GetClientRect(hwnd, &mut rc);
         let w = (rc.right - rc.left).max(1) as u32;
         let h = (rc.bottom - rc.top).max(1) as u32;
-        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: dpi,
-            dpiY: dpi,
-            ..Default::default()
-        };
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U {
@@ -4496,21 +4858,32 @@ fn ensure_rt(
             },
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
-        match res
-            .d2d_factory
-            .CreateHwndRenderTarget(&rt_props, &hwnd_props)
-        {
-            Ok(rt) => {
-                *slot = Some(rt.clone());
-                Some(rt)
+        for &rt_type in render_target_type_candidates(hardware_rendering) {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: rt_type,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            };
+            if let Ok(rt) = res
+                .d2d_factory
+                .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+            {
+                slot.brushes.clear();
+                slot.rt = Some(rt.clone());
+                return Some(rt);
             }
-            Err(_) => None,
         }
+        None
     }
 }
 
-fn resize_rt(slot: &mut Option<ID2D1HwndRenderTarget>, hwnd: HWND) {
-    if let Some(rt) = slot.as_ref() {
+fn resize_rt(slot: &mut RenderTargetSlot, hwnd: HWND) {
+    if let Some(rt) = slot.rt.as_ref() {
         unsafe {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
@@ -4809,5 +5182,31 @@ mod tests {
         let msg = sanitize_user_error("ddc_error", "HRESULT 0x80070005 access denied");
         assert!(!msg.contains("0x80070005"));
         assert!(msg.contains("Retry"));
+    }
+
+    #[test]
+    fn memory_timer_only_arms_when_settings_visible_on_about_tab() {
+        for tab in SettingsTab::ALL {
+            assert!(!should_arm_memory_timer(false, tab));
+            assert_eq!(
+                should_arm_memory_timer(true, tab),
+                tab == SettingsTab::About
+            );
+        }
+    }
+
+    #[test]
+    fn render_target_type_candidates_match_mode_with_software_fallback() {
+        assert_eq!(
+            render_target_type_candidates(false),
+            &[D2D1_RENDER_TARGET_TYPE_SOFTWARE]
+        );
+        assert_eq!(
+            render_target_type_candidates(true),
+            &[
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            ]
+        );
     }
 }
