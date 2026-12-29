@@ -64,6 +64,12 @@ pub struct HotkeyBinding {
     pub accelerator: String,
     pub action: String,
     pub enabled: bool,
+    /// Optional target monitor key (`None` = all monitors, `Some(key)` = specific monitor).
+    pub target_monitor: Option<String>,
+    /// Direct brightness target (`0..=100`) used by `set_brightness`.
+    pub brightness_value: u8,
+    /// Preset brightness levels (`0..=100`) stepped through by `cycle_brightness`.
+    pub cycle_presets: Vec<u8>,
 }
 
 impl Default for HotkeyBinding {
@@ -74,6 +80,9 @@ impl Default for HotkeyBinding {
             accelerator: String::new(),
             action: String::new(),
             enabled: true,
+            target_monitor: None,
+            brightness_value: 50,
+            cycle_presets: vec![25, 50, 75, 100],
         }
     }
 }
@@ -570,6 +579,42 @@ mod tests {
             std::env::temp_dir().join(format!("tt-core-{tag}-{}-{nanos}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn hotkey_binding_legacy_json_deserializes_and_extended_fields_roundtrip() {
+        let legacy = r#"{
+            "id": "hk_1",
+            "name": "Shortcut 1",
+            "accelerator": "Ctrl+Alt+B",
+            "action": "toggle_panel",
+            "enabled": true
+        }"#;
+        let parsed: HotkeyBinding =
+            serde_json::from_str(legacy).expect("legacy hotkey json should deserialize");
+        assert_eq!(parsed.id, "hk_1");
+        assert_eq!(parsed.name, "Shortcut 1");
+        assert_eq!(parsed.accelerator, "Ctrl+Alt+B");
+        assert_eq!(parsed.action, "toggle_panel");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.target_monitor, None);
+        assert_eq!(parsed.brightness_value, 50);
+        assert_eq!(parsed.cycle_presets, vec![25, 50, 75, 100]);
+
+        let extended = HotkeyBinding {
+            id: "hk_2".into(),
+            name: "Night Dim".into(),
+            accelerator: "Ctrl+Shift+F9".into(),
+            action: "set_brightness".into(),
+            enabled: true,
+            target_monitor: Some("DELA0B2_1".into()),
+            brightness_value: 20,
+            cycle_presets: vec![10, 50, 100],
+        };
+        let json = serde_json::to_string(&extended).expect("serialize extended hotkey");
+        let roundtrip: HotkeyBinding =
+            serde_json::from_str(&json).expect("deserialize extended hotkey");
+        assert_eq!(roundtrip, extended);
     }
 
     #[test]

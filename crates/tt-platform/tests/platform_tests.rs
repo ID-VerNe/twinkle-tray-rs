@@ -3,11 +3,12 @@ use std::path::Path;
 use serde_json::json;
 use tt_core::ThemeMode;
 use tt_platform::{
-    apply_offset, build_launch_command, deserialize_command, is_tray_window_class,
-    parse_accelerator, parse_args, parse_cycle_value, parse_pipe_line, parse_vcp_arg,
-    point_in_rect, send_pipe_command, serialize_command, split_command_line,
+    apply_offset, build_launch_command, deserialize_command, format_accelerator, is_modifier_vk,
+    is_tray_window_class, parse_accelerator, parse_args, parse_cycle_value, parse_pipe_line,
+    parse_vcp_arg, point_in_rect, send_pipe_command, serialize_command, split_command_line,
     wheel_delta_to_brightness_step, BrightnessOp, HotkeyCombo, HotkeyCycleState, HotkeyParseError,
-    NamedPipeServer, UdpCommandServer, VcpArg, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    NamedPipeServer, UdpCommandServer, VcpArg, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    MOD_WIN, VK_BRIGHTNESS_DOWN, VK_BRIGHTNESS_UP,
 };
 
 #[test]
@@ -156,6 +157,129 @@ fn accelerator_parser_handles_electron_strings() {
         parse_accelerator("Ctrl+UnknownKey"),
         Err(HotkeyParseError::UnknownToken("UnknownKey".into()))
     );
+    assert_eq!(
+        parse_accelerator("BrightnessUp"),
+        Ok(HotkeyCombo {
+            modifiers: 0,
+            vk: VK_BRIGHTNESS_UP,
+        })
+    );
+    assert_eq!(
+        parse_accelerator("Ctrl+BrightnessDown"),
+        Ok(HotkeyCombo {
+            modifiers: MOD_CONTROL,
+            vk: VK_BRIGHTNESS_DOWN,
+        })
+    );
+}
+
+#[test]
+fn accelerator_formatter_roundtrips_all_supported_keys() {
+    let sample_vks: Vec<u32> = (0x41..=0x5A) // A-Z
+        .chain(0x30..=0x39) // 0-9
+        .chain(0x70..=0x87) // F1-F24
+        .chain(0x60..=0x69) // Numpad0-Numpad9
+        .chain([
+            0x26, // Up
+            0x28, // Down
+            0x25, // Left
+            0x27, // Right
+            0x20, // Space
+            0x0D, // Enter
+            0x1B, // Escape
+            0x09, // Tab
+            0x08, // Backspace
+            0x2E, // Delete
+            0x2D, // Insert
+            0x24, // Home
+            0x23, // End
+            0x21, // PageUp
+            0x22, // PageDown
+            0xBD, // -
+            0xBB, // =
+            0xBC, // ,
+            0xBE, // .
+            0xBF, // /
+            0xBA, // ;
+            0xDE, // '
+            0xDB, // [
+            0xDD, // ]
+            0xDC, // \
+            0xC0, // `
+            0xAF, // VolumeUp
+            0xAE, // VolumeDown
+            0xAD, // VolumeMute
+            0xB0, // MediaNextTrack
+            0xB1, // MediaPreviousTrack
+            0xB2, // MediaStop
+            0xB3, // MediaPlayPause
+            VK_BRIGHTNESS_DOWN,
+            VK_BRIGHTNESS_UP,
+            0x14, // CapsLock
+            0x90, // NumLock
+            0x91, // ScrollLock
+            0x2C, // PrintScreen
+            0x13, // Pause
+        ])
+        .collect();
+
+    let mod_combos = [
+        0,
+        MOD_CONTROL,
+        MOD_CONTROL | MOD_ALT,
+        MOD_CONTROL | MOD_SHIFT | MOD_WIN,
+        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+    ];
+
+    for vk in sample_vks {
+        for mods in mod_combos {
+            let combo = HotkeyCombo {
+                modifiers: mods,
+                vk,
+            };
+            let formatted = format_accelerator(combo)
+                .unwrap_or_else(|| panic!("expected vk=0x{vk:02X} mods=0x{mods:X} to format"));
+            let reparsed = parse_accelerator(&formatted)
+                .unwrap_or_else(|e| panic!("failed to reparse {formatted:?}: {e}"));
+            assert_eq!(
+                reparsed,
+                HotkeyCombo {
+                    modifiers: mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN),
+                    vk,
+                },
+                "round-trip mismatch for {formatted:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        format_accelerator(HotkeyCombo {
+            modifiers: MOD_CONTROL | MOD_SHIFT,
+            vk: VK_BRIGHTNESS_UP,
+        }),
+        Some("Ctrl+Shift+BrightnessUp".to_string())
+    );
+    assert_eq!(
+        format_accelerator(HotkeyCombo {
+            modifiers: 0,
+            vk: VK_BRIGHTNESS_DOWN,
+        }),
+        Some("BrightnessDown".to_string())
+    );
+
+    // Standalone modifier keys must be rejected.
+    for mod_vk in [
+        0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+    ] {
+        assert!(is_modifier_vk(mod_vk));
+        assert_eq!(
+            format_accelerator(HotkeyCombo {
+                modifiers: MOD_CONTROL,
+                vk: mod_vk,
+            }),
+            None
+        );
+    }
 }
 
 // Parity tests matching tests/hotkey-cycle.test.cjs

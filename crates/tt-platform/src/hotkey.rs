@@ -16,6 +16,12 @@ pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
 pub const MOD_NOREPEAT: u32 = 0x4000;
 
+/// Canonical virtual-key codes for native hardware brightness keys (matching Chromium/Electron).
+pub const VK_BRIGHTNESS_DOWN: u32 = 0xD8;
+pub const VK_BRIGHTNESS_UP: u32 = 0xD9;
+
+const MOD_MASK: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyCombo {
     pub modifiers: u32,
@@ -145,6 +151,8 @@ fn parse_key_token(lower: &str) -> Option<u32> {
         "mediaprevioustrack" => Some(0xB1),
         "mediastop" => Some(0xB2),
         "mediaplaypause" => Some(0xB3),
+        "brightnessdown" | "brightness_down" => Some(VK_BRIGHTNESS_DOWN),
+        "brightnessup" | "brightness_up" => Some(VK_BRIGHTNESS_UP),
         "capslock" => Some(0x14),
         "numlock" => Some(0x90),
         "scrolllock" => Some(0x91),
@@ -152,6 +160,102 @@ fn parse_key_token(lower: &str) -> Option<u32> {
         "pause" => Some(0x13),
         _ => None,
     }
+}
+
+/// Returns `true` when `vk` is a standalone modifier virtual-key code
+/// (Shift, Ctrl, Alt/Menu, or Left/Right Win) that cannot be bound alone.
+pub fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5
+    )
+}
+
+/// Formats a Win32 virtual-key code into a canonical key token accepted by
+/// [`parse_accelerator`]. Returns `None` for modifier-only or unsupported keys.
+pub fn format_vk_token(vk: u32) -> Option<String> {
+    if is_modifier_vk(vk) {
+        return None;
+    }
+    if (0x41..=0x5A).contains(&vk) {
+        return Some((vk as u8 as char).to_string());
+    }
+    if (0x30..=0x39).contains(&vk) {
+        return Some((vk as u8 as char).to_string());
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return Some(format!("F{}", vk - 0x70 + 1));
+    }
+    if (0x60..=0x69).contains(&vk) {
+        return Some(format!("Numpad{}", vk - 0x60));
+    }
+    let tok = match vk {
+        0xBD => "-",
+        0xBB => "=",
+        0xBC => ",",
+        0xBE => ".",
+        0xBF => "/",
+        0xBA => ";",
+        0xDE => "'",
+        0xDB => "[",
+        0xDD => "]",
+        0xDC => "\\",
+        0xC0 => "`",
+        0x26 => "Up",
+        0x28 => "Down",
+        0x25 => "Left",
+        0x27 => "Right",
+        0x20 => "Space",
+        0x0D => "Enter",
+        0x1B => "Escape",
+        0x09 => "Tab",
+        0x08 => "Backspace",
+        0x2E => "Delete",
+        0x2D => "Insert",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0xAF => "VolumeUp",
+        0xAE => "VolumeDown",
+        0xAD => "VolumeMute",
+        0xB0 => "MediaNextTrack",
+        0xB1 => "MediaPreviousTrack",
+        0xB2 => "MediaStop",
+        0xB3 => "MediaPlayPause",
+        VK_BRIGHTNESS_DOWN => "BrightnessDown",
+        VK_BRIGHTNESS_UP => "BrightnessUp",
+        0x14 => "CapsLock",
+        0x90 => "NumLock",
+        0x91 => "ScrollLock",
+        0x2C => "PrintScreen",
+        0x13 => "Pause",
+        _ => return None,
+    };
+    Some(tok.to_string())
+}
+
+/// Converts a captured Win32 `(modifiers, vk)` [`HotkeyCombo`] into a canonical
+/// accelerator string (e.g. `"Ctrl+Shift+F9"` or `"BrightnessUp"`) accepted by
+/// [`parse_accelerator`]. Returns `None` for modifier-only or unsupported keys.
+pub fn format_accelerator(combo: HotkeyCombo) -> Option<String> {
+    let key = format_vk_token(combo.vk)?;
+    let mods = combo.modifiers & MOD_MASK;
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if (mods & MOD_CONTROL) != 0 {
+        parts.push("Ctrl");
+    }
+    if (mods & MOD_ALT) != 0 {
+        parts.push("Alt");
+    }
+    if (mods & MOD_SHIFT) != 0 {
+        parts.push("Shift");
+    }
+    if (mods & MOD_WIN) != 0 {
+        parts.push("Win");
+    }
+    parts.push(&key);
+    Some(parts.join("+"))
 }
 
 /// Parses a single hotkey cycle entry, matching `src/electron.js` and

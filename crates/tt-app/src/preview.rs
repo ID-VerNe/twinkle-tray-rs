@@ -122,22 +122,26 @@ fn demo_settings(theme_override: Option<ThemeMode>) -> AppSettings {
             id: "hk_up".to_string(),
             name: "Increase Brightness".to_string(),
             accelerator: "Ctrl+Alt+Up".to_string(),
-            action: "Offset +10% (all displays)".to_string(),
+            action: "brightness_up".to_string(),
             enabled: true,
+            ..Default::default()
         },
         HotkeyBinding {
             id: "hk_down".to_string(),
             name: "Decrease Brightness".to_string(),
             accelerator: "Ctrl+Alt+Down".to_string(),
-            action: "Offset -10% (all displays)".to_string(),
+            action: "brightness_down".to_string(),
             enabled: true,
+            ..Default::default()
         },
         HotkeyBinding {
             id: "hk_cycle".to_string(),
             name: "Cycle Presets".to_string(),
             accelerator: "Ctrl+Alt+B".to_string(),
-            action: "Cycle [25, 50, 80, 100]%".to_string(),
+            action: "cycle_brightness".to_string(),
             enabled: true,
+            cycle_presets: vec![25, 50, 80, 100],
+            ..Default::default()
         },
     ];
     settings
@@ -230,6 +234,7 @@ unsafe fn render_settings_inner(
         monitors.len(),
         settings.adjustment_times.len(),
         settings.hotkeys.len(),
+        &[],
         0.0,
         false,
         false,
@@ -262,6 +267,8 @@ unsafe fn render_settings_inner(
                 },
                 report_status: None,
                 settings_warning: None,
+                capturing_hotkey: None,
+                hotkey_statuses: &[],
                 strings: &strings,
             };
             draw_settings_window(rt, &res, &mut brushes, &palette, &state, &layout);

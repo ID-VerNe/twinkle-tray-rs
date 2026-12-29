@@ -545,8 +545,12 @@ pub enum SettingsHit {
     TimeToggleWakeCatchup,
     TimePriorityCycle,
     // Hotkeys
+    HotkeyBadge(usize),
     HotkeyToggle(usize),
     HotkeyCycleAction(usize),
+    HotkeyCycleTarget(usize),
+    HotkeyPresetMinus(usize),
+    HotkeyPresetPlus(usize),
     HotkeyRemove(usize),
     HotkeyAdd,
     HotkeyStepMinus,
@@ -1168,12 +1172,55 @@ pub struct TimeRuleRowLayout {
     pub remove_btn: D2D_RECT_F,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyRegStatus {
+    Registered,
+    Disabled,
+    Unset,
+    InvalidAccelerator,
+    Duplicate,
+    OsConflict,
+}
+
+impl HotkeyRegStatus {
+    pub fn has_conflict(self) -> bool {
+        matches!(
+            self,
+            Self::InvalidAccelerator | Self::Duplicate | Self::OsConflict
+        )
+    }
+
+    pub fn warning_text(self) -> Option<&'static str> {
+        match self {
+            Self::OsConflict => Some("⚠ Conflict: already registered by another app"),
+            Self::Duplicate => Some("⚠ Conflict: duplicate shortcut"),
+            Self::InvalidAccelerator => Some("⚠ Invalid shortcut"),
+            Self::Registered | Self::Disabled | Self::Unset => None,
+        }
+    }
+}
+
+pub fn hotkey_action_has_target(action: &str) -> bool {
+    !matches!(action, "toggle_panel")
+}
+
+pub fn hotkey_action_has_preset(action: &str) -> bool {
+    matches!(action, "set_brightness" | "cycle_brightness")
+}
+
 #[derive(Debug, Clone)]
 pub struct HotkeyRowLayout {
     pub row: D2D_RECT_F,
+    pub badge_rect: D2D_RECT_F,
     pub action_btn: D2D_RECT_F,
+    pub target_btn: D2D_RECT_F,
+    pub preset_minus: D2D_RECT_F,
+    pub preset_val: D2D_RECT_F,
+    pub preset_plus: D2D_RECT_F,
     pub toggle: D2D_RECT_F,
     pub remove_btn: D2D_RECT_F,
+    #[allow(dead_code)]
+    pub has_conflict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1263,6 +1310,7 @@ impl SettingsLayout {
         monitors_len: usize,
         rules_len: usize,
         hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
         scroll_y: f32,
         reset_confirm_pending: bool,
         has_warning_banner: bool,
@@ -1456,13 +1504,27 @@ impl SettingsLayout {
             let rules_h = if rules_len == 0 {
                 44.0
             } else {
-                rules_len.min(6) as f32 * 52.0
+                rules_len as f32 * 52.0
             };
             rules_h + 6.0 + 30.0 + 10.0 + 74.0 + 12.0
+        };
+        let total_hotkeys_h = if hotkeys_len == 0 {
+            84.0
+        } else {
+            let mut h = 8.0;
+            for i in 0..hotkeys_len {
+                let conflict = hotkey_conflicts.get(i).copied().unwrap_or(false);
+                h += if conflict { 84.0 } else { 64.0 };
+                if i + 1 < hotkeys_len {
+                    h += 8.0;
+                }
+            }
+            h + 8.0
         };
         let max_scroll = match active_tab {
             SettingsTab::Monitors => (total_mon_h - vp_h).max(0.0),
             SettingsTab::TimeAdjustments => (total_time_h - vp_h).max(0.0),
+            SettingsTab::Hotkeys => (total_hotkeys_h - vp_h).max(0.0),
             _ => 0.0,
         };
         let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
@@ -1577,9 +1639,9 @@ impl SettingsLayout {
         } else {
             0.0
         };
-        let mut time_rows = Vec::with_capacity(rules_len.min(6));
+        let mut time_rows = Vec::with_capacity(rules_len);
         let mut ty = 74.0 - time_scroll;
-        for _ in 0..rules_len.min(6) {
+        for _ in 0..rules_len {
             let row = rect(content_left, ty, content_right, ty + 44.0);
             let sy = ty + 10.0;
             let sh = 24.0;
@@ -1664,45 +1726,94 @@ impl SettingsLayout {
             opt_r2_y + 1.5 + toggle_h,
         );
 
-        // Hotkeys tab
-        let mut hotkey_rows = Vec::with_capacity(hotkeys_len.min(6));
-        let mut hy = 76.0;
-        for _ in 0..hotkeys_len.min(6) {
-            let row = rect(content_left, hy, content_right, hy + 46.0);
+        // Hotkeys tab (scrollable list above pinned footer controls)
+        let hotkey_scroll = if active_tab == SettingsTab::Hotkeys {
+            clamped_scroll
+        } else {
+            0.0
+        };
+        let mut hotkey_rows = Vec::with_capacity(hotkeys_len);
+        let mut hy = viewport.top + 4.0 - hotkey_scroll;
+        for i in 0..hotkeys_len {
+            let has_conflict = hotkey_conflicts.get(i).copied().unwrap_or(false);
+            let row_h = if has_conflict { 84.0 } else { 64.0 };
+            let row = rect(content_left, hy, content_right, hy + row_h);
+            let top_y = hy + 6.0;
             let remove_btn = rect(
                 content_right - 34.0,
-                hy + 11.0,
+                top_y,
                 content_right - 10.0,
-                hy + 35.0,
+                top_y + 24.0,
             );
             let toggle = rect(
                 remove_btn.left - 50.0,
-                hy + 12.5,
+                top_y + 1.5,
                 remove_btn.left - 8.0,
-                hy + 12.5 + toggle_h,
+                top_y + 1.5 + toggle_h,
             );
+            let badge_rect = rect(toggle.left - 122.0, top_y, toggle.left - 10.0, top_y + 24.0);
+            let bot_y = hy + 34.0;
+            let bot_h = 22.0;
             let action_btn = rect(
                 content_left + 12.0,
-                hy + 24.0,
-                toggle.left - 116.0,
-                hy + 42.0,
+                bot_y,
+                content_left + 130.0,
+                bot_y + bot_h,
+            );
+            let target_btn = rect(
+                action_btn.right + 6.0,
+                bot_y,
+                action_btn.right + 144.0,
+                bot_y + bot_h,
+            );
+            let preset_minus = rect(
+                target_btn.right + 8.0,
+                bot_y,
+                target_btn.right + 30.0,
+                bot_y + bot_h,
+            );
+            let preset_val = rect(
+                preset_minus.right,
+                bot_y,
+                preset_minus.right + 122.0,
+                bot_y + bot_h,
+            );
+            let preset_plus = rect(
+                preset_val.right,
+                bot_y,
+                preset_val.right + 22.0,
+                bot_y + bot_h,
             );
             hotkey_rows.push(HotkeyRowLayout {
                 row,
+                badge_rect,
                 action_btn,
+                target_btn,
+                preset_minus,
+                preset_val,
+                preset_plus,
                 toggle,
                 remove_btn,
+                has_conflict,
             });
-            hy += 54.0;
+            hy += row_h + 8.0;
         }
+        // Pinned footer controls aligned with Close button (height - 44.0 .. height - 14.0)
+        let footer_top = height - 44.0;
+        let footer_bottom = height - 14.0;
         let hotkey_add_btn = rect(
             content_left,
-            (hy + 6.0).min(height - 96.0),
-            content_left + 128.0,
-            (hy + 36.0).min(height - 66.0),
+            footer_top,
+            content_left + 116.0,
+            footer_bottom,
         );
-        let hs_y = hotkey_add_btn.top + 3.0;
-        let hotkey_step_plus = rect(content_right - 24.0, hs_y, content_right, hs_y + 24.0);
+        let hs_y = footer_top + 3.0;
+        let hotkey_step_plus = rect(
+            content_right - 82.0 - 12.0 - 24.0,
+            hs_y,
+            content_right - 82.0 - 12.0,
+            hs_y + 24.0,
+        );
         let hotkey_step_minus = rect(
             hotkey_step_plus.left - 62.0,
             hs_y,
@@ -2057,17 +2168,7 @@ impl SettingsLayout {
                 }
             }
             SettingsTab::Hotkeys => {
-                for (i, row) in self.hotkey_rows.iter().enumerate() {
-                    if hit_rect(row.remove_btn, x, y) {
-                        return SettingsHit::HotkeyRemove(i);
-                    }
-                    if hit_rect(row.action_btn, x, y) {
-                        return SettingsHit::HotkeyCycleAction(i);
-                    }
-                    if hit_rect(row.toggle, x, y) {
-                        return SettingsHit::HotkeyToggle(i);
-                    }
-                }
+                // Pinned footer controls are always reachable regardless of scroll offset.
                 if hit_rect(self.hotkey_add_btn, x, y) {
                     return SettingsHit::HotkeyAdd;
                 }
@@ -2076,6 +2177,32 @@ impl SettingsLayout {
                 }
                 if hit_rect(self.hotkey_step_plus, x, y) {
                     return SettingsHit::HotkeyStepPlus;
+                }
+                if !hit_rect(self.viewport, x, y) {
+                    return SettingsHit::None;
+                }
+                for (i, row) in self.hotkey_rows.iter().enumerate() {
+                    if hit_rect(row.remove_btn, x, y) {
+                        return SettingsHit::HotkeyRemove(i);
+                    }
+                    if hit_rect(row.toggle, x, y) {
+                        return SettingsHit::HotkeyToggle(i);
+                    }
+                    if hit_rect(row.badge_rect, x, y) {
+                        return SettingsHit::HotkeyBadge(i);
+                    }
+                    if hit_rect(row.action_btn, x, y) {
+                        return SettingsHit::HotkeyCycleAction(i);
+                    }
+                    if hit_rect(row.target_btn, x, y) {
+                        return SettingsHit::HotkeyCycleTarget(i);
+                    }
+                    if hit_rect(row.preset_minus, x, y) {
+                        return SettingsHit::HotkeyPresetMinus(i);
+                    }
+                    if hit_rect(row.preset_plus, x, y) {
+                        return SettingsHit::HotkeyPresetPlus(i);
+                    }
                 }
             }
             SettingsTab::LightSensor => {
@@ -2123,6 +2250,15 @@ impl SettingsLayout {
     }
 }
 
+fn hash_bool_slice(flags: &[bool]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in flags {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (flags.len() as u64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingsLayoutKey {
     pub width_bits: u32,
@@ -2131,6 +2267,7 @@ pub struct SettingsLayoutKey {
     pub monitors_len: usize,
     pub rules_len: usize,
     pub hotkeys_len: usize,
+    pub hotkey_conflicts_hash: u64,
     pub scroll_y_bits: u32,
     pub reset_confirm_pending: bool,
     pub has_warning_banner: bool,
@@ -2145,6 +2282,7 @@ impl SettingsLayoutKey {
         monitors_len: usize,
         rules_len: usize,
         hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
         scroll_y: f32,
         reset_confirm_pending: bool,
         has_warning_banner: bool,
@@ -2156,6 +2294,7 @@ impl SettingsLayoutKey {
             monitors_len,
             rules_len,
             hotkeys_len,
+            hotkey_conflicts_hash: hash_bool_slice(hotkey_conflicts),
             scroll_y_bits: scroll_y.to_bits(),
             reset_confirm_pending,
             has_warning_banner,
@@ -2190,6 +2329,7 @@ impl SettingsLayoutCache {
         monitors_len: usize,
         rules_len: usize,
         hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
         scroll_y: f32,
         reset_confirm_pending: bool,
         has_warning_banner: bool,
@@ -2201,6 +2341,7 @@ impl SettingsLayoutCache {
             monitors_len,
             rules_len,
             hotkeys_len,
+            hotkey_conflicts,
             scroll_y,
             reset_confirm_pending,
             has_warning_banner,
@@ -2214,6 +2355,7 @@ impl SettingsLayoutCache {
                 monitors_len,
                 rules_len,
                 hotkeys_len,
+                hotkey_conflicts,
                 scroll_y,
                 reset_confirm_pending,
                 has_warning_banner,
@@ -2410,6 +2552,8 @@ pub struct SettingsRenderState<'a> {
     pub update: UpdateViewState<'a>,
     pub report_status: Option<&'a str>,
     pub settings_warning: Option<&'a str>,
+    pub capturing_hotkey: Option<usize>,
+    pub hotkey_statuses: &'a [HotkeyRegStatus],
     pub strings: &'a PanelStrings,
 }
 
@@ -5076,6 +5220,9 @@ unsafe fn draw_tab_time(
             let Some(rule) = state.settings.adjustment_times.get(i) else {
                 break;
             };
+            if row_l.row.bottom < layout.viewport.top || row_l.row.top > layout.viewport.bottom {
+                continue;
+            }
             draw_card_bg(rt, brushes, palette, row_l.row);
             draw_segment_button(
                 rt,
@@ -5413,6 +5560,29 @@ unsafe fn draw_tab_time(
     }
 }
 
+fn hotkey_action_label(action: &str) -> &str {
+    match action {
+        "brightness_up" => "Brightness +",
+        "brightness_down" => "Brightness −",
+        "set_brightness" => "Set Level",
+        "cycle_brightness" => "Cycle Presets",
+        "toggle_panel" => "Toggle Panel",
+        "turn_off_displays" => "Displays Off",
+        other => other,
+    }
+}
+
+fn format_cycle_presets_compact(presets: &[u8]) -> String {
+    if presets.is_empty() {
+        return "25/50/75/100".to_string();
+    }
+    presets
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 unsafe fn draw_tab_hotkeys(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
@@ -5428,6 +5598,9 @@ unsafe fn draw_tab_hotkeys(
         muted: muted_brush,
     } = tab_brushes;
     let s = state.strings;
+
+    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+
     if state.settings.hotkeys.is_empty() {
         draw_card_bg(
             rt,
@@ -5466,46 +5639,138 @@ unsafe fn draw_tab_hotkeys(
             let Some(hk) = state.settings.hotkeys.get(i) else {
                 break;
             };
+            if row_l.row.bottom < layout.viewport.top || row_l.row.top > layout.viewport.bottom {
+                continue;
+            }
+            let is_capturing = state.capturing_hotkey == Some(i);
+            let status = state
+                .hotkey_statuses
+                .get(i)
+                .copied()
+                .unwrap_or(HotkeyRegStatus::Registered);
+            let conflict_msg = if is_capturing {
+                None
+            } else {
+                status.warning_text()
+            };
+
             draw_card_bg(rt, brushes, palette, row_l.row);
+            if conflict_msg.is_some() {
+                if let Some(wb) = brushes.get(rt, with_alpha(palette.status_warn, 0.72)) {
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: row_l.row,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &wb,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+
+            let name_right = if is_capturing {
+                row_l.badge_rect.left - 88.0
+            } else {
+                row_l.badge_rect.left - 10.0
+            };
             draw_text(
                 rt,
                 res,
                 &hk.name,
                 &res.fmt_body_semibold,
                 &rect(
-                    row_l.row.left + 14.0,
-                    row_l.row.top + 4.0,
-                    row_l.toggle.left - 116.0,
-                    row_l.row.top + 26.0,
+                    row_l.row.left + 12.0,
+                    row_l.row.top + 6.0,
+                    name_right.max(row_l.row.left + 40.0),
+                    row_l.row.top + 30.0,
                 ),
                 text_brush,
             );
-            let act_hovered = state.hovered == SettingsHit::HotkeyCycleAction(i);
+
+            if is_capturing {
+                draw_text(
+                    rt,
+                    res,
+                    "Esc to cancel",
+                    &res.fmt_caption,
+                    &rect(
+                        row_l.badge_rect.left - 86.0,
+                        row_l.badge_rect.top,
+                        row_l.badge_rect.left - 6.0,
+                        row_l.badge_rect.bottom,
+                    ),
+                    muted_brush,
+                );
+            }
+
+            // Interactive accelerator badge
+            let badge_hovered = state.hovered == SettingsHit::HotkeyBadge(i);
+            let badge_rr = D2D1_ROUNDED_RECT {
+                rect: row_l.badge_rect,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            };
+            if is_capturing {
+                let outer_rr = D2D1_ROUNDED_RECT {
+                    rect: rect(
+                        row_l.badge_rect.left - 2.0,
+                        row_l.badge_rect.top - 2.0,
+                        row_l.badge_rect.right + 2.0,
+                        row_l.badge_rect.bottom + 2.0,
+                    ),
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                if let Some(ring_b) = brushes.get(rt, with_alpha(palette.accent_fill, 0.35)) {
+                    rt.DrawRoundedRectangle(&outer_rr, &ring_b, 2.0, None);
+                }
+            }
+            if let Some(bg) = brushes.get(rt, palette.badge_bg) {
+                rt.FillRoundedRectangle(&badge_rr, &bg);
+            }
+            let badge_border_col = if is_capturing {
+                palette.accent_fill
+            } else if conflict_msg.is_some() {
+                palette.status_warn
+            } else if badge_hovered {
+                with_alpha(palette.accent_fill, 0.75)
+            } else {
+                palette.button_border
+            };
+            if let Some(bb) = brushes.get(rt, badge_border_col) {
+                rt.DrawRoundedRectangle(&badge_rr, &bb, if is_capturing { 1.5 } else { 1.0 }, None);
+            }
+            let badge_text = if is_capturing {
+                "Press keys..."
+            } else if hk.accelerator.trim().is_empty() {
+                "Click to bind"
+            } else {
+                hk.accelerator.as_str()
+            };
+            let badge_text_brush = if is_capturing {
+                brushes
+                    .get(rt, palette.accent_fill)
+                    .unwrap_or_else(|| text_brush.clone())
+            } else if conflict_msg.is_some() {
+                brushes
+                    .get(rt, palette.status_warn)
+                    .unwrap_or_else(|| text_brush.clone())
+            } else if !hk.enabled || hk.accelerator.trim().is_empty() {
+                muted_brush.clone()
+            } else {
+                text_brush.clone()
+            };
             draw_text(
                 rt,
                 res,
-                &hk.action,
-                &res.fmt_caption,
-                &row_l.action_btn,
-                if act_hovered { text_brush } else { muted_brush },
+                badge_text,
+                &res.fmt_badge,
+                &row_l.badge_rect,
+                &badge_text_brush,
             );
-            let key_r = rect(
-                row_l.toggle.left - 110.0,
-                row_l.row.top + 11.0,
-                row_l.toggle.left - 10.0,
-                row_l.row.bottom - 11.0,
-            );
-            if let Some(bg) = brushes.get(rt, palette.badge_bg) {
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: key_r,
-                        radiusX: 4.0,
-                        radiusY: 4.0,
-                    },
-                    &bg,
-                );
-            }
-            draw_text(rt, res, &hk.accelerator, &res.fmt_badge, &key_r, sec_brush);
+
             draw_toggle(
                 rt,
                 brushes,
@@ -5524,7 +5789,158 @@ unsafe fn draw_tab_hotkeys(
                 false,
                 state.hovered == SettingsHit::HotkeyRemove(i),
             );
+
+            // Second line: inline action, target monitor, and preset controls
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                row_l.action_btn,
+                hotkey_action_label(&hk.action),
+                false,
+                state.hovered == SettingsHit::HotkeyCycleAction(i),
+            );
+
+            if hotkey_action_has_target(&hk.action) {
+                let target_lbl: Cow<'_, str> = match hk.target_monitor.as_deref() {
+                    None => Cow::Borrowed("All monitors"),
+                    Some(key) => {
+                        if let Some(m) = state.monitors.iter().find(|m| m.key == key || m.id == key)
+                        {
+                            Cow::Borrowed(monitor_display_name(m, state.settings))
+                        } else {
+                            Cow::Borrowed(key)
+                        }
+                    }
+                };
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    row_l.target_btn,
+                    &target_lbl,
+                    hk.target_monitor.is_some(),
+                    state.hovered == SettingsHit::HotkeyCycleTarget(i),
+                );
+            }
+
+            if hotkey_action_has_preset(&hk.action) {
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    row_l.preset_minus,
+                    "−",
+                    false,
+                    state.hovered == SettingsHit::HotkeyPresetMinus(i),
+                );
+                let preset_text = if hk.action == "set_brightness" {
+                    format!("{}%", hk.brightness_value.min(100))
+                } else {
+                    format_cycle_presets_compact(&hk.cycle_presets)
+                };
+                draw_text(
+                    rt,
+                    res,
+                    &preset_text,
+                    &res.fmt_badge,
+                    &row_l.preset_val,
+                    sec_brush,
+                );
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    row_l.preset_plus,
+                    "+",
+                    false,
+                    state.hovered == SettingsHit::HotkeyPresetPlus(i),
+                );
+            }
+
+            // Inline conflict warning strip beneath the row controls
+            if let Some(warn_msg) = conflict_msg {
+                if let Some(div_b) = brushes.get(rt, with_alpha(palette.divider, 0.6)) {
+                    rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: row_l.row.left + 12.0,
+                            y: row_l.row.top + 60.0,
+                        },
+                        D2D_POINT_2F {
+                            x: row_l.row.right - 12.0,
+                            y: row_l.row.top + 60.0,
+                        },
+                        &div_b,
+                        1.0,
+                        None,
+                    );
+                }
+                let warn_brush = brushes
+                    .get(rt, palette.status_warn)
+                    .unwrap_or_else(|| text_brush.clone());
+                draw_text(
+                    rt,
+                    res,
+                    warn_msg,
+                    &res.fmt_caption,
+                    &rect(
+                        row_l.row.left + 12.0,
+                        row_l.row.top + 62.0,
+                        row_l.row.right - 12.0,
+                        row_l.row.bottom - 2.0,
+                    ),
+                    &warn_brush,
+                );
+            }
         }
+    }
+
+    rt.PopAxisAlignedClip();
+
+    // Scrollbar thumb when hotkeys overflow the viewport
+    if layout.max_scroll > 0.0 {
+        let vp_h = (layout.viewport.bottom - layout.viewport.top).max(1.0);
+        let total_h = vp_h + layout.max_scroll;
+        let thumb_h = (vp_h * (vp_h / total_h)).max(28.0);
+        let track_y =
+            layout.viewport.top + (layout.scroll_y / layout.max_scroll) * (vp_h - thumb_h);
+        let bar_r = rect(
+            layout.content_right + 8.0,
+            track_y,
+            layout.content_right + 12.0,
+            track_y + thumb_h,
+        );
+        if let Some(sb_b) = brushes.get(rt, palette.text_muted) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: bar_r,
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &sb_b,
+            );
+        }
+    }
+
+    // Pinned footer divider and controls
+    if let Some(div_b) = brushes.get(rt, palette.divider) {
+        rt.DrawLine(
+            D2D_POINT_2F {
+                x: layout.content_left,
+                y: layout.viewport.bottom + 2.0,
+            },
+            D2D_POINT_2F {
+                x: layout.content_right,
+                y: layout.viewport.bottom + 2.0,
+            },
+            &div_b,
+            1.0,
+            None,
+        );
     }
 
     draw_segment_button(
@@ -5543,7 +5959,7 @@ unsafe fn draw_tab_hotkeys(
         &s.hotkey_step_label,
         &res.fmt_caption,
         &rect(
-            layout.hotkey_add_btn.right + 16.0,
+            layout.hotkey_add_btn.right + 12.0,
             layout.hotkey_step_minus.top,
             layout.hotkey_step_minus.left - 6.0,
             layout.hotkey_step_minus.bottom,
@@ -7237,6 +7653,7 @@ mod tests {
             2,
             1,
             1,
+            &[],
             0.0,
             false,
             false,
@@ -7251,6 +7668,7 @@ mod tests {
             2,
             1,
             1,
+            &[],
             0.0,
             false,
             false,
@@ -7265,6 +7683,7 @@ mod tests {
             2,
             1,
             1,
+            &[],
             0.0,
             false,
             false,
@@ -7279,6 +7698,7 @@ mod tests {
             2,
             1,
             1,
+            &[],
             24.0,
             false,
             false,
@@ -7293,11 +7713,81 @@ mod tests {
             3,
             1,
             1,
+            &[],
             24.0,
             false,
             false,
         );
         assert_eq!(cache.recompute_count, 4);
+    }
+
+    #[test]
+    fn settings_hotkeys_and_time_tabs_scroll_past_six_rows_with_pinned_footer() {
+        let conflicts = vec![false, false, true, false, false, false, false, false];
+        let hk_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Hotkeys,
+            2,
+            0,
+            8,
+            &conflicts,
+            0.0,
+            false,
+            false,
+        );
+        assert_eq!(hk_layout.hotkey_rows.len(), 8);
+        assert!(hk_layout.max_scroll > 0.0);
+        assert!(hk_layout.hotkey_rows[2].has_conflict);
+        assert!(
+            hk_layout.hotkey_rows[2].row.bottom - hk_layout.hotkey_rows[2].row.top
+                > hk_layout.hotkey_rows[0].row.bottom - hk_layout.hotkey_rows[0].row.top
+        );
+
+        // Badge hit-test works on visible row 0.
+        let b = hk_layout.hotkey_rows[0].badge_rect;
+        assert_eq!(
+            hk_layout.hit_test((b.left + b.right) * 0.5, (b.top + b.bottom) * 0.5),
+            SettingsHit::HotkeyBadge(0)
+        );
+        // Pinned footer controls remain reachable at max scroll.
+        let scrolled = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Hotkeys,
+            2,
+            0,
+            8,
+            &conflicts,
+            hk_layout.max_scroll,
+            false,
+            false,
+        );
+        assert_eq!(scrolled.hotkey_add_btn.top, hk_layout.hotkey_add_btn.top);
+        let add_r = scrolled.hotkey_add_btn;
+        assert_eq!(
+            scrolled.hit_test(
+                (add_r.left + add_r.right) * 0.5,
+                (add_r.top + add_r.bottom) * 0.5
+            ),
+            SettingsHit::HotkeyAdd
+        );
+
+        // Time Adjustments also removes the 6-row cap and scrolls.
+        let time_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::TimeAdjustments,
+            2,
+            8,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        assert_eq!(time_layout.time_rows.len(), 8);
+        assert!(time_layout.max_scroll > 0.0);
     }
 
     #[test]
@@ -7310,6 +7800,7 @@ mod tests {
                 2,
                 0,
                 0,
+                &[],
                 0.0,
                 false,
                 has_warning,
