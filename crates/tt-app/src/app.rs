@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use accesskit::{Action, ActionData, NodeId};
+use accesskit_windows::{Adapter as A11yAdapter, QueuedEvents as A11yQueuedEvents};
 use tt_automation::light_sensor::{get_brightness_from_lux_bounds, LightSensorWorker, SensorKind};
 use tt_automation::power::{decode_power_broadcast, LidState, PowerEvent, PowerNotificationGuard};
 use tt_automation::scheduler::{
@@ -55,8 +57,10 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
+    MonitorFromPoint, MonitorFromWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -64,27 +68,36 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT, VK_UP,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PeekMessageW, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassExW, SendNotifyMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PeekMessageW,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, SendMessageW,
+    SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, BS_DEFPUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
     GWLP_USERDATA, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
     PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
-    WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POWERBROADCAST, WM_QUIT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_QUIT, WM_SETFOCUS, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE,
+    WS_TABSTOP, WS_VISIBLE,
+};
+
+use crate::a11y_tree::{
+    build_overlay_tree_update, build_panel_tree_update, build_settings_tree_update,
+    settings_tab_selected_fixup, A11yActionQueue, A11yWindowKind, DeferredActivationHandler,
+    OVERLAY_ROOT_ID, PANEL_ROOT_ID, SETTINGS_ROOT_ID,
 };
 
 use crate::ipc::{
@@ -94,8 +107,10 @@ use crate::memory::{
     current_process_memory, memory_stats_pair_display_eq, process_memory_by_pid, MemoryStats,
 };
 use crate::renderer::{
-    draw_brightness_panel, draw_overlay, draw_settings_window, hotkey_action_has_preset,
-    hotkey_action_has_target, overlay_dimensions, BannerSeverity, BrushCache, HotkeyRegStatus,
+    clamp_panel_focus, clamp_settings_focus, compute_scroll_for_rect, draw_brightness_panel,
+    draw_overlay, draw_settings_window, footer_tooltip_text, hotkey_action_has_preset,
+    hotkey_action_has_target, is_scrollable_settings_hit, overlay_dimensions,
+    resolve_active_footer_tooltip, step_focus_index, BannerSeverity, BrushCache, HotkeyRegStatus,
     PanelBanner, PanelHit, PanelLayout, PanelLayoutCache, PanelRenderState, PanelStrings,
     RenderResources, SettingsHit, SettingsLayout, SettingsLayoutCache, SettingsRenderState,
     SettingsTab, SliderKind, UpdateViewState, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP,
@@ -118,6 +133,8 @@ const WM_APP_REPORT: u32 = 0x8000 + 7; // WM_APP + 7
 const WM_APP_SETTINGS_SAVED: u32 = 0x8000 + 8; // WM_APP + 8
 const WM_APP_LIGHT_SENSOR: u32 = 0x8000 + 9; // WM_APP + 9
 const WM_APP_AUTOLAUNCH: u32 = 0x8000 + 10; // WM_APP + 10
+const WM_APP_A11Y_ACTION: u32 = 0x8000 + 11; // WM_APP + 11
+const WM_APP_A11Y_REFRESH: u32 = 0x8000 + 12; // WM_APP + 12
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static TASKBAR_WHEEL_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -310,6 +327,8 @@ struct AppState {
     settings: AppSettings,
     panel_strings: PanelStrings,
     tray_labels: TrayMenuLabels,
+    rename_dialog_strings: RenameDialogStrings,
+    is_rtl: bool,
     is_win11: bool,
     accent_rgb: (u8, u8, u8),
     palette: Palette,
@@ -336,6 +355,8 @@ struct AppState {
     expanded_features: HashSet<String>,
 
     panel_hover: PanelHit,
+    panel_focus: PanelHit,
+    panel_tooltip_dismissed_for: Option<PanelHit>,
     panel_active_slider: Option<(String, SliderKind)>,
     panel_tracking_mouse: bool,
     last_ipc_send: Instant,
@@ -345,7 +366,15 @@ struct AppState {
     settings_tab: SettingsTab,
     settings_scroll_y: f32,
     settings_hover: SettingsHit,
+    settings_focus: SettingsHit,
     settings_tracking_mouse: bool,
+    keyboard_focus_visible: bool,
+    a11y_panel: Option<A11yAdapter>,
+    a11y_settings: Option<A11yAdapter>,
+    a11y_overlay: Option<A11yAdapter>,
+    a11y_panel_map: HashMap<NodeId, PanelHit>,
+    a11y_settings_map: HashMap<NodeId, SettingsHit>,
+    a11y_action_queue: Option<A11yActionQueue>,
     self_mem: MemoryStats,
     worker_mem: Option<MemoryStats>,
     current_lux: Option<f64>,
@@ -826,6 +855,9 @@ impl AppState {
                 worker_status: self.worker_status,
                 expanded_features: &self.expanded_features,
                 hovered: &self.panel_hover,
+                focused: &self.panel_focus,
+                keyboard_focus_visible: self.keyboard_focus_visible,
+                tooltip_dismissed_for: self.panel_tooltip_dismissed_for.as_ref(),
                 active_slider,
                 backdrop_transparent,
                 rounded_clip: self.is_win11 && !backdrop_transparent,
@@ -991,6 +1023,8 @@ impl AppState {
                 worker_status: self.worker_status,
                 current_lux: self.current_lux,
                 hovered: self.settings_hover,
+                focused: self.settings_focus,
+                keyboard_focus_visible: self.keyboard_focus_visible,
                 backdrop_transparent,
                 strings: &self.panel_strings,
                 update: UpdateViewState {
@@ -1593,6 +1627,414 @@ impl AppState {
             SliderKind::Contrast => self.apply_contrast_change(monitor_id, val, force_send),
             SliderKind::Volume => self.apply_volume_change(monitor_id, val, force_send),
             SliderKind::Sdr => self.apply_sdr_change(monitor_id, val, force_send),
+        }
+    }
+
+    fn current_slider_value(&self, monitor_id: &str, kind: SliderKind) -> Option<u8> {
+        let idx = self.monitor_index_by_id(monitor_id)?;
+        let m = self.monitors.get(idx)?;
+        Some(match kind {
+            SliderKind::Brightness => m.brightness,
+            SliderKind::Contrast => m.contrast,
+            SliderKind::Volume => m.volume,
+            SliderKind::Sdr => m
+                .sdr_white_level_nits
+                .map(tt_core::sdr_nits_to_percent)
+                .unwrap_or(50),
+        })
+    }
+
+    fn step_slider_by(&mut self, monitor_id: &str, kind: SliderKind, delta: i32) {
+        if let Some(cur) = self.current_slider_value(monitor_id, kind) {
+            let next = (cur as i32 + delta).clamp(0, 100) as u8;
+            self.apply_slider_change(monitor_id, kind, next, true);
+        }
+    }
+
+    fn clamp_panel_focus_state(&mut self) {
+        if self.panel_focus == PanelHit::None {
+            return;
+        }
+        let current = self.panel_focus.clone();
+        let next = {
+            let (layout, _) = self.panel_layout_cached();
+            clamp_panel_focus(&current, layout)
+        };
+        if next != self.panel_focus {
+            self.panel_focus = next;
+            self.panel_tooltip_dismissed_for = None;
+        }
+    }
+
+    fn clamp_settings_focus_state(&mut self) {
+        if self.settings_focus == SettingsHit::None {
+            return;
+        }
+        let current = self.settings_focus;
+        let next = {
+            let has_warning = self.active_settings_warning().is_some();
+            let conflicts = self.hotkey_conflict_flags();
+            let layout = self.settings_layout_cache.get_or_compute(
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+                self.settings_tab,
+                self.monitors.len(),
+                self.settings.adjustment_times.len(),
+                self.settings.hotkeys.len(),
+                &conflicts,
+                self.settings_scroll_y,
+                self.reset_confirm_pending,
+                has_warning,
+            );
+            clamp_settings_focus(current, layout, &self.settings)
+        };
+        self.settings_focus = next;
+    }
+
+    fn settings_live_status_text(&self) -> String {
+        if let Some(w) = self.active_settings_warning() {
+            return w.to_string();
+        }
+        if let Some(r) = self.report_status.as_deref() {
+            return r.to_string();
+        }
+        match &self.update_status {
+            UpdateStatus::Idle => String::new(),
+            UpdateStatus::Checking => "Checking for updates...".to_string(),
+            UpdateStatus::UpToDate { current } => {
+                format!("{} (v{current})", self.panel_strings.up_to_date_label)
+            }
+            UpdateStatus::Available { manifest } => format!(
+                "{} v{}",
+                self.panel_strings.update_available_label, manifest.version
+            ),
+            UpdateStatus::Downloading { version, percent } => {
+                format!("Downloading v{version}... {percent}%")
+            }
+            UpdateStatus::ReadyToInstall { version, .. } => format!("Installing v{version}..."),
+            UpdateStatus::Error(err) => format!("Update error: {err}"),
+        }
+    }
+
+    fn sync_panel_a11y(&mut self) -> Option<A11yQueuedEvents> {
+        let dpi = window_dpi(self.panel_hwnd);
+        let (_, layout) = self.panel_layout_cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &self.monitors,
+            &self.expanded_features,
+            &self.settings,
+            self.lid_closed,
+            self.panel_banner.as_ref(),
+        );
+        let layout_clone = layout.clone();
+        let monitors = &self.monitors;
+        let settings = &self.settings;
+        let worker_status = self.worker_status;
+        let focused = &self.panel_focus;
+        let strings = &self.panel_strings;
+        let mut new_map: Option<HashMap<NodeId, PanelHit>> = None;
+        let queued = self.a11y_panel.as_mut().and_then(|adapter| {
+            adapter.update_if_active(|| {
+                let (update, map) = build_panel_tree_update(
+                    &layout_clone,
+                    monitors,
+                    settings,
+                    worker_status,
+                    focused,
+                    strings,
+                    dpi,
+                );
+                new_map = Some(map);
+                update
+            })
+        });
+        if let Some(map) = new_map {
+            self.a11y_panel_map = map;
+        }
+        queued
+    }
+
+    fn sync_settings_a11y(&mut self) -> Option<A11yQueuedEvents> {
+        let dpi = window_dpi(self.settings_hwnd);
+        let has_warning = self.active_settings_warning().is_some();
+        let conflicts = self.hotkey_conflict_flags();
+        let layout_clone = self
+            .settings_layout_cache
+            .get_or_compute(
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+                self.settings_tab,
+                self.monitors.len(),
+                self.settings.adjustment_times.len(),
+                self.settings.hotkeys.len(),
+                &conflicts,
+                self.settings_scroll_y,
+                self.reset_confirm_pending,
+                has_warning,
+            )
+            .clone();
+        let live_status = self.settings_live_status_text();
+        let active_tab = self.settings_tab;
+        let settings = &self.settings;
+        let monitors = &self.monitors;
+        let focused = self.settings_focus;
+        let strings = &self.panel_strings;
+        let mut new_map: Option<HashMap<NodeId, SettingsHit>> = None;
+        let queued = self.a11y_settings.as_mut().and_then(|adapter| {
+            adapter.update_if_active(|| {
+                let (mut update, map) = build_settings_tree_update(
+                    &layout_clone,
+                    settings,
+                    monitors,
+                    focused,
+                    &live_status,
+                    strings,
+                    dpi,
+                );
+                settings_tab_selected_fixup(&mut update, active_tab);
+                new_map = Some(map);
+                update
+            })
+        });
+        if let Some(map) = new_map {
+            self.a11y_settings_map = map;
+        }
+        queued
+    }
+
+    fn sync_overlay_a11y(&mut self) -> Option<A11yQueuedEvents> {
+        let dpi = window_dpi(self.overlay_hwnd);
+        let classic = self.settings.overlay_style == OverlayStyle::Classic;
+        let (width, height) = overlay_dimensions(self.monitors.len(), classic);
+        let monitors = &self.monitors;
+        let settings = &self.settings;
+        self.a11y_overlay.as_mut().and_then(|adapter| {
+            adapter.update_if_active(|| {
+                build_overlay_tree_update(monitors, settings, width, height, dpi)
+            })
+        })
+    }
+
+    fn activate_panel_hit(&mut self, hit: &PanelHit) -> Vec<DeferredAction> {
+        let mut acts = Vec::new();
+        match hit {
+            PanelHit::BannerRetry => {
+                self.refresh_or_reconnect(true);
+            }
+            PanelHit::BannerReenableDdc => {
+                let q_id = self
+                    .panel_banner
+                    .as_ref()
+                    .and_then(|b| b.quarantined_monitor_id.clone());
+                if let Some(id) = q_id {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        let _ = ipc.restart_if_disconnected();
+                        ipc.clear_quarantine(id);
+                    }
+                }
+                self.panel_banner = None;
+                self.clamp_panel_focus_state();
+                acts.push(DeferredAction::ResizePanelIfVisible);
+            }
+            PanelHit::BannerDismiss => {
+                self.panel_banner = None;
+                self.clamp_panel_focus_state();
+                acts.push(DeferredAction::ResizePanelIfVisible);
+            }
+            PanelHit::MuteToggle(monitor_id) => {
+                let toggle = self
+                    .monitor_index_by_id(monitor_id)
+                    .and_then(|idx| self.monitors.get_mut(idx))
+                    .map(|m| {
+                        m.muted = !m.muted;
+                        (m.id.clone(), m.muted)
+                    });
+                if let Some((id, muted)) = toggle {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_mute(id, muted);
+                    }
+                    acts.push(DeferredAction::RenderPanel);
+                }
+            }
+            PanelHit::InputButton(monitor_id, code) => {
+                let change = self
+                    .monitor_index_by_id(monitor_id)
+                    .and_then(|idx| self.monitors.get_mut(idx))
+                    .map(|m| {
+                        m.current_input = Some(*code);
+                        m.id.clone()
+                    });
+                if let Some(id) = change {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_input(id, *code);
+                    }
+                    acts.push(DeferredAction::RenderPanel);
+                }
+            }
+            PanelHit::PowerButton(monitor_id) => {
+                let toggle = self
+                    .monitor_index_by_id(monitor_id)
+                    .and_then(|idx| self.monitors.get_mut(idx))
+                    .map(|m| {
+                        m.power_on = !m.power_on;
+                        (m.id.clone(), m.power_on)
+                    });
+                if let Some((id, on)) = toggle {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_power(id, on);
+                    }
+                    acts.push(DeferredAction::RenderPanel);
+                }
+            }
+            PanelHit::FeaturesToggle(monitor_id) => {
+                let mut need_caps = false;
+                if let Some((id, missing)) = self
+                    .monitor_index_by_id(monitor_id)
+                    .and_then(|idx| self.monitors.get(idx))
+                    .map(|m| (m.id.clone(), !m.supports_input && !m.supports_volume))
+                {
+                    if !self.expanded_features.remove(&id) {
+                        self.expanded_features.insert(id);
+                        need_caps = missing;
+                    }
+                    self.clamp_panel_focus_state();
+                    acts.push(DeferredAction::ResizePanelIfVisible);
+                }
+                if need_caps {
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.probe_capabilities();
+                    }
+                }
+            }
+            PanelHit::FooterPowerButton => {
+                self.sleep_all_displays();
+            }
+            PanelHit::LinkButton => {
+                self.settings.linked_levels = !self.settings.linked_levels;
+                self.save_settings();
+                acts.push(DeferredAction::RenderPanel);
+            }
+            PanelHit::RefreshButton | PanelHit::RetryButton => {
+                self.refresh_or_reconnect(true);
+            }
+            PanelHit::SettingsButton => {
+                acts.push(DeferredAction::HidePanel);
+                acts.push(DeferredAction::ShowSettings);
+            }
+            PanelHit::BrightnessSlider(_)
+            | PanelHit::ContrastSlider(_)
+            | PanelHit::VolumeSlider(_)
+            | PanelHit::SdrSlider(_)
+            | PanelHit::None => {}
+        }
+        acts
+    }
+
+    fn drain_a11y_actions(&mut self) -> Vec<DeferredAction> {
+        let Some(queue) = self.a11y_action_queue.as_ref() else {
+            return Vec::new();
+        };
+        let events = queue.drain();
+        let mut acts = Vec::new();
+        for ev in events {
+            match ev.window {
+                A11yWindowKind::Panel => {
+                    let Some(hit) = self.a11y_panel_map.get(&ev.request.target).cloned() else {
+                        continue;
+                    };
+                    match ev.request.action {
+                        Action::Focus => {
+                            self.panel_focus = hit;
+                            self.keyboard_focus_visible = true;
+                            self.panel_tooltip_dismissed_for = None;
+                            acts.push(DeferredAction::RenderPanel);
+                        }
+                        Action::Click => {
+                            self.panel_focus = hit.clone();
+                            acts.extend(self.activate_panel_hit(&hit));
+                        }
+                        Action::SetValue => {
+                            if let (Some((id, kind)), Some(ActionData::NumericValue(v))) =
+                                (hit.slider_info(), ev.request.data)
+                            {
+                                let id = id.to_string();
+                                let clamped = v.round().clamp(0.0, 100.0) as u8;
+                                self.apply_slider_change(&id, kind, clamped, true);
+                                acts.push(DeferredAction::RenderPanel);
+                            }
+                        }
+                        Action::Increment => {
+                            if let Some((id, kind)) = hit.slider_info() {
+                                let id = id.to_string();
+                                let step = self.settings.scroll_amount.max(1) as i32;
+                                self.step_slider_by(&id, kind, step);
+                                acts.push(DeferredAction::RenderPanel);
+                            }
+                        }
+                        Action::Decrement => {
+                            if let Some((id, kind)) = hit.slider_info() {
+                                let id = id.to_string();
+                                let step = self.settings.scroll_amount.max(1) as i32;
+                                self.step_slider_by(&id, kind, -step);
+                                acts.push(DeferredAction::RenderPanel);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                A11yWindowKind::Settings => {
+                    let Some(&hit) = self.a11y_settings_map.get(&ev.request.target) else {
+                        continue;
+                    };
+                    match ev.request.action {
+                        Action::Focus => {
+                            self.settings_focus = hit;
+                            self.keyboard_focus_visible = true;
+                            self.scroll_settings_focus_into_view();
+                            acts.push(DeferredAction::RenderSettings);
+                        }
+                        Action::Click => {
+                            self.settings_focus = hit;
+                            acts.extend(activate_settings_hit(self, hit));
+                        }
+                        _ => {}
+                    }
+                }
+                A11yWindowKind::Overlay => {}
+            }
+        }
+        acts
+    }
+
+    fn scroll_settings_focus_into_view(&mut self) {
+        if !is_scrollable_settings_hit(self.settings_tab, self.settings_focus) {
+            return;
+        }
+        let has_warning = self.active_settings_warning().is_some();
+        let conflicts = self.hotkey_conflict_flags();
+        let (viewport, max_scroll, target_rect) = {
+            let layout = self.settings_layout_cache.get_or_compute(
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+                self.settings_tab,
+                self.monitors.len(),
+                self.settings.adjustment_times.len(),
+                self.settings.hotkeys.len(),
+                &conflicts,
+                self.settings_scroll_y,
+                self.reset_confirm_pending,
+                has_warning,
+            );
+            let target_rect = layout
+                .focus_order(&self.settings)
+                .into_iter()
+                .find(|(h, _)| *h == self.settings_focus)
+                .map(|(_, r)| r);
+            (layout.viewport, layout.max_scroll, target_rect)
+        };
+        if let Some(r) = target_rect {
+            self.settings_scroll_y =
+                compute_scroll_for_rect(r, viewport, self.settings_scroll_y, max_scroll);
         }
     }
 
@@ -2639,6 +3081,7 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         ),
         retry: pick("GENERIC_REFRESH", "Retry", "重试"),
         mock_suffix: fixed("Mock", "模拟", "模擬"),
+        connecting_suffix: fixed("Connecting", "连接中", "連線中"),
         offline_suffix: fixed("Offline", "离线", "離線"),
         contrast_label: pick("PANEL_LABEL_CONTRAST", "Contrast", "对比度"),
         volume_label: pick("GENERIC_VOLUME", "Volume", "音量"),
@@ -2997,9 +3440,16 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         let _ = SetForegroundWindow(hwnd);
                     }
                 }
-                if let Ok(mut s) = state.try_borrow_mut() {
+                let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
                     resize_rt(&mut s.panel_rt, hwnd);
+                    s.clamp_panel_focus_state();
                     s.render_panel();
+                    s.sync_panel_a11y()
+                } else {
+                    None
+                };
+                if let Some(ev) = a11y_ev {
+                    ev.raise();
                 }
             }
             DeferredAction::ResizePanelIfVisible => {
@@ -3022,6 +3472,7 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 }
                 if let Ok(mut s) = state.try_borrow_mut() {
                     s.panel_active_slider = None;
+                    s.panel_tooltip_dismissed_for = None;
                     s.panel_rt.clear();
                     s.last_toggle_time = Instant::now();
                     s.release_graphics_if_idle();
@@ -3048,9 +3499,15 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetTimer(hwnd, TIMER_OVERLAY_HIDE, timeout, None);
                 }
-                if let Ok(mut s) = state.try_borrow_mut() {
+                let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
                     resize_rt(&mut s.overlay_rt, hwnd);
                     s.render_overlay();
+                    s.sync_overlay_a11y()
+                } else {
+                    None
+                };
+                if let Some(ev) = a11y_ev {
+                    ev.raise();
                 }
             }
             DeferredAction::HideOverlay => {
@@ -3095,8 +3552,15 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         let _ = KillTimer(hwnd, TIMER_MEMORY_REFRESH);
                     }
                 }
-                if let Ok(mut s) = state.try_borrow_mut() {
+                let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
+                    s.clamp_settings_focus_state();
                     s.render_settings();
+                    s.sync_settings_a11y()
+                } else {
+                    None
+                };
+                if let Some(ev) = a11y_ev {
+                    ev.raise();
                 }
             }
             DeferredAction::HideSettings => {
@@ -3143,13 +3607,27 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 }
             }
             DeferredAction::RenderPanel => {
-                if let Ok(mut s) = state.try_borrow_mut() {
+                let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
+                    s.clamp_panel_focus_state();
                     s.render_panel();
+                    s.sync_panel_a11y()
+                } else {
+                    None
+                };
+                if let Some(ev) = a11y_ev {
+                    ev.raise();
                 }
             }
             DeferredAction::RenderSettings => {
-                if let Ok(mut s) = state.try_borrow_mut() {
+                let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
+                    s.clamp_settings_focus_state();
                     s.render_settings();
+                    s.sync_settings_a11y()
+                } else {
+                    None
+                };
+                if let Some(ev) = a11y_ev {
+                    ev.raise();
                 }
             }
             DeferredAction::ShowTrayMenu { panel_visible } => {
@@ -3242,12 +3720,18 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         .get(&m.key)
                         .cloned()
                         .unwrap_or_else(|| m.name.clone());
-                    Some((s.settings_hwnd, m.key.clone(), current))
+                    Some((
+                        s.settings_hwnd,
+                        m.key.clone(),
+                        current,
+                        s.rename_dialog_strings.clone(),
+                        s.is_rtl,
+                    ))
                 });
-                let Some((owner, key, current)) = info else {
+                let Some((owner, key, current, strings, is_rtl)) = info else {
                     continue;
                 };
-                if let Some(result) = prompt_rename_dialog(owner, &current) {
+                if let Some(result) = prompt_rename_dialog(owner, &current, &strings, is_rtl) {
                     if let Ok(mut s) = state.try_borrow_mut() {
                         match result {
                             RenameResult::Set(name) => {
@@ -3313,6 +3797,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         let catalog = Catalog::load_for_setting(&settings.language);
         let panel_strings = build_panel_strings(&catalog);
         let tray_labels = build_tray_labels(&catalog);
+        let rename_dialog_strings = build_rename_dialog_strings(&catalog);
+        let is_rtl = catalog.is_rtl();
 
         let is_win11 = is_windows_11();
         let accent_rgb = read_windows_accent_color();
@@ -3341,6 +3827,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             settings,
             panel_strings,
             tray_labels,
+            rename_dialog_strings,
+            is_rtl,
             is_win11,
             accent_rgb,
             palette,
@@ -3367,6 +3855,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             monitors: initial_monitors,
             expanded_features: HashSet::new(),
             panel_hover: PanelHit::None,
+            panel_focus: PanelHit::None,
+            panel_tooltip_dismissed_for: None,
             panel_active_slider: None,
             panel_tracking_mouse: false,
             last_ipc_send: Instant::now(),
@@ -3375,7 +3865,15 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             settings_tab: SettingsTab::General,
             settings_scroll_y: 0.0,
             settings_hover: SettingsHit::None,
+            settings_focus: SettingsHit::None,
             settings_tracking_mouse: false,
+            keyboard_focus_visible: false,
+            a11y_panel: None,
+            a11y_settings: None,
+            a11y_overlay: None,
+            a11y_panel_map: HashMap::new(),
+            a11y_settings_map: HashMap::new(),
+            a11y_action_queue: None,
             self_mem: current_process_memory(),
             worker_mem: None,
             current_lux: None,
@@ -3480,6 +3978,23 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             s.overlay_hwnd = overlay_hwnd;
             s.settings_hwnd = settings_hwnd;
             let panel_hwnd_raw = panel_hwnd.0 as isize;
+            let a11y_queue = A11yActionQueue::new(panel_hwnd_raw, WM_APP_A11Y_ACTION);
+            s.a11y_panel = Some(A11yAdapter::new(
+                panel_hwnd,
+                false,
+                a11y_queue.handler(A11yWindowKind::Panel),
+            ));
+            s.a11y_overlay = Some(A11yAdapter::new(
+                overlay_hwnd,
+                false,
+                a11y_queue.handler(A11yWindowKind::Overlay),
+            ));
+            s.a11y_settings = Some(A11yAdapter::new(
+                settings_hwnd,
+                false,
+                a11y_queue.handler(A11yWindowKind::Settings),
+            ));
+            s.a11y_action_queue = Some(a11y_queue);
             let (save_tx, save_rx) = mpsc::channel();
             s.settings_save_rx = Some(save_rx);
             s.settings_writer = Some(SettingsWriter::start(
@@ -3650,6 +4165,45 @@ unsafe extern "system" fn panel_wnd_proc(
             execute_actions(state, vec![DeferredAction::ResizePanelIfVisible]);
             LRESULT(0)
         }
+        WM_GETOBJECT => {
+            let result = state.try_borrow_mut().ok().and_then(|mut s| {
+                let title = s.panel_strings.title.to_string();
+                let notify = s.panel_hwnd.0 as isize;
+                let adapter = s.a11y_panel.as_mut()?;
+                let mut handler = DeferredActivationHandler::new(
+                    PANEL_ROOT_ID,
+                    title,
+                    notify,
+                    WM_APP_A11Y_REFRESH,
+                    0,
+                );
+                adapter.handle_wm_getobject(wparam, lparam, &mut handler)
+            });
+            if let Some(r) = result {
+                return r.into();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            let a11y_ev = state
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut s| s.a11y_panel.as_mut()?.update_window_focus_state(true));
+            if let Some(ev) = a11y_ev {
+                ev.raise();
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            let a11y_ev = state
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut s| s.a11y_panel.as_mut()?.update_window_focus_state(false));
+            if let Some(ev) = a11y_ev {
+                ev.raise();
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
                 execute_actions(state, vec![DeferredAction::HidePanel]);
@@ -3657,8 +4211,95 @@ unsafe extern "system" fn panel_wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if wparam.0 == VK_ESCAPE.0 as usize {
-                execute_actions(state, vec![DeferredAction::HidePanel]);
+            let vk = wparam.0 as u16;
+            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let (handled, actions) = if let Ok(mut s) = state.try_borrow_mut() {
+                if vk == VK_ESCAPE.0 {
+                    // Two-step Escape: dismiss active footer tooltip first, hide panel only when none is visible.
+                    let active_tip = resolve_active_footer_tooltip(
+                        &s.panel_hover,
+                        &s.panel_focus,
+                        s.keyboard_focus_visible,
+                        s.panel_tooltip_dismissed_for.as_ref(),
+                        &s.panel_strings,
+                    )
+                    .map(|(target, _)| target);
+                    if let Some(target) = active_tip {
+                        s.panel_tooltip_dismissed_for = Some(target);
+                        (true, vec![DeferredAction::RenderPanel])
+                    } else {
+                        (true, vec![DeferredAction::HidePanel])
+                    }
+                } else if vk == VK_TAB.0 {
+                    let order = {
+                        let (layout, _) = s.panel_layout_cached();
+                        layout.focus_order()
+                    };
+                    let cur_idx = order.iter().position(|(h, _)| *h == s.panel_focus);
+                    if let Some(next_idx) = step_focus_index(order.len(), cur_idx, shift) {
+                        s.panel_focus = order[next_idx].0.clone();
+                        s.keyboard_focus_visible = true;
+                        s.panel_tooltip_dismissed_for = None;
+                    }
+                    (true, vec![DeferredAction::RenderPanel])
+                } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                    s.keyboard_focus_visible = true;
+                    let hit = s.panel_focus.clone();
+                    if hit != PanelHit::None {
+                        let acts = s.activate_panel_hit(&hit);
+                        (true, acts)
+                    } else {
+                        (false, Vec::new())
+                    }
+                } else if let Some((mon_id, kind)) = s
+                    .panel_focus
+                    .slider_info()
+                    .map(|(id, k)| (id.to_string(), k))
+                {
+                    let small_step = s.settings.scroll_amount.max(1) as i32;
+                    let handled_slider = match vk {
+                        v if v == VK_LEFT.0 || v == VK_DOWN.0 => {
+                            s.step_slider_by(&mon_id, kind, -small_step);
+                            true
+                        }
+                        v if v == VK_RIGHT.0 || v == VK_UP.0 => {
+                            s.step_slider_by(&mon_id, kind, small_step);
+                            true
+                        }
+                        v if v == VK_PRIOR.0 => {
+                            s.step_slider_by(&mon_id, kind, 10);
+                            true
+                        }
+                        v if v == VK_NEXT.0 => {
+                            s.step_slider_by(&mon_id, kind, -10);
+                            true
+                        }
+                        v if v == VK_HOME.0 => {
+                            s.apply_slider_change(&mon_id, kind, 0, true);
+                            true
+                        }
+                        v if v == VK_END.0 => {
+                            s.apply_slider_change(&mon_id, kind, 100, true);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled_slider {
+                        s.keyboard_focus_visible = true;
+                        (true, vec![DeferredAction::RenderPanel])
+                    } else {
+                        (false, Vec::new())
+                    }
+                } else {
+                    (false, Vec::new())
+                }
+            } else {
+                (false, Vec::new())
+            };
+            if !actions.is_empty() {
+                execute_actions(state, actions);
+            }
+            if handled {
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3719,12 +4360,33 @@ unsafe extern "system" fn panel_wnd_proc(
                         s.render_panel();
                     }
                 } else {
-                    let hit = {
+                    let prev_hover = s.panel_hover.clone();
+                    let raw_hit = {
                         let (layout, _) = s.panel_layout_cached();
                         layout.hit_test(x, y)
                     };
+                    // Retain hover over an active footer tooltip or its 5 DIP vertical bridge
+                    // unless pointer moved directly onto another footer button.
+                    let hit = if !raw_hit.is_footer_button() && prev_hover.is_footer_button() {
+                        let tip_text =
+                            footer_tooltip_text(&prev_hover, &s.panel_strings).map(str::to_string);
+                        let keep = tip_text.as_deref().is_some_and(|text| {
+                            s.panel_tooltip_dismissed_for.as_ref() != Some(&prev_hover) && {
+                                let (layout, _) = s.panel_layout_cached();
+                                layout.hit_test_footer_tooltip_zone(&prev_hover, text, x, y)
+                            }
+                        });
+                        if keep {
+                            prev_hover.clone()
+                        } else {
+                            raw_hit
+                        }
+                    } else {
+                        raw_hit
+                    };
                     if hit != s.panel_hover {
                         s.panel_hover = hit;
+                        s.panel_tooltip_dismissed_for = None;
                         s.render_panel();
                     }
                 }
@@ -3734,6 +4396,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSELEAVE => {
             if let Ok(mut s) = state.try_borrow_mut() {
                 s.panel_tracking_mouse = false;
+                s.panel_tooltip_dismissed_for = None;
                 if s.panel_active_slider.is_none() && s.panel_hover != PanelHit::None {
                     s.panel_hover = PanelHit::None;
                     s.render_panel();
@@ -3744,6 +4407,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_dip(hwnd, lparam);
             let actions = if let Ok(mut s) = state.try_borrow_mut() {
+                s.keyboard_focus_visible = false;
                 let (hit, slider_val) = {
                     let (layout, _) = s.panel_layout_cached();
                     let hit = layout.hit_test(x, y);
@@ -3764,141 +4428,46 @@ unsafe extern "system" fn panel_wnd_proc(
                     };
                     (hit, slider_val)
                 };
-                let mut acts = Vec::new();
-                match hit {
-                    PanelHit::BannerRetry => {
-                        s.refresh_or_reconnect(true);
-                    }
-                    PanelHit::BannerReenableDdc => {
-                        let q_id = s
-                            .panel_banner
-                            .as_ref()
-                            .and_then(|b| b.quarantined_monitor_id.clone());
-                        if let Some(id) = q_id {
-                            if let Some(ipc) = s.ipc.as_ref() {
-                                let _ = ipc.restart_if_disconnected();
-                                ipc.clear_quarantine(id);
-                            }
-                        }
-                        s.panel_banner = None;
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                    }
-                    PanelHit::BannerDismiss => {
-                        s.panel_banner = None;
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                    }
+                if hit != PanelHit::None {
+                    s.panel_focus = hit.clone();
+                }
+                match &hit {
                     PanelHit::BrightnessSlider(monitor_id) => {
                         if let Some(val) = slider_val {
                             s.panel_active_slider =
                                 Some((monitor_id.clone(), SliderKind::Brightness));
                             let _ = SetCapture(hwnd);
-                            s.apply_slider_change(&monitor_id, SliderKind::Brightness, val, true);
+                            s.apply_slider_change(monitor_id, SliderKind::Brightness, val, true);
                         }
+                        Vec::new()
                     }
                     PanelHit::ContrastSlider(monitor_id) => {
                         if let Some(val) = slider_val {
                             s.panel_active_slider =
                                 Some((monitor_id.clone(), SliderKind::Contrast));
                             let _ = SetCapture(hwnd);
-                            s.apply_slider_change(&monitor_id, SliderKind::Contrast, val, true);
+                            s.apply_slider_change(monitor_id, SliderKind::Contrast, val, true);
                         }
+                        Vec::new()
                     }
                     PanelHit::VolumeSlider(monitor_id) => {
                         if let Some(val) = slider_val {
                             s.panel_active_slider = Some((monitor_id.clone(), SliderKind::Volume));
                             let _ = SetCapture(hwnd);
-                            s.apply_slider_change(&monitor_id, SliderKind::Volume, val, true);
+                            s.apply_slider_change(monitor_id, SliderKind::Volume, val, true);
                         }
+                        Vec::new()
                     }
                     PanelHit::SdrSlider(monitor_id) => {
                         if let Some(val) = slider_val {
                             s.panel_active_slider = Some((monitor_id.clone(), SliderKind::Sdr));
                             let _ = SetCapture(hwnd);
-                            s.apply_slider_change(&monitor_id, SliderKind::Sdr, val, true);
+                            s.apply_slider_change(monitor_id, SliderKind::Sdr, val, true);
                         }
+                        Vec::new()
                     }
-                    PanelHit::MuteToggle(monitor_id) => {
-                        let toggle = s
-                            .monitor_index_by_id(&monitor_id)
-                            .and_then(|idx| s.monitors.get_mut(idx))
-                            .map(|m| {
-                                m.muted = !m.muted;
-                                (m.id.clone(), m.muted)
-                            });
-                        if let Some((id, muted)) = toggle {
-                            if let Some(ipc) = s.ipc.as_ref() {
-                                ipc.set_mute(id, muted);
-                            }
-                            acts.push(DeferredAction::RenderPanel);
-                        }
-                    }
-                    PanelHit::InputButton(monitor_id, code) => {
-                        let change = s
-                            .monitor_index_by_id(&monitor_id)
-                            .and_then(|idx| s.monitors.get_mut(idx))
-                            .map(|m| {
-                                m.current_input = Some(code);
-                                m.id.clone()
-                            });
-                        if let Some(id) = change {
-                            if let Some(ipc) = s.ipc.as_ref() {
-                                ipc.set_input(id, code);
-                            }
-                            acts.push(DeferredAction::RenderPanel);
-                        }
-                    }
-                    PanelHit::PowerButton(monitor_id) => {
-                        let toggle = s
-                            .monitor_index_by_id(&monitor_id)
-                            .and_then(|idx| s.monitors.get_mut(idx))
-                            .map(|m| {
-                                m.power_on = !m.power_on;
-                                (m.id.clone(), m.power_on)
-                            });
-                        if let Some((id, on)) = toggle {
-                            if let Some(ipc) = s.ipc.as_ref() {
-                                ipc.set_power(id, on);
-                            }
-                            acts.push(DeferredAction::RenderPanel);
-                        }
-                    }
-                    PanelHit::FeaturesToggle(monitor_id) => {
-                        let mut need_caps = false;
-                        if let Some((id, missing)) = s
-                            .monitor_index_by_id(&monitor_id)
-                            .and_then(|idx| s.monitors.get(idx))
-                            .map(|m| (m.id.clone(), !m.supports_input && !m.supports_volume))
-                        {
-                            if !s.expanded_features.remove(&id) {
-                                s.expanded_features.insert(id);
-                                need_caps = missing;
-                            }
-                            acts.push(DeferredAction::ResizePanelIfVisible);
-                        }
-                        if need_caps {
-                            if let Some(ipc) = s.ipc.as_ref() {
-                                ipc.probe_capabilities();
-                            }
-                        }
-                    }
-                    PanelHit::FooterPowerButton => {
-                        s.sleep_all_displays();
-                    }
-                    PanelHit::LinkButton => {
-                        s.settings.linked_levels = !s.settings.linked_levels;
-                        s.save_settings();
-                        acts.push(DeferredAction::RenderPanel);
-                    }
-                    PanelHit::RefreshButton | PanelHit::RetryButton => {
-                        s.refresh_or_reconnect(true);
-                    }
-                    PanelHit::SettingsButton => {
-                        acts.push(DeferredAction::HidePanel);
-                        acts.push(DeferredAction::ShowSettings);
-                    }
-                    PanelHit::None => {}
+                    _ => s.activate_panel_hit(&hit),
                 }
-                acts
             } else {
                 Vec::new()
             };
@@ -4224,7 +4793,34 @@ unsafe extern "system" fn panel_wnd_proc(
             execute_actions(state, acts);
             LRESULT(0)
         }
+        WM_APP_A11Y_ACTION => {
+            let acts = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.drain_a11y_actions())
+                .unwrap_or_default();
+            execute_actions(state, acts);
+            LRESULT(0)
+        }
+        WM_APP_A11Y_REFRESH => {
+            let a11y_ev = state
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut s| match wparam.0 {
+                    0 => s.sync_panel_a11y(),
+                    1 => s.sync_overlay_a11y(),
+                    2 => s.sync_settings_a11y(),
+                    _ => None,
+                });
+            if let Some(ev) = a11y_ev {
+                ev.raise();
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.a11y_panel = None;
+            }
             let _ = Rc::from_raw(ptr);
             LRESULT(0)
         }
@@ -4251,6 +4847,24 @@ unsafe extern "system" fn overlay_wnd_proc(
     let state = &*ptr;
 
     match msg {
+        WM_GETOBJECT => {
+            let result = state.try_borrow_mut().ok().and_then(|mut s| {
+                let notify = s.panel_hwnd.0 as isize;
+                let adapter = s.a11y_overlay.as_mut()?;
+                let mut handler = DeferredActivationHandler::new(
+                    OVERLAY_ROOT_ID,
+                    "Brightness Overlay",
+                    notify,
+                    WM_APP_A11Y_REFRESH,
+                    1,
+                );
+                adapter.handle_wm_getobject(wparam, lparam, &mut handler)
+            });
+            if let Some(r) = result {
+                return r.into();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
@@ -4273,6 +4887,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.a11y_overlay = None;
+            }
             let _ = Rc::from_raw(ptr);
             LRESULT(0)
         }
@@ -4325,6 +4942,34 @@ unsafe extern "system" fn settings_wnd_proc(
             execute_actions(state, acts);
             LRESULT(0)
         }
+        WM_GETOBJECT => {
+            let result = state.try_borrow_mut().ok().and_then(|mut s| {
+                let notify = s.panel_hwnd.0 as isize;
+                let adapter = s.a11y_settings.as_mut()?;
+                let mut handler = DeferredActivationHandler::new(
+                    SETTINGS_ROOT_ID,
+                    "Twinkle Tray Settings".to_string(),
+                    notify,
+                    WM_APP_A11Y_REFRESH,
+                    1,
+                );
+                adapter.handle_wm_getobject(wparam, lparam, &mut handler)
+            });
+            if let Some(r) = result {
+                return r.into();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            let a11y_ev = state
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut s| s.a11y_settings.as_mut()?.update_window_focus_state(true));
+            if let Some(ev) = a11y_ev {
+                ev.raise();
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let acts = state
@@ -4346,20 +4991,28 @@ unsafe extern "system" fn settings_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KILLFOCUS => {
-            let acts = state
+            let (acts, a11y_ev) = state
                 .try_borrow_mut()
                 .ok()
                 .map(|mut s| {
-                    if s.cancel_hotkey_capture() {
+                    let acts = if s.cancel_hotkey_capture() {
                         vec![
                             DeferredAction::ReregisterHotkeys,
                             DeferredAction::RenderSettings,
                         ]
                     } else {
                         Vec::new()
-                    }
+                    };
+                    let ev = s
+                        .a11y_settings
+                        .as_mut()
+                        .and_then(|a| a.update_window_focus_state(false));
+                    (acts, ev)
                 })
                 .unwrap_or_default();
+            if let Some(ev) = a11y_ev {
+                ev.raise();
+            }
             execute_actions(state, acts);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -4369,6 +5022,133 @@ unsafe extern "system" fn settings_wnd_proc(
                 .ok()
                 .is_some_and(|s| s.hotkey_capture.is_some());
             if !is_capturing {
+                if msg != WM_KEYDOWN {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let vk = wparam.0 as u32;
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                if vk == VK_TAB.0 as u32 {
+                    let handled = state.try_borrow_mut().ok().is_some_and(|mut s| {
+                        let order = {
+                            let settings = s.settings.clone();
+                            s.settings_layout_cached().focus_order(&settings)
+                        };
+                        if order.is_empty() {
+                            return false;
+                        }
+                        let cur_idx = order.iter().position(|(h, _)| *h == s.settings_focus);
+                        if let Some(next_idx) = step_focus_index(order.len(), cur_idx, shift) {
+                            s.settings_focus = order[next_idx].0;
+                            s.keyboard_focus_visible = true;
+                            s.scroll_settings_focus_into_view();
+                            return true;
+                        }
+                        false
+                    });
+                    if handled {
+                        execute_actions(state, vec![DeferredAction::RenderSettings]);
+                        return LRESULT(0);
+                    }
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                    let delta = if vk == VK_UP.0 as u32 { -1 } else { 1 };
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            if let SettingsHit::Tab(cur_tab) = s.settings_focus {
+                                let cur_idx = SettingsTab::ALL.iter().position(|t| *t == cur_tab);
+                                if let Some(next_idx) =
+                                    step_focus_index(SettingsTab::ALL.len(), cur_idx, delta < 0)
+                                {
+                                    let next_tab = SettingsTab::ALL[next_idx];
+                                    s.settings_focus = SettingsHit::Tab(next_tab);
+                                    s.keyboard_focus_visible = true;
+                                    return activate_settings_hit(
+                                        &mut s,
+                                        SettingsHit::Tab(next_tab),
+                                    );
+                                }
+                            } else {
+                                let max_scroll = s.settings_layout_cached().max_scroll;
+                                if max_scroll > 0.0 {
+                                    let step = if delta < 0 { -36.0 } else { 36.0 };
+                                    let next = (s.settings_scroll_y + step).clamp(0.0, max_scroll);
+                                    if (next - s.settings_scroll_y).abs() > 0.5 {
+                                        s.settings_scroll_y = next;
+                                        return vec![DeferredAction::RenderSettings];
+                                    }
+                                }
+                            }
+                            Vec::new()
+                        })
+                        .unwrap_or_default();
+                    if !acts.is_empty() {
+                        execute_actions(state, acts);
+                        return LRESULT(0);
+                    }
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                if vk == VK_PRIOR.0 as u32 || vk == VK_NEXT.0 as u32 {
+                    let step = if vk == VK_PRIOR.0 as u32 {
+                        -180.0
+                    } else {
+                        180.0
+                    };
+                    let scrolled = state.try_borrow_mut().ok().is_some_and(|mut s| {
+                        let max_scroll = s.settings_layout_cached().max_scroll;
+                        if max_scroll > 0.0 {
+                            let next = (s.settings_scroll_y + step).clamp(0.0, max_scroll);
+                            if (next - s.settings_scroll_y).abs() > 0.5 {
+                                s.settings_scroll_y = next;
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if scrolled {
+                        execute_actions(state, vec![DeferredAction::RenderSettings]);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_RETURN.0 as u32 || vk == VK_SPACE.0 as u32 {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            let hit = s.settings_focus;
+                            if hit != SettingsHit::None {
+                                s.keyboard_focus_visible = true;
+                                activate_settings_hit(&mut s, hit)
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .unwrap_or_default();
+                    if !acts.is_empty() {
+                        execute_actions(state, acts);
+                        return LRESULT(0);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_ESCAPE.0 as u32 {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            if s.reset_confirm_pending {
+                                s.reset_confirm_pending = false;
+                                s.clamp_settings_focus_state();
+                                vec![DeferredAction::RenderSettings]
+                            } else {
+                                vec![DeferredAction::HideSettings]
+                            }
+                        })
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    return LRESULT(0);
+                }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             let vk = wparam.0 as u32;
@@ -4495,684 +5275,11 @@ unsafe extern "system" fn settings_wnd_proc(
             let (x, y) = mouse_dip(hwnd, lparam);
             let acts = if let Ok(mut s) = state.try_borrow_mut() {
                 let hit = s.settings_layout_cached().hit_test(x, y);
-                let mut acts = Vec::new();
-                let mut changed = false;
-                if let Some(cap_idx) = s.hotkey_capture.as_ref().map(|c| c.index) {
-                    if !matches!(hit, SettingsHit::HotkeyBadge(i) if i == cap_idx)
-                        && !matches!(hit, SettingsHit::HotkeyAdd)
-                    {
-                        s.cancel_hotkey_capture();
-                        acts.push(DeferredAction::ReregisterHotkeys);
-                        acts.push(DeferredAction::RenderSettings);
-                    }
+                s.keyboard_focus_visible = false;
+                if hit != SettingsHit::None {
+                    s.settings_focus = hit;
                 }
-                match hit {
-                    SettingsHit::Tab(tab) => {
-                        s.settings_tab = tab;
-                        s.settings_scroll_y = 0.0;
-                        s.settings_hover = SettingsHit::None;
-                        s.reset_confirm_pending = false;
-                        if tab == SettingsTab::About {
-                            let _ = s.update_memory_stats();
-                        }
-                        acts.push(DeferredAction::SyncMemoryTimer);
-                        acts.push(DeferredAction::RenderSettings);
-                    }
-                    SettingsHit::ThemeSystem => {
-                        s.settings.theme = ThemeMode::System;
-                        acts.extend(s.refresh_palette());
-                        changed = true;
-                    }
-                    SettingsHit::ThemeDark => {
-                        s.settings.theme = ThemeMode::Dark;
-                        acts.extend(s.refresh_palette());
-                        changed = true;
-                    }
-                    SettingsHit::ThemeLight => {
-                        s.settings.theme = ThemeMode::Light;
-                        acts.extend(s.refresh_palette());
-                        changed = true;
-                    }
-                    SettingsHit::BackdropMica => {
-                        s.settings.backdrop = BackdropMode::Mica;
-                        acts.extend(s.refresh_palette());
-                        changed = true;
-                    }
-                    SettingsHit::BackdropAcrylic => {
-                        s.settings.backdrop = BackdropMode::Acrylic;
-                        acts.extend(s.refresh_palette());
-                        changed = true;
-                    }
-                    SettingsHit::BackdropSolid => {
-                        s.settings.backdrop = BackdropMode::Solid;
-                        acts.extend(s.refresh_palette());
-                        changed = true;
-                    }
-                    SettingsHit::OverlayStyleWin11 => {
-                        s.settings.overlay_style = OverlayStyle::Win11;
-                        changed = true;
-                    }
-                    SettingsHit::OverlayStyleClassic => {
-                        s.settings.overlay_style = OverlayStyle::Classic;
-                        changed = true;
-                    }
-                    SettingsHit::ToggleAutoLaunch => {
-                        let next = !s.settings.auto_launch;
-                        let panel_hwnd_raw = s.panel_hwnd.0 as isize;
-                        let (tx, rx) = mpsc::channel();
-                        s.autolaunch_rx = Some(rx);
-                        let _ = std::thread::Builder::new()
-                            .name("tt-autolaunch".to_string())
-                            .spawn(move || {
-                                let res = if next {
-                                    autolaunch::enable_current_exe().map(|()| true)
-                                } else {
-                                    autolaunch::disable().map(|()| false)
-                                };
-                                let _ = tx.send(res.map_err(|e| e.to_string()));
-                                post_app_message(panel_hwnd_raw, WM_APP_AUTOLAUNCH);
-                            });
-                    }
-                    SettingsHit::ToggleLinked => {
-                        s.settings.linked_levels = !s.settings.linked_levels;
-                        changed = true;
-                    }
-                    SettingsHit::TogglePercentage => {
-                        s.settings.show_percentage = !s.settings.show_percentage;
-                        changed = true;
-                    }
-                    SettingsHit::ToggleCompactPanel => {
-                        s.settings.compact_panel = !s.settings.compact_panel;
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                        changed = true;
-                    }
-                    SettingsHit::ToggleHideClosedLid => {
-                        s.settings.hide_closed_lid = !s.settings.hide_closed_lid;
-                        s.sync_worker_config();
-                        s.update_tray_tooltip();
-                        s.refresh_or_reconnect(false);
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                        changed = true;
-                    }
-                    SettingsHit::ToggleHardwareRendering => {
-                        s.settings.hardware_rendering = !s.settings.hardware_rendering;
-                        s.drop_all_render_targets();
-                        acts.push(DeferredAction::RenderPanel);
-                        changed = true;
-                    }
-                    SettingsHit::ToggleMock => {
-                        s.settings.use_mock_monitors = !s.settings.use_mock_monitors;
-                        s.restart_ipc();
-                        let _ = s.update_memory_stats();
-                        changed = true;
-                    }
-                    SettingsHit::ScrollMinus => {
-                        s.settings.scroll_amount =
-                            s.settings.scroll_amount.saturating_sub(1).max(1);
-                        changed = true;
-                    }
-                    SettingsHit::ScrollPlus => {
-                        s.settings.scroll_amount = (s.settings.scroll_amount + 1).min(20);
-                        changed = true;
-                    }
-                    SettingsHit::MonitorToggleHide(i) => {
-                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
-                            AppState::toggle_in_vec(&mut s.settings.hidden_displays, &key);
-                            s.update_tray_tooltip();
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorToggleDisableDdc(i) => {
-                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
-                            AppState::toggle_in_vec(&mut s.settings.disabled_ddc_displays, &key);
-                            s.sync_worker_config();
-                            s.refresh_or_reconnect(true);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorToggleHdrSdr(i) => {
-                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
-                            AppState::toggle_in_vec(&mut s.settings.sdr_as_main_slider, &key);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorToggleGamma(i) => {
-                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
-                            AppState::toggle_in_vec(&mut s.settings.gamma_as_main_slider, &key);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorToggleExtendMin(i) => {
-                        if let Some((key, ui_b)) =
-                            s.monitors.get(i).map(|m| (m.key.clone(), m.brightness))
-                        {
-                            AppState::toggle_in_vec(&mut s.settings.extend_minimum_displays, &key);
-                            s.send_monitor_brightness(i, ui_b);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorMinMinus(i) => {
-                        if let Some(m) = s.monitors.get(i).cloned() {
-                            let (min, max) = resolve_remap(&s.settings, &m);
-                            let next_min = min.saturating_sub(5);
-                            set_monitor_remap(&mut s.settings, &m.key, next_min, max);
-                            s.send_monitor_brightness(i, m.brightness);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorMinPlus(i) => {
-                        if let Some(m) = s.monitors.get(i).cloned() {
-                            let (min, max) = resolve_remap(&s.settings, &m);
-                            let next_min = (min + 5).min(max);
-                            set_monitor_remap(&mut s.settings, &m.key, next_min, max);
-                            s.send_monitor_brightness(i, m.brightness);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorMaxMinus(i) => {
-                        if let Some(m) = s.monitors.get(i).cloned() {
-                            let (min, max) = resolve_remap(&s.settings, &m);
-                            let next_max = max.saturating_sub(5).max(min);
-                            set_monitor_remap(&mut s.settings, &m.key, min, next_max);
-                            s.send_monitor_brightness(i, m.brightness);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorMaxPlus(i) => {
-                        if let Some(m) = s.monitors.get(i).cloned() {
-                            let (min, max) = resolve_remap(&s.settings, &m);
-                            let next_max = (max + 5).min(100);
-                            set_monitor_remap(&mut s.settings, &m.key, min, next_max);
-                            s.send_monitor_brightness(i, m.brightness);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::ToggleFeatureContrast => {
-                        s.settings.enable_contrast = !s.settings.enable_contrast;
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                        changed = true;
-                    }
-                    SettingsHit::ToggleFeatureVolume => {
-                        s.settings.enable_volume = !s.settings.enable_volume;
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                        changed = true;
-                    }
-                    SettingsHit::ToggleFeatureInput => {
-                        s.settings.enable_input_switch = !s.settings.enable_input_switch;
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                        changed = true;
-                    }
-                    SettingsHit::ToggleFeaturePower => {
-                        s.settings.enable_power = !s.settings.enable_power;
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                        changed = true;
-                    }
-                    SettingsHit::TimeRuleToggle(i) => {
-                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                            r.enabled = !r.enabled;
-                            s.sync_scheduler_config();
-                            acts.push(DeferredAction::SyncAutomationTimer);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::TimeRuleTimeMinus(i) => {
-                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                            let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
-                            let next = (mins + 1440 - 30) % 1440;
-                            r.time = format!("{:02}:{:02}", next / 60, next % 60);
-                            s.sync_scheduler_config();
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::TimeRuleTimePlus(i) => {
-                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                            let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
-                            let next = (mins + 30) % 1440;
-                            r.time = format!("{:02}:{:02}", next / 60, next % 60);
-                            s.sync_scheduler_config();
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::TimeRuleBrightMinus(i) => {
-                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                            r.brightness = r.brightness.saturating_sub(5);
-                            s.sync_scheduler_config();
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::TimeRuleBrightPlus(i) => {
-                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                            r.brightness = (r.brightness + 5).min(100);
-                            s.sync_scheduler_config();
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::TimeRuleRemove(i) => {
-                        if i < s.settings.adjustment_times.len() {
-                            s.settings.adjustment_times.remove(i);
-                            s.sync_scheduler_config();
-                            acts.push(DeferredAction::SyncAutomationTimer);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::TimeRuleAdd => {
-                        let idx = s.settings.adjustment_times.len();
-                        let (time, bright) = match idx {
-                            0 => ("08:00", 85),
-                            1 => ("18:00", 50),
-                            _ => ("22:00", 25),
-                        };
-                        s.settings.adjustment_times.push(AdjustmentTimeRule {
-                            time: time.into(),
-                            brightness: bright,
-                            enabled: true,
-                            ..Default::default()
-                        });
-                        s.sync_scheduler_config();
-                        acts.push(DeferredAction::SyncAutomationTimer);
-                        changed = true;
-                    }
-                    SettingsHit::SleepActionWindows => {
-                        s.settings.sleep_action = "ps".into();
-                        changed = true;
-                    }
-                    SettingsHit::SleepActionDdc => {
-                        s.settings.sleep_action = "ddc".into();
-                        changed = true;
-                    }
-                    SettingsHit::TrayStyleSun => {
-                        s.settings.tray_icon_style = "sun".into();
-                        s.update_tray_tooltip();
-                        changed = true;
-                    }
-                    SettingsHit::TrayStylePercent => {
-                        s.settings.tray_icon_style = "percent".into();
-                        s.update_tray_tooltip();
-                        changed = true;
-                    }
-                    SettingsHit::OpenSettingsFile => {
-                        s.open_settings_file();
-                    }
-                    SettingsHit::GenerateReport => {
-                        s.start_diagnostic_report();
-                        acts.push(DeferredAction::RenderSettings);
-                    }
-                    SettingsHit::ResetSettings => {
-                        s.reset_confirm_pending = true;
-                        s.settings_hover = SettingsHit::None;
-                        acts.push(DeferredAction::RenderSettings);
-                    }
-                    SettingsHit::ConfirmResetSettings => {
-                        s.reset_confirm_pending = false;
-                        s.settings_save_blocked = false;
-                        s.settings_hover = SettingsHit::None;
-                        acts.extend(s.reset_settings());
-                        changed = false;
-                        acts.push(DeferredAction::RenderSettings);
-                        acts.push(DeferredAction::RenderPanel);
-                    }
-                    SettingsHit::CancelResetSettings => {
-                        s.reset_confirm_pending = false;
-                        s.settings_hover = SettingsHit::None;
-                        acts.push(DeferredAction::RenderSettings);
-                    }
-                    SettingsHit::DismissSettingsWarning => {
-                        s.settings_load_warning = None;
-                        s.settings_save_warning = None;
-                        s.settings_hover = SettingsHit::None;
-                        acts.push(DeferredAction::RenderSettings);
-                    }
-                    SettingsHit::MonitorRename(i) => {
-                        acts.push(DeferredAction::PromptMonitorRename { index: i });
-                    }
-                    SettingsHit::MonitorMoveUp(i) => {
-                        if i > 0 && i < s.monitors.len() {
-                            s.monitors.swap(i, i - 1);
-                            s.settings.display_order = update_display_order_preserving_disconnected(
-                                &s.settings.display_order,
-                                &s.monitors,
-                            );
-                            acts.push(DeferredAction::ResizePanelIfVisible);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorMoveDown(i) => {
-                        if i + 1 < s.monitors.len() {
-                            s.monitors.swap(i, i + 1);
-                            s.settings.display_order = update_display_order_preserving_disconnected(
-                                &s.settings.display_order,
-                                &s.monitors,
-                            );
-                            acts.push(DeferredAction::ResizePanelIfVisible);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::MonitorCycleVcp(i) => {
-                        if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
-                            let cur = s.settings.user_vcp_overrides.get(&key).copied();
-                            let next = match cur {
-                                None => Some(0x10),
-                                Some(0x10) => Some(0x13),
-                                Some(0x13) => Some(0x6B),
-                                Some(0x6B) => Some(0x12),
-                                _ => None,
-                            };
-                            if let Some(code) = next {
-                                s.settings.user_vcp_overrides.insert(key, code);
-                            } else {
-                                s.settings.user_vcp_overrides.remove(&key);
-                            }
-                            s.sync_worker_config();
-                            s.refresh_or_reconnect(true);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::TimeRuleCycleSun(i) => {
-                        if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                            r.sun_event = match r.sun_event.as_deref() {
-                                None => Some("sunrise".into()),
-                                Some("sunrise") => Some("sunset".into()),
-                                Some("sunset") => Some("goldenHour".into()),
-                                Some("goldenHour") => Some("dusk".into()),
-                                _ => None,
-                            };
-                            s.sync_scheduler_config();
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::HotkeyBadge(i) => {
-                        if let Some(hk) = s.settings.hotkeys.get(i) {
-                            let already_this =
-                                s.hotkey_capture.as_ref().is_some_and(|c| c.index == i);
-                            if !already_this {
-                                s.hotkey_capture = Some(HotkeyCaptureState {
-                                    index: i,
-                                    previous_accelerator: hk.accelerator.clone(),
-                                });
-                                s.settings_layout_cache.invalidate();
-                                acts.push(DeferredAction::SuspendHotkeys);
-                                acts.push(DeferredAction::RenderSettings);
-                            }
-                        }
-                    }
-                    SettingsHit::HotkeyToggle(i) => {
-                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
-                            hk.enabled = !hk.enabled;
-                            acts.push(DeferredAction::ReregisterHotkeys);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::HotkeyRemove(i) => {
-                        if i < s.settings.hotkeys.len() {
-                            s.settings.hotkeys.remove(i);
-                            if i < s.hotkey_statuses.len() {
-                                s.hotkey_statuses.remove(i);
-                            }
-                            acts.push(DeferredAction::ReregisterHotkeys);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::HotkeyCycleAction(i) => {
-                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
-                            hk.action = match hk.action.as_str() {
-                                "brightness_up" => "brightness_down".into(),
-                                "brightness_down" => "set_brightness".into(),
-                                "set_brightness" => "cycle_brightness".into(),
-                                "cycle_brightness" => "toggle_panel".into(),
-                                "toggle_panel" => "turn_off_displays".into(),
-                                _ => "brightness_up".into(),
-                            };
-                            acts.push(DeferredAction::ReregisterHotkeys);
-                            changed = true;
-                        }
-                    }
-                    SettingsHit::HotkeyCycleTarget(i) => {
-                        let monitor_keys: Vec<String> =
-                            s.monitors.iter().map(|m| m.key.clone()).collect();
-                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
-                            if hotkey_action_has_target(&hk.action) {
-                                hk.target_monitor = match hk.target_monitor.as_deref() {
-                                    None => monitor_keys.first().cloned(),
-                                    Some(cur) => {
-                                        if let Some(pos) =
-                                            monitor_keys.iter().position(|k| k == cur)
-                                        {
-                                            monitor_keys.get(pos + 1).cloned()
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                };
-                                acts.push(DeferredAction::ReregisterHotkeys);
-                                changed = true;
-                            }
-                        }
-                    }
-                    SettingsHit::HotkeyPresetMinus(i) => {
-                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
-                            if hotkey_action_has_preset(&hk.action) {
-                                if hk.action == "set_brightness" {
-                                    hk.brightness_value = hk.brightness_value.saturating_sub(5);
-                                } else {
-                                    hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, -1);
-                                }
-                                acts.push(DeferredAction::ReregisterHotkeys);
-                                changed = true;
-                            }
-                        }
-                    }
-                    SettingsHit::HotkeyPresetPlus(i) => {
-                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
-                            if hotkey_action_has_preset(&hk.action) {
-                                if hk.action == "set_brightness" {
-                                    hk.brightness_value = (hk.brightness_value + 5).min(100);
-                                } else {
-                                    hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, 1);
-                                }
-                                acts.push(DeferredAction::ReregisterHotkeys);
-                                changed = true;
-                            }
-                        }
-                    }
-                    SettingsHit::OverlayTimeoutMinus => {
-                        s.settings.overlay_timeout_ms =
-                            s.settings.overlay_timeout_ms.saturating_sub(500).max(500);
-                        changed = true;
-                    }
-                    SettingsHit::OverlayTimeoutPlus => {
-                        s.settings.overlay_timeout_ms =
-                            (s.settings.overlay_timeout_ms + 500).min(10_000);
-                        changed = true;
-                    }
-                    SettingsHit::TaskbarPosCycle => {
-                        s.settings.override_taskbar_position =
-                            match s.settings.override_taskbar_position.as_deref() {
-                                None => Some("bottom".into()),
-                                Some("bottom") => Some("top".into()),
-                                Some("top") => Some("left".into()),
-                                Some("left") => Some("right".into()),
-                                _ => None,
-                            };
-                        acts.push(DeferredAction::ResizePanelIfVisible);
-                        changed = true;
-                    }
-                    SettingsHit::SunCalcLatMinus => {
-                        s.settings.suncalc_lat = (s.settings.suncalc_lat - 1.0).clamp(-90.0, 90.0);
-                        s.sync_scheduler_config();
-                        changed = true;
-                    }
-                    SettingsHit::SunCalcLatPlus => {
-                        s.settings.suncalc_lat = (s.settings.suncalc_lat + 1.0).clamp(-90.0, 90.0);
-                        s.sync_scheduler_config();
-                        changed = true;
-                    }
-                    SettingsHit::SunCalcLonMinus => {
-                        s.settings.suncalc_lon =
-                            (s.settings.suncalc_lon - 1.0).clamp(-180.0, 180.0);
-                        s.sync_scheduler_config();
-                        changed = true;
-                    }
-                    SettingsHit::SunCalcLonPlus => {
-                        s.settings.suncalc_lon =
-                            (s.settings.suncalc_lon + 1.0).clamp(-180.0, 180.0);
-                        s.sync_scheduler_config();
-                        changed = true;
-                    }
-                    SettingsHit::TimeSpeedCycle => {
-                        s.settings.adjustment_time_speed = match s.settings.adjustment_time_speed {
-                            ScheduleTransitionSpeed::Instant => ScheduleTransitionSpeed::Slow,
-                            ScheduleTransitionSpeed::Slow => ScheduleTransitionSpeed::Medium,
-                            ScheduleTransitionSpeed::Medium => ScheduleTransitionSpeed::Fast,
-                            ScheduleTransitionSpeed::Fast => ScheduleTransitionSpeed::VeryFast,
-                            ScheduleTransitionSpeed::VeryFast => ScheduleTransitionSpeed::Instant,
-                        };
-                        s.sync_scheduler_config();
-                        changed = true;
-                    }
-                    SettingsHit::TimeToggleAnimate => {
-                        s.settings.adjustment_time_animate = !s.settings.adjustment_time_animate;
-                        s.sync_scheduler_config();
-                        changed = true;
-                    }
-                    SettingsHit::TimeToggleWakeCatchup => {
-                        s.settings.check_time_at_startup_after_sleep =
-                            !s.settings.check_time_at_startup_after_sleep;
-                        s.sync_scheduler_config();
-                        changed = true;
-                    }
-                    SettingsHit::TimePriorityCycle => {
-                        s.settings.automation_priority = match s.settings.automation_priority {
-                            AutomationPriority::LightSensorWithScheduleFallback => {
-                                AutomationPriority::ScheduleOverridesLightSensor
-                            }
-                            AutomationPriority::ScheduleOverridesLightSensor => {
-                                AutomationPriority::ScheduleCapsLightSensor
-                            }
-                            AutomationPriority::ScheduleCapsLightSensor => {
-                                AutomationPriority::LightSensorWithScheduleFallback
-                            }
-                        };
-                        changed = true;
-                    }
-                    SettingsHit::HotkeyStepMinus => {
-                        s.settings.hotkey_percent =
-                            s.settings.hotkey_percent.saturating_sub(1).max(1);
-                        changed = true;
-                    }
-                    SettingsHit::HotkeyStepPlus => {
-                        s.settings.hotkey_percent = (s.settings.hotkey_percent + 1).min(25);
-                        changed = true;
-                    }
-                    SettingsHit::HotkeyAdd => {
-                        s.cancel_hotkey_capture();
-                        let mut next_num = s.settings.hotkeys.len() + 1;
-                        while s
-                            .settings
-                            .hotkeys
-                            .iter()
-                            .any(|h| h.id == format!("hk_{next_num}"))
-                        {
-                            next_num += 1;
-                        }
-                        let new_idx = s.settings.hotkeys.len();
-                        s.settings.hotkeys.push(HotkeyBinding {
-                            id: format!("hk_{next_num}"),
-                            name: format!("Shortcut {next_num}"),
-                            accelerator: String::new(),
-                            action: "toggle_panel".into(),
-                            enabled: true,
-                            ..Default::default()
-                        });
-                        s.hotkey_statuses.push(HotkeyRegStatus::Unset);
-                        s.hotkey_capture = Some(HotkeyCaptureState {
-                            index: new_idx,
-                            previous_accelerator: String::new(),
-                        });
-                        s.settings_layout_cache.invalidate();
-                        let max_scroll = s.settings_layout_cached().max_scroll;
-                        s.settings_scroll_y = max_scroll;
-                        acts.push(DeferredAction::SuspendHotkeys);
-                        acts.push(DeferredAction::RenderSettings);
-                    }
-                    SettingsHit::ToggleLightSensor => {
-                        s.settings.light_sensor.enabled = !s.settings.light_sensor.enabled;
-                        acts.push(DeferredAction::SyncAutomationTimer);
-                        changed = true;
-                    }
-                    SettingsHit::SensorSourceWindows => {
-                        s.settings.light_sensor.source = "windows".into();
-                        changed = true;
-                    }
-                    SettingsHit::SensorSourceFake => {
-                        s.settings.light_sensor.source = "fake".into();
-                        changed = true;
-                    }
-                    SettingsHit::SensorMinLuxMinus => {
-                        let max_lux = s.settings.light_sensor.max_lux;
-                        s.settings.light_sensor.min_lux = (s.settings.light_sensor.min_lux - 25.0)
-                            .max(0.0)
-                            .min(max_lux);
-                        changed = true;
-                    }
-                    SettingsHit::SensorMinLuxPlus => {
-                        let max_lux = s.settings.light_sensor.max_lux;
-                        s.settings.light_sensor.min_lux =
-                            (s.settings.light_sensor.min_lux + 25.0).min(max_lux);
-                        changed = true;
-                    }
-                    SettingsHit::SensorMaxLuxMinus => {
-                        let min_lux = s.settings.light_sensor.min_lux;
-                        s.settings.light_sensor.max_lux =
-                            (s.settings.light_sensor.max_lux - 50.0).max(min_lux);
-                        changed = true;
-                    }
-                    SettingsHit::SensorMaxLuxPlus => {
-                        s.settings.light_sensor.max_lux =
-                            (s.settings.light_sensor.max_lux + 50.0).min(10_000.0);
-                        changed = true;
-                    }
-                    SettingsHit::SensorMinBrightMinus => {
-                        s.settings.light_sensor.min_brightness =
-                            s.settings.light_sensor.min_brightness.saturating_sub(5);
-                        changed = true;
-                    }
-                    SettingsHit::SensorMinBrightPlus => {
-                        let max_b = s.settings.light_sensor.max_brightness;
-                        s.settings.light_sensor.min_brightness =
-                            (s.settings.light_sensor.min_brightness + 5).min(max_b);
-                        changed = true;
-                    }
-                    SettingsHit::SensorMaxBrightMinus => {
-                        let min_b = s.settings.light_sensor.min_brightness;
-                        s.settings.light_sensor.max_brightness = s
-                            .settings
-                            .light_sensor
-                            .max_brightness
-                            .saturating_sub(5)
-                            .max(min_b);
-                        changed = true;
-                    }
-                    SettingsHit::SensorMaxBrightPlus => {
-                        s.settings.light_sensor.max_brightness =
-                            (s.settings.light_sensor.max_brightness + 5).min(100);
-                        changed = true;
-                    }
-                    SettingsHit::CheckOrApplyUpdate => {
-                        s.trigger_update_action();
-                        acts.push(DeferredAction::RenderSettings);
-                    }
-                    SettingsHit::CloseButton => {
-                        s.reset_confirm_pending = false;
-                        acts.push(DeferredAction::HideSettings);
-                    }
-                    SettingsHit::None => {}
-                }
-                if changed {
-                    s.save_settings();
-                    acts.push(DeferredAction::RenderSettings);
-                    acts.push(DeferredAction::RenderPanel);
-                }
-                acts
+                activate_settings_hit(&mut s, hit)
             } else {
                 Vec::new()
             };
@@ -5180,11 +5287,683 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Ok(mut s) = state.try_borrow_mut() {
+                s.a11y_settings = None;
+            }
             let _ = Rc::from_raw(ptr);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredAction> {
+    let mut acts = Vec::new();
+    let mut changed = false;
+    if let Some(cap_idx) = s.hotkey_capture.as_ref().map(|c| c.index) {
+        if !matches!(hit, SettingsHit::HotkeyBadge(i) if i == cap_idx)
+            && !matches!(hit, SettingsHit::HotkeyAdd)
+        {
+            s.cancel_hotkey_capture();
+            acts.push(DeferredAction::ReregisterHotkeys);
+            acts.push(DeferredAction::RenderSettings);
+        }
+    }
+    match hit {
+        SettingsHit::Tab(tab) => {
+            s.settings_tab = tab;
+            s.settings_scroll_y = 0.0;
+            s.settings_hover = SettingsHit::None;
+            s.reset_confirm_pending = false;
+            if tab == SettingsTab::About {
+                let _ = s.update_memory_stats();
+            }
+            acts.push(DeferredAction::SyncMemoryTimer);
+            acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::ThemeSystem => {
+            s.settings.theme = ThemeMode::System;
+            acts.extend(s.refresh_palette());
+            changed = true;
+        }
+        SettingsHit::ThemeDark => {
+            s.settings.theme = ThemeMode::Dark;
+            acts.extend(s.refresh_palette());
+            changed = true;
+        }
+        SettingsHit::ThemeLight => {
+            s.settings.theme = ThemeMode::Light;
+            acts.extend(s.refresh_palette());
+            changed = true;
+        }
+        SettingsHit::BackdropMica => {
+            s.settings.backdrop = BackdropMode::Mica;
+            acts.extend(s.refresh_palette());
+            changed = true;
+        }
+        SettingsHit::BackdropAcrylic => {
+            s.settings.backdrop = BackdropMode::Acrylic;
+            acts.extend(s.refresh_palette());
+            changed = true;
+        }
+        SettingsHit::BackdropSolid => {
+            s.settings.backdrop = BackdropMode::Solid;
+            acts.extend(s.refresh_palette());
+            changed = true;
+        }
+        SettingsHit::OverlayStyleWin11 => {
+            s.settings.overlay_style = OverlayStyle::Win11;
+            changed = true;
+        }
+        SettingsHit::OverlayStyleClassic => {
+            s.settings.overlay_style = OverlayStyle::Classic;
+            changed = true;
+        }
+        SettingsHit::ToggleAutoLaunch => {
+            let next = !s.settings.auto_launch;
+            let panel_hwnd_raw = s.panel_hwnd.0 as isize;
+            let (tx, rx) = mpsc::channel();
+            s.autolaunch_rx = Some(rx);
+            let _ = std::thread::Builder::new()
+                .name("tt-autolaunch".to_string())
+                .spawn(move || {
+                    let res = if next {
+                        autolaunch::enable_current_exe().map(|()| true)
+                    } else {
+                        autolaunch::disable().map(|()| false)
+                    };
+                    let _ = tx.send(res.map_err(|e| e.to_string()));
+                    post_app_message(panel_hwnd_raw, WM_APP_AUTOLAUNCH);
+                });
+        }
+        SettingsHit::ToggleLinked => {
+            s.settings.linked_levels = !s.settings.linked_levels;
+            changed = true;
+        }
+        SettingsHit::TogglePercentage => {
+            s.settings.show_percentage = !s.settings.show_percentage;
+            changed = true;
+        }
+        SettingsHit::ToggleCompactPanel => {
+            s.settings.compact_panel = !s.settings.compact_panel;
+            acts.push(DeferredAction::ResizePanelIfVisible);
+            changed = true;
+        }
+        SettingsHit::ToggleHideClosedLid => {
+            s.settings.hide_closed_lid = !s.settings.hide_closed_lid;
+            s.sync_worker_config();
+            s.update_tray_tooltip();
+            s.refresh_or_reconnect(false);
+            acts.push(DeferredAction::ResizePanelIfVisible);
+            changed = true;
+        }
+        SettingsHit::ToggleHardwareRendering => {
+            s.settings.hardware_rendering = !s.settings.hardware_rendering;
+            s.drop_all_render_targets();
+            acts.push(DeferredAction::RenderPanel);
+            changed = true;
+        }
+        SettingsHit::ToggleMock => {
+            s.settings.use_mock_monitors = !s.settings.use_mock_monitors;
+            s.restart_ipc();
+            let _ = s.update_memory_stats();
+            changed = true;
+        }
+        SettingsHit::ScrollMinus => {
+            s.settings.scroll_amount = s.settings.scroll_amount.saturating_sub(1).max(1);
+            changed = true;
+        }
+        SettingsHit::ScrollPlus => {
+            s.settings.scroll_amount = (s.settings.scroll_amount + 1).min(20);
+            changed = true;
+        }
+        SettingsHit::MonitorToggleHide(i) => {
+            if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                AppState::toggle_in_vec(&mut s.settings.hidden_displays, &key);
+                s.update_tray_tooltip();
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorToggleDisableDdc(i) => {
+            if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                AppState::toggle_in_vec(&mut s.settings.disabled_ddc_displays, &key);
+                s.sync_worker_config();
+                s.refresh_or_reconnect(true);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorToggleHdrSdr(i) => {
+            if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                AppState::toggle_in_vec(&mut s.settings.sdr_as_main_slider, &key);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorToggleGamma(i) => {
+            if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                AppState::toggle_in_vec(&mut s.settings.gamma_as_main_slider, &key);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorToggleExtendMin(i) => {
+            if let Some((key, ui_b)) = s.monitors.get(i).map(|m| (m.key.clone(), m.brightness)) {
+                AppState::toggle_in_vec(&mut s.settings.extend_minimum_displays, &key);
+                s.send_monitor_brightness(i, ui_b);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorMinMinus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned() {
+                let (min, max) = resolve_remap(&s.settings, &m);
+                let next_min = min.saturating_sub(5);
+                set_monitor_remap(&mut s.settings, &m.key, next_min, max);
+                s.send_monitor_brightness(i, m.brightness);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorMinPlus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned() {
+                let (min, max) = resolve_remap(&s.settings, &m);
+                let next_min = (min + 5).min(max);
+                set_monitor_remap(&mut s.settings, &m.key, next_min, max);
+                s.send_monitor_brightness(i, m.brightness);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorMaxMinus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned() {
+                let (min, max) = resolve_remap(&s.settings, &m);
+                let next_max = max.saturating_sub(5).max(min);
+                set_monitor_remap(&mut s.settings, &m.key, min, next_max);
+                s.send_monitor_brightness(i, m.brightness);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorMaxPlus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned() {
+                let (min, max) = resolve_remap(&s.settings, &m);
+                let next_max = (max + 5).min(100);
+                set_monitor_remap(&mut s.settings, &m.key, min, next_max);
+                s.send_monitor_brightness(i, m.brightness);
+                changed = true;
+            }
+        }
+        SettingsHit::ToggleFeatureContrast => {
+            s.settings.enable_contrast = !s.settings.enable_contrast;
+            acts.push(DeferredAction::ResizePanelIfVisible);
+            changed = true;
+        }
+        SettingsHit::ToggleFeatureVolume => {
+            s.settings.enable_volume = !s.settings.enable_volume;
+            acts.push(DeferredAction::ResizePanelIfVisible);
+            changed = true;
+        }
+        SettingsHit::ToggleFeatureInput => {
+            s.settings.enable_input_switch = !s.settings.enable_input_switch;
+            acts.push(DeferredAction::ResizePanelIfVisible);
+            changed = true;
+        }
+        SettingsHit::ToggleFeaturePower => {
+            s.settings.enable_power = !s.settings.enable_power;
+            acts.push(DeferredAction::ResizePanelIfVisible);
+            changed = true;
+        }
+        SettingsHit::TimeRuleToggle(i) => {
+            if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                r.enabled = !r.enabled;
+                s.sync_scheduler_config();
+                acts.push(DeferredAction::SyncAutomationTimer);
+                changed = true;
+            }
+        }
+        SettingsHit::TimeRuleTimeMinus(i) => {
+            if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
+                let next = (mins + 1440 - 30) % 1440;
+                r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                s.sync_scheduler_config();
+                changed = true;
+            }
+        }
+        SettingsHit::TimeRuleTimePlus(i) => {
+            if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
+                let next = (mins + 30) % 1440;
+                r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                s.sync_scheduler_config();
+                changed = true;
+            }
+        }
+        SettingsHit::TimeRuleBrightMinus(i) => {
+            if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                r.brightness = r.brightness.saturating_sub(5);
+                s.sync_scheduler_config();
+                changed = true;
+            }
+        }
+        SettingsHit::TimeRuleBrightPlus(i) => {
+            if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                r.brightness = (r.brightness + 5).min(100);
+                s.sync_scheduler_config();
+                changed = true;
+            }
+        }
+        SettingsHit::TimeRuleRemove(i) => {
+            if i < s.settings.adjustment_times.len() {
+                s.settings.adjustment_times.remove(i);
+                s.sync_scheduler_config();
+                acts.push(DeferredAction::SyncAutomationTimer);
+                changed = true;
+            }
+        }
+        SettingsHit::TimeRuleAdd => {
+            let idx = s.settings.adjustment_times.len();
+            let (time, bright) = match idx {
+                0 => ("08:00", 85),
+                1 => ("18:00", 50),
+                _ => ("22:00", 25),
+            };
+            s.settings.adjustment_times.push(AdjustmentTimeRule {
+                time: time.into(),
+                brightness: bright,
+                enabled: true,
+                ..Default::default()
+            });
+            s.sync_scheduler_config();
+            acts.push(DeferredAction::SyncAutomationTimer);
+            changed = true;
+        }
+        SettingsHit::SleepActionWindows => {
+            s.settings.sleep_action = "ps".into();
+            changed = true;
+        }
+        SettingsHit::SleepActionDdc => {
+            s.settings.sleep_action = "ddc".into();
+            changed = true;
+        }
+        SettingsHit::TrayStyleSun => {
+            s.settings.tray_icon_style = "sun".into();
+            s.update_tray_tooltip();
+            changed = true;
+        }
+        SettingsHit::TrayStylePercent => {
+            s.settings.tray_icon_style = "percent".into();
+            s.update_tray_tooltip();
+            changed = true;
+        }
+        SettingsHit::OpenSettingsFile => {
+            s.open_settings_file();
+        }
+        SettingsHit::GenerateReport => {
+            s.start_diagnostic_report();
+            acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::ResetSettings => {
+            s.reset_confirm_pending = true;
+            s.settings_hover = SettingsHit::None;
+            acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::ConfirmResetSettings => {
+            s.reset_confirm_pending = false;
+            s.settings_save_blocked = false;
+            s.settings_hover = SettingsHit::None;
+            acts.extend(s.reset_settings());
+            changed = false;
+            acts.push(DeferredAction::RenderSettings);
+            acts.push(DeferredAction::RenderPanel);
+        }
+        SettingsHit::CancelResetSettings => {
+            s.reset_confirm_pending = false;
+            s.settings_hover = SettingsHit::None;
+            acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::DismissSettingsWarning => {
+            s.settings_load_warning = None;
+            s.settings_save_warning = None;
+            s.settings_hover = SettingsHit::None;
+            acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::MonitorRename(i) => {
+            acts.push(DeferredAction::PromptMonitorRename { index: i });
+        }
+        SettingsHit::MonitorMoveUp(i) => {
+            if i > 0 && i < s.monitors.len() {
+                s.monitors.swap(i, i - 1);
+                s.settings.display_order = update_display_order_preserving_disconnected(
+                    &s.settings.display_order,
+                    &s.monitors,
+                );
+                acts.push(DeferredAction::ResizePanelIfVisible);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorMoveDown(i) => {
+            if i + 1 < s.monitors.len() {
+                s.monitors.swap(i, i + 1);
+                s.settings.display_order = update_display_order_preserving_disconnected(
+                    &s.settings.display_order,
+                    &s.monitors,
+                );
+                acts.push(DeferredAction::ResizePanelIfVisible);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorCycleVcp(i) => {
+            if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
+                let cur = s.settings.user_vcp_overrides.get(&key).copied();
+                let next = match cur {
+                    None => Some(0x10),
+                    Some(0x10) => Some(0x13),
+                    Some(0x13) => Some(0x6B),
+                    Some(0x6B) => Some(0x12),
+                    _ => None,
+                };
+                if let Some(code) = next {
+                    s.settings.user_vcp_overrides.insert(key, code);
+                } else {
+                    s.settings.user_vcp_overrides.remove(&key);
+                }
+                s.sync_worker_config();
+                s.refresh_or_reconnect(true);
+                changed = true;
+            }
+        }
+        SettingsHit::TimeRuleCycleSun(i) => {
+            if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                r.sun_event = match r.sun_event.as_deref() {
+                    None => Some("sunrise".into()),
+                    Some("sunrise") => Some("sunset".into()),
+                    Some("sunset") => Some("goldenHour".into()),
+                    Some("goldenHour") => Some("dusk".into()),
+                    _ => None,
+                };
+                s.sync_scheduler_config();
+                changed = true;
+            }
+        }
+        SettingsHit::HotkeyBadge(i) => {
+            if let Some(hk) = s.settings.hotkeys.get(i) {
+                let already_this = s.hotkey_capture.as_ref().is_some_and(|c| c.index == i);
+                if !already_this {
+                    s.hotkey_capture = Some(HotkeyCaptureState {
+                        index: i,
+                        previous_accelerator: hk.accelerator.clone(),
+                    });
+                    s.settings_layout_cache.invalidate();
+                    acts.push(DeferredAction::SuspendHotkeys);
+                    acts.push(DeferredAction::RenderSettings);
+                }
+            }
+        }
+        SettingsHit::HotkeyToggle(i) => {
+            if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                hk.enabled = !hk.enabled;
+                acts.push(DeferredAction::ReregisterHotkeys);
+                changed = true;
+            }
+        }
+        SettingsHit::HotkeyRemove(i) => {
+            if i < s.settings.hotkeys.len() {
+                s.settings.hotkeys.remove(i);
+                if i < s.hotkey_statuses.len() {
+                    s.hotkey_statuses.remove(i);
+                }
+                acts.push(DeferredAction::ReregisterHotkeys);
+                changed = true;
+            }
+        }
+        SettingsHit::HotkeyCycleAction(i) => {
+            if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                hk.action = match hk.action.as_str() {
+                    "brightness_up" => "brightness_down".into(),
+                    "brightness_down" => "set_brightness".into(),
+                    "set_brightness" => "cycle_brightness".into(),
+                    "cycle_brightness" => "toggle_panel".into(),
+                    "toggle_panel" => "turn_off_displays".into(),
+                    _ => "brightness_up".into(),
+                };
+                acts.push(DeferredAction::ReregisterHotkeys);
+                changed = true;
+            }
+        }
+        SettingsHit::HotkeyCycleTarget(i) => {
+            let monitor_keys: Vec<String> = s.monitors.iter().map(|m| m.key.clone()).collect();
+            if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                if hotkey_action_has_target(&hk.action) {
+                    hk.target_monitor = match hk.target_monitor.as_deref() {
+                        None => monitor_keys.first().cloned(),
+                        Some(cur) => {
+                            if let Some(pos) = monitor_keys.iter().position(|k| k == cur) {
+                                monitor_keys.get(pos + 1).cloned()
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    acts.push(DeferredAction::ReregisterHotkeys);
+                    changed = true;
+                }
+            }
+        }
+        SettingsHit::HotkeyPresetMinus(i) => {
+            if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                if hotkey_action_has_preset(&hk.action) {
+                    if hk.action == "set_brightness" {
+                        hk.brightness_value = hk.brightness_value.saturating_sub(5);
+                    } else {
+                        hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, -1);
+                    }
+                    acts.push(DeferredAction::ReregisterHotkeys);
+                    changed = true;
+                }
+            }
+        }
+        SettingsHit::HotkeyPresetPlus(i) => {
+            if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                if hotkey_action_has_preset(&hk.action) {
+                    if hk.action == "set_brightness" {
+                        hk.brightness_value = (hk.brightness_value + 5).min(100);
+                    } else {
+                        hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, 1);
+                    }
+                    acts.push(DeferredAction::ReregisterHotkeys);
+                    changed = true;
+                }
+            }
+        }
+        SettingsHit::OverlayTimeoutMinus => {
+            s.settings.overlay_timeout_ms =
+                s.settings.overlay_timeout_ms.saturating_sub(500).max(500);
+            changed = true;
+        }
+        SettingsHit::OverlayTimeoutPlus => {
+            s.settings.overlay_timeout_ms = (s.settings.overlay_timeout_ms + 500).min(10_000);
+            changed = true;
+        }
+        SettingsHit::TaskbarPosCycle => {
+            s.settings.override_taskbar_position =
+                match s.settings.override_taskbar_position.as_deref() {
+                    None => Some("bottom".into()),
+                    Some("bottom") => Some("top".into()),
+                    Some("top") => Some("left".into()),
+                    Some("left") => Some("right".into()),
+                    _ => None,
+                };
+            acts.push(DeferredAction::ResizePanelIfVisible);
+            changed = true;
+        }
+        SettingsHit::SunCalcLatMinus => {
+            s.settings.suncalc_lat = (s.settings.suncalc_lat - 1.0).clamp(-90.0, 90.0);
+            s.sync_scheduler_config();
+            changed = true;
+        }
+        SettingsHit::SunCalcLatPlus => {
+            s.settings.suncalc_lat = (s.settings.suncalc_lat + 1.0).clamp(-90.0, 90.0);
+            s.sync_scheduler_config();
+            changed = true;
+        }
+        SettingsHit::SunCalcLonMinus => {
+            s.settings.suncalc_lon = (s.settings.suncalc_lon - 1.0).clamp(-180.0, 180.0);
+            s.sync_scheduler_config();
+            changed = true;
+        }
+        SettingsHit::SunCalcLonPlus => {
+            s.settings.suncalc_lon = (s.settings.suncalc_lon + 1.0).clamp(-180.0, 180.0);
+            s.sync_scheduler_config();
+            changed = true;
+        }
+        SettingsHit::TimeSpeedCycle => {
+            s.settings.adjustment_time_speed = match s.settings.adjustment_time_speed {
+                ScheduleTransitionSpeed::Instant => ScheduleTransitionSpeed::Slow,
+                ScheduleTransitionSpeed::Slow => ScheduleTransitionSpeed::Medium,
+                ScheduleTransitionSpeed::Medium => ScheduleTransitionSpeed::Fast,
+                ScheduleTransitionSpeed::Fast => ScheduleTransitionSpeed::VeryFast,
+                ScheduleTransitionSpeed::VeryFast => ScheduleTransitionSpeed::Instant,
+            };
+            s.sync_scheduler_config();
+            changed = true;
+        }
+        SettingsHit::TimeToggleAnimate => {
+            s.settings.adjustment_time_animate = !s.settings.adjustment_time_animate;
+            s.sync_scheduler_config();
+            changed = true;
+        }
+        SettingsHit::TimeToggleWakeCatchup => {
+            s.settings.check_time_at_startup_after_sleep =
+                !s.settings.check_time_at_startup_after_sleep;
+            s.sync_scheduler_config();
+            changed = true;
+        }
+        SettingsHit::TimePriorityCycle => {
+            s.settings.automation_priority = match s.settings.automation_priority {
+                AutomationPriority::LightSensorWithScheduleFallback => {
+                    AutomationPriority::ScheduleOverridesLightSensor
+                }
+                AutomationPriority::ScheduleOverridesLightSensor => {
+                    AutomationPriority::ScheduleCapsLightSensor
+                }
+                AutomationPriority::ScheduleCapsLightSensor => {
+                    AutomationPriority::LightSensorWithScheduleFallback
+                }
+            };
+            changed = true;
+        }
+        SettingsHit::HotkeyStepMinus => {
+            s.settings.hotkey_percent = s.settings.hotkey_percent.saturating_sub(1).max(1);
+            changed = true;
+        }
+        SettingsHit::HotkeyStepPlus => {
+            s.settings.hotkey_percent = (s.settings.hotkey_percent + 1).min(25);
+            changed = true;
+        }
+        SettingsHit::HotkeyAdd => {
+            s.cancel_hotkey_capture();
+            let mut next_num = s.settings.hotkeys.len() + 1;
+            while s
+                .settings
+                .hotkeys
+                .iter()
+                .any(|h| h.id == format!("hk_{next_num}"))
+            {
+                next_num += 1;
+            }
+            let new_idx = s.settings.hotkeys.len();
+            s.settings.hotkeys.push(HotkeyBinding {
+                id: format!("hk_{next_num}"),
+                name: format!("Shortcut {next_num}"),
+                accelerator: String::new(),
+                action: "toggle_panel".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            s.hotkey_statuses.push(HotkeyRegStatus::Unset);
+            s.hotkey_capture = Some(HotkeyCaptureState {
+                index: new_idx,
+                previous_accelerator: String::new(),
+            });
+            s.settings_layout_cache.invalidate();
+            let max_scroll = s.settings_layout_cached().max_scroll;
+            s.settings_scroll_y = max_scroll;
+            acts.push(DeferredAction::SuspendHotkeys);
+            acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::ToggleLightSensor => {
+            s.settings.light_sensor.enabled = !s.settings.light_sensor.enabled;
+            acts.push(DeferredAction::SyncAutomationTimer);
+            changed = true;
+        }
+        SettingsHit::SensorSourceWindows => {
+            s.settings.light_sensor.source = "windows".into();
+            changed = true;
+        }
+        SettingsHit::SensorSourceFake => {
+            s.settings.light_sensor.source = "fake".into();
+            changed = true;
+        }
+        SettingsHit::SensorMinLuxMinus => {
+            let max_lux = s.settings.light_sensor.max_lux;
+            s.settings.light_sensor.min_lux = (s.settings.light_sensor.min_lux - 25.0)
+                .max(0.0)
+                .min(max_lux);
+            changed = true;
+        }
+        SettingsHit::SensorMinLuxPlus => {
+            let max_lux = s.settings.light_sensor.max_lux;
+            s.settings.light_sensor.min_lux = (s.settings.light_sensor.min_lux + 25.0).min(max_lux);
+            changed = true;
+        }
+        SettingsHit::SensorMaxLuxMinus => {
+            let min_lux = s.settings.light_sensor.min_lux;
+            s.settings.light_sensor.max_lux = (s.settings.light_sensor.max_lux - 50.0).max(min_lux);
+            changed = true;
+        }
+        SettingsHit::SensorMaxLuxPlus => {
+            s.settings.light_sensor.max_lux =
+                (s.settings.light_sensor.max_lux + 50.0).min(10_000.0);
+            changed = true;
+        }
+        SettingsHit::SensorMinBrightMinus => {
+            s.settings.light_sensor.min_brightness =
+                s.settings.light_sensor.min_brightness.saturating_sub(5);
+            changed = true;
+        }
+        SettingsHit::SensorMinBrightPlus => {
+            let max_b = s.settings.light_sensor.max_brightness;
+            s.settings.light_sensor.min_brightness =
+                (s.settings.light_sensor.min_brightness + 5).min(max_b);
+            changed = true;
+        }
+        SettingsHit::SensorMaxBrightMinus => {
+            let min_b = s.settings.light_sensor.min_brightness;
+            s.settings.light_sensor.max_brightness = s
+                .settings
+                .light_sensor
+                .max_brightness
+                .saturating_sub(5)
+                .max(min_b);
+            changed = true;
+        }
+        SettingsHit::SensorMaxBrightPlus => {
+            s.settings.light_sensor.max_brightness =
+                (s.settings.light_sensor.max_brightness + 5).min(100);
+            changed = true;
+        }
+        SettingsHit::CheckOrApplyUpdate => {
+            s.trigger_update_action();
+            acts.push(DeferredAction::RenderSettings);
+        }
+        SettingsHit::CloseButton => {
+            s.reset_confirm_pending = false;
+            acts.push(DeferredAction::HideSettings);
+        }
+        SettingsHit::None => {}
+    }
+    if changed {
+        s.save_settings();
+        acts.push(DeferredAction::RenderSettings);
+        acts.push(DeferredAction::RenderPanel);
+    }
+    s.clamp_settings_focus_state();
+    acts
 }
 
 fn step_cycle_preset(current: &[u8], delta: isize) -> Vec<u8> {
@@ -5374,6 +6153,136 @@ enum RenameResult {
     Reset,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenameDialogStrings {
+    title: String,
+    label: String,
+    ok: String,
+    cancel: String,
+    reset: String,
+}
+
+fn build_rename_dialog_strings(catalog: &Catalog) -> RenameDialogStrings {
+    let pick = |key: &str, fallback: &str| -> String {
+        let s = catalog.t(key);
+        if !s.is_empty() && s != key {
+            s.to_string()
+        } else {
+            fallback.to_string()
+        }
+    };
+    RenameDialogStrings {
+        title: pick("SETTINGS_MONITORS_RENAME_TITLE", "Rename Display"),
+        label: pick("SETTINGS_MONITORS_ENTER_NAME", "Display name:"),
+        ok: pick("GENERIC_OK", "OK"),
+        cancel: pick("GENERIC_CANCEL", "Cancel"),
+        reset: pick("GENERIC_RESET", "Reset"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenameDialogRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenameDialogLayout {
+    client_w: i32,
+    client_h: i32,
+    font_height: i32,
+    label: RenameDialogRect,
+    edit: RenameDialogRect,
+    reset_btn: RenameDialogRect,
+    cancel_btn: RenameDialogRect,
+    ok_btn: RenameDialogRect,
+}
+
+fn compute_rename_dialog_layout(dpi: f32) -> RenameDialogLayout {
+    let scale = (dpi / 96.0).max(0.5);
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let margin = px(16.0);
+    let client_w = px(340.0);
+    let client_h = px(136.0);
+    let content_w = client_w - margin * 2;
+    let label_h = px(20.0);
+    let edit_h = px(28.0);
+    let btn_w = px(84.0);
+    let btn_h = px(30.0);
+    let btn_gap = px(8.0);
+    let label_y = px(14.0);
+    let edit_y = label_y + label_h + px(6.0);
+    let btn_y = edit_y + edit_h + px(16.0);
+    let ok_x = client_w - margin - btn_w;
+    let cancel_x = ok_x - btn_gap - btn_w;
+    RenameDialogLayout {
+        client_w,
+        client_h,
+        font_height: -px(14.0).max(10),
+        label: RenameDialogRect {
+            x: margin,
+            y: label_y,
+            w: content_w,
+            h: label_h,
+        },
+        edit: RenameDialogRect {
+            x: margin,
+            y: edit_y,
+            w: content_w,
+            h: edit_h,
+        },
+        reset_btn: RenameDialogRect {
+            x: margin,
+            y: btn_y,
+            w: btn_w,
+            h: btn_h,
+        },
+        cancel_btn: RenameDialogRect {
+            x: cancel_x,
+            y: btn_y,
+            w: btn_w,
+            h: btn_h,
+        },
+        ok_btn: RenameDialogRect {
+            x: ok_x,
+            y: btn_y,
+            w: btn_w,
+            h: btn_h,
+        },
+    }
+}
+
+struct OwnerEnableGuard(HWND);
+
+impl Drop for OwnerEnableGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = EnableWindow(self.0, true);
+            }
+        }
+    }
+}
+
+struct FontGuard(HFONT);
+
+impl Drop for FontGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+const RENAME_LABEL_ID: usize = 2000;
 const RENAME_EDIT_ID: usize = 2001;
 const RENAME_OK_ID: usize = 1;
 const RENAME_CANCEL_ID: usize = 2;
@@ -5439,7 +6348,12 @@ unsafe extern "system" fn rename_dlg_proc(
     }
 }
 
-fn prompt_rename_dialog(owner: HWND, current: &str) -> Option<RenameResult> {
+fn prompt_rename_dialog(
+    owner: HWND,
+    current: &str,
+    strings: &RenameDialogStrings,
+    is_rtl: bool,
+) -> Option<RenameResult> {
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
         let cls = w!("TwinkleTrayRs.RenameDlg");
@@ -5453,12 +6367,52 @@ fn prompt_rename_dialog(owner: HWND, current: &str) -> Option<RenameResult> {
         };
         let _ = RegisterClassExW(&wc);
 
+        let dpi = window_dpi(owner);
+        let layout = compute_rename_dialog_layout(dpi);
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let mut ex_style = WS_EX_TOPMOST;
+        if is_rtl {
+            ex_style |= WS_EX_LAYOUTRTL;
+        }
+        let mut win_rc = RECT {
+            left: 0,
+            top: 0,
+            right: layout.client_w,
+            bottom: layout.client_h,
+        };
+        let _ = AdjustWindowRectExForDpi(&mut win_rc, style, false, ex_style, dpi as u32);
+        let w = (win_rc.right - win_rc.left).max(layout.client_w);
+        let h = (win_rc.bottom - win_rc.top).max(layout.client_h);
+
         let mut owner_rect = RECT::default();
         let _ = GetWindowRect(owner, &mut owner_rect);
-        let w = 320;
-        let h = 132;
-        let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
-        let y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
+        let mut x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
+        let mut y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
+
+        let hmon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let max_x = (work.right - w).max(work.left);
+            let max_y = (work.bottom - h).max(work.top);
+            x = x.clamp(work.left, max_x);
+            y = y.clamp(work.top, max_y);
+        }
+
+        if !owner.0.is_null() {
+            let _ = EnableWindow(owner, false);
+        }
+        let owner_guard = OwnerEnableGuard(owner);
+
+        let title_w = to_wide_null(&strings.title);
+        let label_w = to_wide_null(&strings.label);
+        let initial_w = to_wide_null(current);
+        let reset_w = to_wide_null(&strings.reset);
+        let cancel_w = to_wide_null(&strings.cancel);
+        let ok_w = to_wide_null(&strings.ok);
 
         let mut dlg_state = RenameDlgState {
             edit_hwnd: HWND::default(),
@@ -5466,10 +6420,10 @@ fn prompt_rename_dialog(owner: HWND, current: &str) -> Option<RenameResult> {
             done: false,
         };
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
+            ex_style,
             cls,
-            w!("Rename Display"),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            PCWSTR(title_w.as_ptr()),
+            style,
             x,
             y,
             w,
@@ -5481,76 +6435,144 @@ fn prompt_rename_dialog(owner: HWND, current: &str) -> Option<RenameResult> {
         )
         .ok()?;
 
-        let mut initial_w: Vec<u16> = current.encode_utf16().collect();
-        initial_w.push(0);
+        let font = CreateFontW(
+            layout.font_height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Segoe UI"),
+        );
+        let font_guard = FontGuard(font);
+        let apply_font = |child: HWND| {
+            if !font.0.is_null() {
+                let _ = SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            }
+        };
+
+        let child_ex = WINDOW_EX_STYLE::default();
+        if let Ok(label_hwnd) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(label_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            layout.label.x,
+            layout.label.y,
+            layout.label.w,
+            layout.label.h,
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_LABEL_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(label_hwnd);
+        }
+
         let edit = CreateWindowExW(
-            Default::default(),
+            child_ex,
             w!("EDIT"),
             PCWSTR(initial_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER,
-            16,
-            16,
-            272,
-            26,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            layout.edit.x,
+            layout.edit.y,
+            layout.edit.w,
+            layout.edit.h,
             hwnd,
             windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_EDIT_ID as *mut _),
             hinstance,
             None,
         )
         .ok()?;
+        apply_font(edit);
         dlg_state.edit_hwnd = edit;
 
-        let _ = CreateWindowExW(
-            Default::default(),
+        if let Ok(reset_hwnd) = CreateWindowExW(
+            child_ex,
             w!("BUTTON"),
-            w!("Reset"),
-            WS_CHILD | WS_VISIBLE,
-            16,
-            56,
-            72,
-            26,
+            PCWSTR(reset_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            layout.reset_btn.x,
+            layout.reset_btn.y,
+            layout.reset_btn.w,
+            layout.reset_btn.h,
             hwnd,
             windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_RESET_ID as *mut _),
             hinstance,
             None,
-        );
-        let _ = CreateWindowExW(
-            Default::default(),
+        ) {
+            apply_font(reset_hwnd);
+        }
+        if let Ok(cancel_hwnd) = CreateWindowExW(
+            child_ex,
             w!("BUTTON"),
-            w!("Cancel"),
-            WS_CHILD | WS_VISIBLE,
-            136,
-            56,
-            72,
-            26,
+            PCWSTR(cancel_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            layout.cancel_btn.x,
+            layout.cancel_btn.y,
+            layout.cancel_btn.w,
+            layout.cancel_btn.h,
             hwnd,
             windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_CANCEL_ID as *mut _),
             hinstance,
             None,
-        );
-        let _ = CreateWindowExW(
-            Default::default(),
+        ) {
+            apply_font(cancel_hwnd);
+        }
+        if let Ok(ok_hwnd) = CreateWindowExW(
+            child_ex,
             w!("BUTTON"),
-            w!("OK"),
-            WS_CHILD | WS_VISIBLE,
-            216,
-            56,
-            72,
-            26,
+            PCWSTR(ok_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            layout.ok_btn.x,
+            layout.ok_btn.y,
+            layout.ok_btn.w,
+            layout.ok_btn.h,
             hwnd,
             windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_OK_ID as *mut _),
             hinstance,
             None,
-        );
+        ) {
+            apply_font(ok_hwnd);
+        }
 
         let _ = SetFocus(edit);
         let _ = SetForegroundWindow(hwnd);
         let mut msg = MSG::default();
-        while !dlg_state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        let mut received_quit: Option<i32> = None;
+        loop {
+            if dlg_state.done {
+                break;
+            }
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 == 0 {
+                received_quit = Some(msg.wParam.0 as i32);
+                break;
+            }
+            if ret.0 == -1 {
+                break;
+            }
+            if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
         let _ = DestroyWindow(hwnd);
+        drop(font_guard);
+        drop(owner_guard);
+        if !owner.0.is_null() {
+            let _ = SetForegroundWindow(owner);
+        }
+        if let Some(code) = received_quit {
+            PostQuitMessage(code);
+        }
         dlg_state.result
     }
 }
@@ -5680,5 +6702,57 @@ mod tests {
                 D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             ]
         );
+    }
+
+    #[test]
+    fn rename_dialog_layout_scales_without_overlap_across_dpis() {
+        for dpi in [96.0_f32, 120.0, 144.0, 192.0] {
+            let l = compute_rename_dialog_layout(dpi);
+            let scale = dpi / 96.0;
+            let min_target = (24.0 * scale).floor() as i32;
+            assert!(
+                l.font_height < 0,
+                "font_height must be negative at {dpi} DPI"
+            );
+            let rects = [l.label, l.edit, l.reset_btn, l.cancel_btn, l.ok_btn];
+            for r in rects {
+                assert!(
+                    r.x >= 0 && r.y >= 0,
+                    "rect out of top/left bounds at {dpi} DPI"
+                );
+                assert!(
+                    r.x + r.w <= l.client_w && r.y + r.h <= l.client_h,
+                    "rect exceeds client area at {dpi} DPI"
+                );
+            }
+            for interactive in [l.edit, l.reset_btn, l.cancel_btn, l.ok_btn] {
+                assert!(
+                    interactive.h >= min_target && interactive.w >= min_target,
+                    "interactive control smaller than 24 DIP at {dpi} DPI"
+                );
+            }
+            // No vertical overlap between label, edit, and button row.
+            assert!(l.label.y + l.label.h < l.edit.y);
+            assert!(l.edit.y + l.edit.h < l.reset_btn.y);
+            // No horizontal overlap between Reset, Cancel, OK.
+            assert!(l.reset_btn.x + l.reset_btn.w < l.cancel_btn.x);
+            assert!(l.cancel_btn.x + l.cancel_btn.w < l.ok_btn.x);
+        }
+    }
+
+    #[test]
+    fn rename_dialog_strings_localize_from_catalog() {
+        let en = Catalog::load("en");
+        let en_strings = build_rename_dialog_strings(&en);
+        assert!(!en_strings.title.is_empty());
+        assert!(!en_strings.label.is_empty());
+        assert_eq!(en_strings.ok, "OK");
+        assert_eq!(en_strings.cancel, "Cancel");
+        assert!(!en_strings.reset.is_empty());
+
+        let he = Catalog::load("he");
+        let he_strings = build_rename_dialog_strings(&he);
+        assert_ne!(he_strings.ok, en_strings.ok);
+        assert_ne!(he_strings.cancel, en_strings.cancel);
     }
 }

@@ -188,6 +188,9 @@ unsafe fn render_panel_inner(
             worker_status: WorkerStatus::Mock,
             expanded_features: &expanded,
             hovered: &PanelHit::None,
+            focused: &PanelHit::None,
+            keyboard_focus_visible: false,
+            tooltip_dismissed_for: None,
             active_slider: None,
             backdrop_transparent: false,
             rounded_clip: true,
@@ -256,6 +259,8 @@ unsafe fn render_settings_inner(
                 worker_status: WorkerStatus::Mock,
                 current_lux: Some(285.0),
                 hovered: SettingsHit::None,
+                focused: SettingsHit::None,
+                keyboard_focus_visible: false,
                 backdrop_transparent: false,
                 update: UpdateViewState {
                     app_version: "2026.1229.181200",
