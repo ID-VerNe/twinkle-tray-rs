@@ -37,12 +37,73 @@ pub const PANEL_WIDTH_DIP: f32 = 356.0;
 pub const OVERLAY_WIDTH_DIP: f32 = 216.0;
 pub const SETTINGS_WIDTH_DIP: f32 = 720.0;
 pub const SETTINGS_HEIGHT_DIP: f32 = 500.0;
+pub const INTRO_WIDTH_DIP: f32 = 460.0;
+pub const INTRO_HEIGHT_DIP: f32 = 396.0;
 pub const MIN_SETTINGS_WIDTH_DIP: f32 = 560.0;
 pub const MIN_SETTINGS_HEIGHT_DIP: f32 = 400.0;
 pub const SETTINGS_SIDEBAR_WIDTH_DIP: f32 = 188.0;
 pub const MIN_TARGET_SIZE_DIP: f32 = 24.0;
 pub const TOGGLE_WIDTH_DIP: f32 = 44.0;
 pub const TOGGLE_HEIGHT_DIP: f32 = 24.0;
+
+pub const GITHUB_REPO_URL: &str = "https://github.com/ID-VerNe/twinkle-tray-rs";
+pub const TROUBLESHOOTING_GUIDE_URL: &str =
+    "https://github.com/ID-VerNe/twinkle-tray-rs#ddcci-troubleshooting";
+
+/// Computes the First-Run Intro window DIP dimensions scaled smoothly for `TextScaleFactor`.
+pub fn intro_dimensions(text_scale: f32) -> (f32, f32) {
+    let ts = text_scale.clamp(1.0, 2.25);
+    let w = (INTRO_WIDTH_DIP * (1.0 + (ts - 1.0) * 0.25))
+        .round()
+        .min(620.0);
+    let h = (INTRO_HEIGHT_DIP * (1.0 + (ts - 1.0) * 0.35))
+        .round()
+        .min(580.0);
+    (w, h)
+}
+
+/// Reason why no controllable monitor rows are shown in the Brightness Panel or Monitors tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyDisplayReason {
+    /// Windows reported zero physical displays.
+    NoDisplays,
+    /// Displays are connected, but none support DDC/CI, WMI, HDR SDR, or Gamma control.
+    NoCompatibleDisplays,
+    /// Controllable displays exist, but all are currently hidden by user settings or closed lid.
+    AllDisplaysHidden,
+}
+
+/// Classifies whether the Brightness Panel should show an empty state and why.
+pub fn classify_panel_empty_state(
+    all_monitors: &[MonitorInfo],
+    visible_indices: &[usize],
+    settings: &AppSettings,
+) -> Option<EmptyDisplayReason> {
+    if all_monitors.is_empty() {
+        return Some(EmptyDisplayReason::NoDisplays);
+    }
+    if all_monitors.iter().all(|m| is_monitor_locked(m, settings)) {
+        return Some(EmptyDisplayReason::NoCompatibleDisplays);
+    }
+    if visible_indices.is_empty() {
+        return Some(EmptyDisplayReason::AllDisplaysHidden);
+    }
+    None
+}
+
+/// Classifies whether the Settings → Monitors tab should display an empty or DDC/CI guidance card.
+pub fn classify_monitors_tab_empty_state(
+    all_monitors: &[MonitorInfo],
+    settings: &AppSettings,
+) -> Option<EmptyDisplayReason> {
+    if all_monitors.is_empty() {
+        return Some(EmptyDisplayReason::NoDisplays);
+    }
+    if all_monitors.iter().all(|m| is_monitor_locked(m, settings)) {
+        return Some(EmptyDisplayReason::NoCompatibleDisplays);
+    }
+    None
+}
 
 /// Normalizes a locale identifier (e.g. `"zh_Hans"`) to a BCP-47 hyphen tag (`"zh-Hans"`).
 pub fn normalize_bcp47_locale(code: &str) -> String {
@@ -315,6 +376,18 @@ pub struct PanelStrings {
     pub language_system_label: Cow<'static, str>,
     pub confirm_reset_label: Cow<'static, str>,
     pub cancel_label: Cow<'static, str>,
+    // Intro window, differentiated empty states, and About links
+    pub intro_title: Cow<'static, str>,
+    pub intro_instructions: Cow<'static, str>,
+    pub intro_diagram_caption: Cow<'static, str>,
+    pub intro_open_panel_label: Cow<'static, str>,
+    pub intro_got_it_label: Cow<'static, str>,
+    pub no_compatible_displays: Cow<'static, str>,
+    pub empty_ddc_osd_hint: Cow<'static, str>,
+    pub empty_all_hidden: Cow<'static, str>,
+    pub empty_open_settings_label: Cow<'static, str>,
+    pub troubleshooting_link_label: Cow<'static, str>,
+    pub about_show_intro_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -451,6 +524,25 @@ impl Default for PanelStrings {
             language_system_label: Cow::Borrowed("System language"),
             confirm_reset_label: Cow::Borrowed("Confirm reset"),
             cancel_label: Cow::Borrowed("Cancel"),
+            intro_title: Cow::Borrowed("Hello, Twinkle Tray!"),
+            intro_instructions: Cow::Borrowed(
+                "The tray icon for Twinkle Tray is probably hidden, so you should move it to some place you can easily access it. See below for instructions.",
+            ),
+            intro_diagram_caption: Cow::Borrowed(
+                "Click ^ in the taskbar, then drag the Twinkle Tray icon onto the taskbar.",
+            ),
+            intro_open_panel_label: Cow::Borrowed("Open Brightness Panel"),
+            intro_got_it_label: Cow::Borrowed("Got it"),
+            no_compatible_displays: Cow::Borrowed(
+                "No compatible displays found. Please check that \"DDC/CI\" is enabled for your displays.",
+            ),
+            empty_ddc_osd_hint: Cow::Borrowed(
+                "Open your monitor's on-screen menu (OSD) and enable DDC/CI, then click Retry.",
+            ),
+            empty_all_hidden: Cow::Borrowed("All displays are currently hidden in Settings."),
+            empty_open_settings_label: Cow::Borrowed("Open Settings"),
+            troubleshooting_link_label: Cow::Borrowed("DDC/CI Troubleshooting Guide"),
+            about_show_intro_label: Cow::Borrowed("Show Intro Guide"),
         }
     }
 }
@@ -496,6 +588,8 @@ pub enum PanelHit {
     RefreshButton,
     SettingsButton,
     RetryButton,
+    TroubleshootingLink,
+    EmptyOpenSettings,
 }
 
 impl PanelHit {
@@ -591,6 +685,8 @@ pub enum SettingsHit {
     DismissSettingsWarning,
     GenerateReport,
     // Monitors
+    MonitorsRetry,
+    MonitorsTroubleshootingLink,
     MonitorMoveUp(usize),
     MonitorMoveDown(usize),
     MonitorRename(usize),
@@ -650,8 +746,160 @@ pub enum SettingsHit {
     SensorMaxBrightMinus,
     SensorMaxBrightPlus,
     // About / Updater
+    AboutGitHubLink,
+    AboutTroubleshootingLink,
+    AboutShowIntro,
     CheckOrApplyUpdate,
     CloseButton,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntroHit {
+    None,
+    OpenPanel,
+    Dismiss,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntroLayout {
+    pub width: f32,
+    pub height: f32,
+    pub is_rtl: bool,
+    pub header_icon_center: D2D_POINT_2F,
+    pub title_rect: D2D_RECT_F,
+    pub instructions_rect: D2D_RECT_F,
+    pub diagram_card: D2D_RECT_F,
+    pub diagram_caption_rect: D2D_RECT_F,
+    pub open_panel_btn: D2D_RECT_F,
+    pub dismiss_btn: D2D_RECT_F,
+}
+
+impl IntroLayout {
+    pub fn compute(width: f32, height: f32, text_scale: f32, is_rtl: bool) -> Self {
+        let ts = text_scale.clamp(1.0, 2.25);
+        let pad_x = 24.0;
+        let pad_top = 20.0;
+        let pad_bottom = 20.0;
+        let content_left = pad_x;
+        let content_right = (width - pad_x).max(content_left + 120.0);
+
+        let title_h = (30.0 * (1.0 + (ts - 1.0) * 0.4)).round();
+        let header_icon_center = D2D_POINT_2F {
+            x: content_left + 14.0,
+            y: pad_top + title_h * 0.5,
+        };
+        let title_rect = rect(
+            content_left + 34.0,
+            pad_top,
+            content_right,
+            pad_top + title_h,
+        );
+
+        let instr_top = title_rect.bottom + 8.0;
+        let instr_h = (58.0 * (1.0 + (ts - 1.0) * 0.5)).round();
+        let instructions_rect = rect(content_left, instr_top, content_right, instr_top + instr_h);
+
+        let btn_h = (32.0 * (1.0 + (ts - 1.0) * 0.25))
+            .round()
+            .max(MIN_TARGET_SIZE_DIP);
+        let btn_top = (height - pad_bottom - btn_h).max(instructions_rect.bottom + 90.0);
+        let btn_bottom = btn_top + btn_h;
+
+        let diagram_top = instructions_rect.bottom + 12.0;
+        let diagram_bottom = (btn_top - 16.0).max(diagram_top + 120.0);
+        let diagram_card = rect(content_left, diagram_top, content_right, diagram_bottom);
+        let caption_h = (32.0 * (1.0 + (ts - 1.0) * 0.35)).round();
+        let diagram_caption_rect = rect(
+            diagram_card.left + 12.0,
+            diagram_card.bottom - caption_h - 6.0,
+            diagram_card.right - 12.0,
+            diagram_card.bottom - 6.0,
+        );
+
+        let dismiss_w = (96.0 * (1.0 + (ts - 1.0) * 0.2)).round();
+        let open_w = (176.0 * (1.0 + (ts - 1.0) * 0.25)).round();
+        let btn_gap = 10.0;
+        let dismiss_btn = rect(
+            content_right - dismiss_w,
+            btn_top,
+            content_right,
+            btn_bottom,
+        );
+        let open_panel_btn = rect(
+            (dismiss_btn.left - btn_gap - open_w).max(content_left),
+            btn_top,
+            dismiss_btn.left - btn_gap,
+            btn_bottom,
+        );
+
+        let (
+            header_icon_center,
+            title_rect,
+            instructions_rect,
+            diagram_card,
+            diagram_caption_rect,
+            open_panel_btn,
+            dismiss_btn,
+        ) = if is_rtl {
+            (
+                mirror_point(header_icon_center, width, true),
+                mirror_rect(title_rect, width, true),
+                mirror_rect(instructions_rect, width, true),
+                mirror_rect(diagram_card, width, true),
+                mirror_rect(diagram_caption_rect, width, true),
+                mirror_rect(open_panel_btn, width, true),
+                mirror_rect(dismiss_btn, width, true),
+            )
+        } else {
+            (
+                header_icon_center,
+                title_rect,
+                instructions_rect,
+                diagram_card,
+                diagram_caption_rect,
+                open_panel_btn,
+                dismiss_btn,
+            )
+        };
+
+        Self {
+            width,
+            height,
+            is_rtl,
+            header_icon_center,
+            title_rect,
+            instructions_rect,
+            diagram_card,
+            diagram_caption_rect,
+            open_panel_btn,
+            dismiss_btn,
+        }
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32) -> IntroHit {
+        if hit_rect(self.dismiss_btn, x, y) {
+            return IntroHit::Dismiss;
+        }
+        if hit_rect(self.open_panel_btn, x, y) {
+            return IntroHit::OpenPanel;
+        }
+        IntroHit::None
+    }
+
+    pub fn focus_order(&self) -> Vec<(IntroHit, D2D_RECT_F)> {
+        vec![
+            (IntroHit::OpenPanel, self.open_panel_btn),
+            (IntroHit::Dismiss, self.dismiss_btn),
+        ]
+    }
+}
+
+pub struct IntroRenderState<'a> {
+    pub strings: &'a PanelStrings,
+    pub hovered: IntroHit,
+    pub focused: IntroHit,
+    pub show_focus_ring: bool,
+    pub backdrop_transparent: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -734,7 +982,10 @@ pub struct PanelLayout {
     pub banner_reenable_rect: Option<D2D_RECT_F>,
     pub banner_dismiss_rect: Option<D2D_RECT_F>,
     pub rows: Vec<MonitorRowLayout>,
+    pub empty_reason: Option<EmptyDisplayReason>,
     pub empty_retry_rect: Option<D2D_RECT_F>,
+    pub empty_troubleshoot_rect: Option<D2D_RECT_F>,
+    pub empty_settings_rect: Option<D2D_RECT_F>,
     pub footer_rect: D2D_RECT_F,
     pub power_btn: D2D_RECT_F,
     pub link_btn: D2D_RECT_F,
@@ -895,8 +1146,75 @@ impl PanelLayout {
             MONITOR_GAP
         };
 
-        if visible_indices.is_empty() {
-            y += 96.0;
+        let empty_reason = classify_panel_empty_state(monitors, visible_indices, settings);
+        let mut empty_retry_rect = None;
+        let mut empty_troubleshoot_rect = None;
+        let mut empty_settings_rect = None;
+
+        if let Some(reason) = empty_reason {
+            let empty_base = banner_rect
+                .map(|b| b.bottom + 10.0)
+                .unwrap_or(PANEL_PAD_TOP);
+            let row_scale = 1.0 + (ts - 1.0) * 0.4;
+            let btn_h = (30.0 * (1.0 + (ts - 1.0) * 0.25))
+                .round()
+                .max(MIN_TARGET_SIZE_DIP);
+            match reason {
+                EmptyDisplayReason::NoDisplays => {
+                    let msg_bottom = empty_base + (74.0 * row_scale).round();
+                    let btn_top = msg_bottom + 8.0;
+                    empty_retry_rect = Some(rect(
+                        width * 0.5 - 52.0,
+                        btn_top,
+                        width * 0.5 + 52.0,
+                        btn_top + btn_h,
+                    ));
+                    y = btn_top + btn_h + 10.0;
+                }
+                EmptyDisplayReason::NoCompatibleDisplays => {
+                    let hint_bottom = empty_base + (122.0 * row_scale).round();
+                    let btn_top = hint_bottom + 8.0;
+                    empty_retry_rect = Some(rect(
+                        width * 0.5 - 52.0,
+                        btn_top,
+                        width * 0.5 + 52.0,
+                        btn_top + btn_h,
+                    ));
+                    let link_top = btn_top + btn_h + 6.0;
+                    let link_h = (26.0 * (1.0 + (ts - 1.0) * 0.25))
+                        .round()
+                        .max(MIN_TARGET_SIZE_DIP);
+                    empty_troubleshoot_rect = Some(rect(
+                        content_left,
+                        link_top,
+                        content_right,
+                        link_top + link_h,
+                    ));
+                    y = link_top + link_h + 6.0;
+                }
+                EmptyDisplayReason::AllDisplaysHidden => {
+                    let msg_bottom = empty_base + (70.0 * row_scale).round();
+                    let btn_top = msg_bottom + 8.0;
+                    let settings_w = (128.0 * (1.0 + (ts - 1.0) * 0.2)).round();
+                    let retry_w = (82.0 * (1.0 + (ts - 1.0) * 0.2)).round();
+                    let gap = 8.0;
+                    let total_w = settings_w + gap + retry_w;
+                    let start_x = ((width - total_w) * 0.5).max(content_left);
+                    empty_settings_rect = Some(rect(
+                        start_x,
+                        btn_top,
+                        start_x + settings_w,
+                        btn_top + btn_h,
+                    ));
+                    empty_retry_rect = Some(rect(
+                        start_x + settings_w + gap,
+                        btn_top,
+                        start_x + settings_w + gap + retry_w,
+                        btn_top + btn_h,
+                    ));
+                    y = btn_top + btn_h + 10.0;
+                }
+            }
         } else {
             for (idx, &mon_idx) in visible_indices.iter().enumerate() {
                 let Some(m) = monitors.get(mon_idx) else {
@@ -1160,20 +1478,6 @@ impl PanelLayout {
             }
         }
 
-        let empty_retry_rect = if monitors.is_empty() {
-            let empty_base = banner_rect
-                .map(|b| b.bottom + 10.0)
-                .unwrap_or(PANEL_PAD_TOP);
-            Some(rect(
-                width * 0.5 - 48.0,
-                empty_base + 58.0,
-                width * 0.5 + 48.0,
-                empty_base + 88.0,
-            ))
-        } else {
-            None
-        };
-
         let unclamped_content_h = y + if compact { 8.0 } else { PANEL_PAD_BOTTOM };
         let unclamped_total_h = unclamped_content_h + FOOTER_HEIGHT_DIP;
         let total_height = match max_height {
@@ -1190,6 +1494,9 @@ impl PanelLayout {
             banner_retry_rect = banner_retry_rect.map(|r| offset_rect_y(r, dy));
             banner_reenable_rect = banner_reenable_rect.map(|r| offset_rect_y(r, dy));
             banner_dismiss_rect = banner_dismiss_rect.map(|r| offset_rect_y(r, dy));
+            empty_retry_rect = empty_retry_rect.map(|r| offset_rect_y(r, dy));
+            empty_troubleshoot_rect = empty_troubleshoot_rect.map(|r| offset_rect_y(r, dy));
+            empty_settings_rect = empty_settings_rect.map(|r| offset_rect_y(r, dy));
             for row in &mut rows {
                 row.icon_center = offset_point_y(row.icon_center, dy);
                 row.name_rect = offset_rect_y(row.name_rect, dy);
@@ -1243,13 +1550,14 @@ impl PanelLayout {
             btn_top + btn_size,
         );
 
-        let mut empty_retry_rect = empty_retry_rect;
         if is_rtl {
             banner_rect = banner_rect.map(|r| mirror_rect(r, width, true));
             banner_retry_rect = banner_retry_rect.map(|r| mirror_rect(r, width, true));
             banner_reenable_rect = banner_reenable_rect.map(|r| mirror_rect(r, width, true));
             banner_dismiss_rect = banner_dismiss_rect.map(|r| mirror_rect(r, width, true));
             empty_retry_rect = empty_retry_rect.map(|r| mirror_rect(r, width, true));
+            empty_troubleshoot_rect = empty_troubleshoot_rect.map(|r| mirror_rect(r, width, true));
+            empty_settings_rect = empty_settings_rect.map(|r| mirror_rect(r, width, true));
             settings_btn = mirror_rect(settings_btn, width, true);
             refresh_btn = mirror_rect(refresh_btn, width, true);
             link_btn = mirror_rect(link_btn, width, true);
@@ -1296,7 +1604,10 @@ impl PanelLayout {
             banner_reenable_rect,
             banner_dismiss_rect,
             rows,
+            empty_reason,
             empty_retry_rect,
+            empty_troubleshoot_rect,
+            empty_settings_rect,
             footer_rect,
             power_btn,
             link_btn,
@@ -1337,9 +1648,19 @@ impl PanelLayout {
         if hit_rect(self.settings_btn, x, y) {
             return PanelHit::SettingsButton;
         }
+        if let Some(r) = self.empty_settings_rect {
+            if hit_rect(r, x, y) {
+                return PanelHit::EmptyOpenSettings;
+            }
+        }
         if let Some(r) = self.empty_retry_rect {
             if hit_rect(r, x, y) {
                 return PanelHit::RetryButton;
+            }
+        }
+        if let Some(r) = self.empty_troubleshoot_rect {
+            if hit_rect(r, x, y) {
+                return PanelHit::TroubleshootingLink;
             }
         }
         for row in &self.rows {
@@ -1427,8 +1748,14 @@ impl PanelLayout {
                 ));
             }
         }
+        if let Some(r) = self.empty_settings_rect {
+            items.push((PanelHit::EmptyOpenSettings, r));
+        }
         if let Some(r) = self.empty_retry_rect {
             items.push((PanelHit::RetryButton, r));
+        }
+        if let Some(r) = self.empty_troubleshoot_rect {
+            items.push((PanelHit::TroubleshootingLink, r));
         }
         items.push((PanelHit::FooterPowerButton, self.power_btn));
         items.push((PanelHit::LinkButton, self.link_btn));
@@ -1785,6 +2112,10 @@ pub struct SettingsLayout {
     pub reset_cancel_btn: Option<D2D_RECT_F>,
     pub generate_report_btn: Option<D2D_RECT_F>,
     // Monitors
+    pub monitors_empty_reason: Option<EmptyDisplayReason>,
+    pub monitors_empty_card: Option<D2D_RECT_F>,
+    pub monitors_retry_rect: Option<D2D_RECT_F>,
+    pub monitors_troubleshoot_rect: Option<D2D_RECT_F>,
     pub monitor_cards: Vec<MonitorCardLayout>,
     // Features
     pub toggle_feat_contrast: D2D_RECT_F,
@@ -1820,6 +2151,10 @@ pub struct SettingsLayout {
     pub sensor_max_bright_minus: D2D_RECT_F,
     pub sensor_max_bright_plus: D2D_RECT_F,
     // About / Updater
+    pub about_card_rect: D2D_RECT_F,
+    pub about_github_link: D2D_RECT_F,
+    pub about_troubleshoot_link: D2D_RECT_F,
+    pub about_show_intro_btn: D2D_RECT_F,
     pub update_btn: D2D_RECT_F,
     pub close_btn: D2D_RECT_F,
 }
@@ -1861,6 +2196,46 @@ impl SettingsLayout {
         height: f32,
         active_tab: SettingsTab,
         monitors_len: usize,
+        rules_len: usize,
+        hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
+        scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
+    ) -> Self {
+        let monitors_empty_reason = if monitors_len == 0 {
+            Some(EmptyDisplayReason::NoDisplays)
+        } else {
+            None
+        };
+        Self::compute_with_empty_reason(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            monitors_empty_reason,
+            rules_len,
+            hotkeys_len,
+            hotkey_conflicts,
+            scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+            text_scale,
+            is_rtl,
+            language_dropdown_open,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_empty_reason(
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        monitors_empty_reason: Option<EmptyDisplayReason>,
         rules_len: usize,
         hotkeys_len: usize,
         hotkey_conflicts: &[bool],
@@ -1969,10 +2344,20 @@ impl SettingsLayout {
 
         let card_h = (136.0 * row_scale).round();
         let card_gap = 10.0;
+        let monitors_empty_card_h = match monitors_empty_reason {
+            Some(EmptyDisplayReason::NoDisplays) => (104.0 * row_scale).round(),
+            Some(EmptyDisplayReason::NoCompatibleDisplays) => (144.0 * row_scale).round(),
+            _ => 0.0,
+        };
         let total_mon_h = if monitors_len == 0 {
-            80.0 * row_scale
+            monitors_empty_card_h.max(104.0 * row_scale) + 16.0
         } else {
-            monitors_len as f32 * card_h + (monitors_len - 1) as f32 * card_gap + 8.0
+            let banner_extra = if monitors_empty_card_h > 0.0 {
+                monitors_empty_card_h + card_gap
+            } else {
+                0.0
+            };
+            banner_extra + monitors_len as f32 * card_h + (monitors_len - 1) as f32 * card_gap + 8.0
         };
 
         let feat_card_step = (54.0 * row_scale).round();
@@ -2002,7 +2387,8 @@ impl SettingsLayout {
         };
 
         let total_sensor_h = (220.0 * row_scale).round() + 24.0;
-        let total_about_h = (360.0 * row_scale).round() + 24.0;
+        let about_card_h = (146.0 * row_scale).round();
+        let total_about_h = about_card_h + (260.0 * row_scale).round() + 24.0;
 
         let max_scroll = match active_tab {
             SettingsTab::General => (total_general_h - vp_h).max(0.0),
@@ -2152,6 +2538,35 @@ impl SettingsLayout {
         };
         let mut monitor_cards = Vec::with_capacity(monitors_len);
         let mut my = viewport.top + 4.0 - mon_scroll;
+        let mut monitors_empty_card = None;
+        let mut monitors_retry_rect = None;
+        let mut monitors_troubleshoot_rect = None;
+        if let Some(reason) = monitors_empty_reason {
+            let c_rect = rect(content_left, my, content_right, my + monitors_empty_card_h);
+            let btn_h = (28.0 * (1.0 + (ts - 1.0) * 0.2))
+                .round()
+                .max(MIN_TARGET_SIZE_DIP);
+            let btn_top = c_rect.bottom - btn_h - 12.0;
+            let retry_r = rect(
+                c_rect.left + 14.0,
+                btn_top,
+                c_rect.left + 14.0 + (88.0 * (1.0 + (ts - 1.0) * 0.2)).round(),
+                btn_top + btn_h,
+            );
+            monitors_empty_card = Some(c_rect);
+            monitors_retry_rect = Some(retry_r);
+            if reason == EmptyDisplayReason::NoCompatibleDisplays {
+                let link_left = retry_r.right + 12.0;
+                monitors_troubleshoot_rect = Some(rect(
+                    link_left,
+                    btn_top,
+                    (link_left + (210.0 * (1.0 + (ts - 1.0) * 0.25)).round())
+                        .min(c_rect.right - 14.0),
+                    btn_top + btn_h,
+                ));
+            }
+            my = c_rect.bottom + card_gap;
+        }
         for _ in 0..monitors_len {
             let card = rect(content_left, my, content_right, my + card_h);
             let step_y = my + 60.0;
@@ -2515,7 +2930,37 @@ impl SettingsLayout {
             0.0
         };
         let ay0 = viewport.top + 12.0 - about_scroll;
-        let upd_y = ay0 + (126.0 * row_scale).round();
+        let mut about_card_rect = rect(content_left, ay0, content_right, ay0 + about_card_h);
+        let link_h = (24.0 * (1.0 + (ts - 1.0) * 0.2))
+            .round()
+            .max(MIN_TARGET_SIZE_DIP);
+        let link_y1 = ay0 + (72.0 * row_scale).round();
+        let link_y2 = link_y1 + link_h + 2.0;
+        let intro_btn_w = (140.0 * (1.0 + (ts - 1.0) * 0.2)).round();
+        let intro_btn_h = (28.0 * (1.0 + (ts - 1.0) * 0.2))
+            .round()
+            .max(MIN_TARGET_SIZE_DIP);
+        let mut about_show_intro_btn = rect(
+            content_right - 14.0 - intro_btn_w,
+            ay0 + 12.0,
+            content_right - 14.0,
+            ay0 + 12.0 + intro_btn_h,
+        );
+        let mut about_github_link = rect(
+            content_left + 14.0,
+            link_y1,
+            (content_left + 14.0 + (260.0 * (1.0 + (ts - 1.0) * 0.25)).round())
+                .min(content_right - 14.0),
+            link_y1 + link_h,
+        );
+        let mut about_troubleshoot_link = rect(
+            content_left + 14.0,
+            link_y2,
+            (content_left + 14.0 + (260.0 * (1.0 + (ts - 1.0) * 0.25)).round())
+                .min(content_right - 14.0),
+            link_y2 + link_h,
+        );
+        let upd_y = about_card_rect.bottom + 32.0;
         let mut update_btn = rect(
             content_right - 14.0 - 148.0,
             upd_y,
@@ -2648,6 +3093,13 @@ impl SettingsLayout {
             sensor_min_bright_plus = m(sensor_min_bright_plus);
             sensor_max_bright_minus = m(sensor_max_bright_minus);
             sensor_max_bright_plus = m(sensor_max_bright_plus);
+            monitors_empty_card = monitors_empty_card.map(m);
+            monitors_retry_rect = monitors_retry_rect.map(m);
+            monitors_troubleshoot_rect = monitors_troubleshoot_rect.map(m);
+            about_card_rect = m(about_card_rect);
+            about_github_link = m(about_github_link);
+            about_troubleshoot_link = m(about_troubleshoot_link);
+            about_show_intro_btn = m(about_show_intro_btn);
             update_btn = m(update_btn);
             close_btn = m(close_btn);
         }
@@ -2691,6 +3143,10 @@ impl SettingsLayout {
             reset_confirm_btn,
             reset_cancel_btn,
             generate_report_btn,
+            monitors_empty_reason,
+            monitors_empty_card,
+            monitors_retry_rect,
+            monitors_troubleshoot_rect,
             monitor_cards,
             toggle_feat_contrast,
             toggle_feat_volume,
@@ -2721,6 +3177,10 @@ impl SettingsLayout {
             sensor_min_bright_plus,
             sensor_max_bright_minus,
             sensor_max_bright_plus,
+            about_card_rect,
+            about_github_link,
+            about_troubleshoot_link,
+            about_show_intro_btn,
             update_btn,
             close_btn,
         }
@@ -2851,6 +3311,16 @@ impl SettingsLayout {
             SettingsTab::Monitors => {
                 if !hit_rect(self.viewport, x, y) {
                     return SettingsHit::None;
+                }
+                if let Some(r) = self.monitors_retry_rect {
+                    if hit_rect(r, x, y) {
+                        return SettingsHit::MonitorsRetry;
+                    }
+                }
+                if let Some(r) = self.monitors_troubleshoot_rect {
+                    if hit_rect(r, x, y) {
+                        return SettingsHit::MonitorsTroubleshootingLink;
+                    }
                 }
                 for (i, c) in self.monitor_cards.iter().enumerate() {
                     if hit_rect(c.move_up, x, y) {
@@ -3046,6 +3516,15 @@ impl SettingsLayout {
                 if !hit_rect(self.viewport, x, y) {
                     return SettingsHit::None;
                 }
+                if hit_rect(self.about_show_intro_btn, x, y) {
+                    return SettingsHit::AboutShowIntro;
+                }
+                if hit_rect(self.about_github_link, x, y) {
+                    return SettingsHit::AboutGitHubLink;
+                }
+                if hit_rect(self.about_troubleshoot_link, x, y) {
+                    return SettingsHit::AboutTroubleshootingLink;
+                }
                 if hit_rect(self.update_btn, x, y) {
                     return SettingsHit::CheckOrApplyUpdate;
                 }
@@ -3111,6 +3590,12 @@ impl SettingsLayout {
                 }
             }
             SettingsTab::Monitors => {
+                if let Some(r) = self.monitors_retry_rect {
+                    items.push((SettingsHit::MonitorsRetry, r));
+                }
+                if let Some(r) = self.monitors_troubleshoot_rect {
+                    items.push((SettingsHit::MonitorsTroubleshootingLink, r));
+                }
                 for (i, card) in self.monitor_cards.iter().enumerate() {
                     items.push((SettingsHit::MonitorRename(i), card.rename_btn));
                     items.push((SettingsHit::MonitorMoveUp(i), card.move_up));
@@ -3211,6 +3696,12 @@ impl SettingsLayout {
                 ));
             }
             SettingsTab::About => {
+                items.push((SettingsHit::AboutShowIntro, self.about_show_intro_btn));
+                items.push((SettingsHit::AboutGitHubLink, self.about_github_link));
+                items.push((
+                    SettingsHit::AboutTroubleshootingLink,
+                    self.about_troubleshoot_link,
+                ));
                 items.push((SettingsHit::CheckOrApplyUpdate, self.update_btn));
             }
         }
@@ -3234,6 +3725,7 @@ pub struct SettingsLayoutKey {
     pub height_bits: u32,
     pub active_tab: SettingsTab,
     pub monitors_len: usize,
+    pub monitors_empty_reason: Option<EmptyDisplayReason>,
     pub rules_len: usize,
     pub hotkeys_len: usize,
     pub hotkey_conflicts_hash: u64,
@@ -3247,11 +3739,12 @@ pub struct SettingsLayoutKey {
 
 impl SettingsLayoutKey {
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_options(
+    pub fn new_with_empty_reason(
         width: f32,
         height: f32,
         active_tab: SettingsTab,
         monitors_len: usize,
+        monitors_empty_reason: Option<EmptyDisplayReason>,
         rules_len: usize,
         hotkeys_len: usize,
         hotkey_conflicts: &[bool],
@@ -3267,6 +3760,7 @@ impl SettingsLayoutKey {
             height_bits: height.to_bits(),
             active_tab,
             monitors_len,
+            monitors_empty_reason,
             rules_len,
             hotkeys_len,
             hotkey_conflicts_hash: hash_bool_slice(hotkey_conflicts),
@@ -3330,6 +3824,7 @@ impl SettingsLayoutCache {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_compute_with_options(
         &mut self,
@@ -3347,11 +3842,53 @@ impl SettingsLayoutCache {
         is_rtl: bool,
         language_dropdown_open: bool,
     ) -> &SettingsLayout {
-        let key = SettingsLayoutKey::new_with_options(
+        let monitors_empty_reason = if monitors_len == 0 {
+            Some(EmptyDisplayReason::NoDisplays)
+        } else {
+            None
+        };
+        self.get_or_compute_with_empty_reason(
             width,
             height,
             active_tab,
             monitors_len,
+            monitors_empty_reason,
+            rules_len,
+            hotkeys_len,
+            hotkey_conflicts,
+            scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+            text_scale,
+            is_rtl,
+            language_dropdown_open,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_compute_with_empty_reason(
+        &mut self,
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        monitors_empty_reason: Option<EmptyDisplayReason>,
+        rules_len: usize,
+        hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
+        scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
+    ) -> &SettingsLayout {
+        let key = SettingsLayoutKey::new_with_empty_reason(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            monitors_empty_reason,
             rules_len,
             hotkeys_len,
             hotkey_conflicts,
@@ -3364,11 +3901,12 @@ impl SettingsLayoutCache {
         );
         let hit = self.cached.as_ref().is_some_and(|(k, _)| *k == key);
         if !hit {
-            let layout = SettingsLayout::compute_with_options(
+            let layout = SettingsLayout::compute_with_empty_reason(
                 width,
                 height,
                 active_tab,
                 monitors_len,
+                monitors_empty_reason,
                 rules_len,
                 hotkeys_len,
                 hotkey_conflicts,
@@ -3407,6 +3945,7 @@ struct PanelLayoutKey {
     enable_input_switch: bool,
     enable_power: bool,
     hidden_len: usize,
+    all_locked: bool,
     has_banner: bool,
     banner_show_retry: bool,
     banner_has_quarantine: bool,
@@ -3443,6 +3982,8 @@ impl PanelLayoutKey {
             enable_input_switch: settings.enable_input_switch,
             enable_power: settings.enable_power,
             hidden_len: settings.hidden_displays.len(),
+            all_locked: !monitors.is_empty()
+                && monitors.iter().all(|m| is_monitor_locked(m, settings)),
             has_banner: banner.is_some(),
             banner_show_retry: banner.is_some_and(|b| b.show_retry),
             banner_has_quarantine: banner.is_some_and(|b| b.quarantined_monitor_id.is_some()),
@@ -4572,10 +5113,16 @@ fn draw_empty_state(
     strings: &PanelStrings,
     layout: &PanelLayout,
 ) {
+    let reason = layout
+        .empty_reason
+        .unwrap_or(EmptyDisplayReason::NoDisplays);
     let empty_base = layout
         .banner_rect
         .map(|b| b.bottom + 10.0)
-        .unwrap_or(PANEL_PAD_TOP);
+        .unwrap_or(PANEL_PAD_TOP)
+        - layout.scroll_y;
+    let ts = res.text_scale.clamp(1.0, 2.25);
+    let row_scale = 1.0 + (ts - 1.0) * 0.4;
     unsafe {
         if let Some(muted_brush) = brushes.get(rt, palette.text_muted) {
             draw_vector_icon(
@@ -4583,51 +5130,95 @@ fn draw_empty_state(
                 res,
                 D2D_POINT_2F {
                     x: layout.width * 0.5,
-                    y: empty_base + 16.0,
+                    y: empty_base + 14.0,
                 },
                 10.0,
                 IconKind::Monitor,
                 &muted_brush,
             );
         }
+
+        let primary_msg = match reason {
+            EmptyDisplayReason::NoDisplays => strings.no_monitors.as_ref(),
+            EmptyDisplayReason::NoCompatibleDisplays => strings.no_compatible_displays.as_ref(),
+            EmptyDisplayReason::AllDisplaysHidden => strings.empty_all_hidden.as_ref(),
+        };
         if let Some(text_brush) = brushes.get(rt, palette.text_secondary) {
+            let msg_h = (44.0 * row_scale).round();
             let msg_rect = rect(
                 20.0,
-                empty_base + 30.0,
+                empty_base + 28.0,
                 layout.width - 20.0,
-                empty_base + 54.0,
+                empty_base + 28.0 + msg_h,
             );
             let _ = res.fmt_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text(
-                rt,
-                res,
-                &strings.no_monitors,
-                &res.fmt_body,
-                &msg_rect,
-                &text_brush,
-            );
+            draw_text(rt, res, primary_msg, &res.fmt_body, &msg_rect, &text_brush);
             let _ = res.fmt_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
+
+        if reason == EmptyDisplayReason::NoCompatibleDisplays {
+            if let Some(muted_brush) = brushes.get(rt, palette.text_muted) {
+                let hint_top = empty_base + (74.0 * row_scale).round();
+                let hint_rect = rect(
+                    20.0,
+                    hint_top,
+                    layout.width - 20.0,
+                    hint_top + (44.0 * row_scale).round(),
+                );
+                let _ = res
+                    .fmt_caption
+                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                draw_text(
+                    rt,
+                    res,
+                    &strings.empty_ddc_osd_hint,
+                    &res.fmt_caption,
+                    &hint_rect,
+                    &muted_brush,
+                );
+                let _ = res
+                    .fmt_caption
+                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+        }
+
+        if let Some(settings_rect) = layout.empty_settings_rect {
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                settings_rect,
+                &strings.empty_open_settings_label,
+                true,
+                *hovered == PanelHit::EmptyOpenSettings,
+            );
+        }
+
         if let Some(btn_rect) = layout.empty_retry_rect {
-            let bg = if *hovered == PanelHit::RetryButton {
-                palette.button_hover
-            } else {
-                palette.button_bg
-            };
-            if let Some(b) = brushes.get(rt, bg) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: btn_rect,
-                    radiusX: 5.0,
-                    radiusY: 5.0,
-                };
-                rt.FillRoundedRectangle(&rr, &b);
-                if let Some(border) = brushes.get(rt, palette.button_border) {
-                    rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
-                }
-            }
-            if let Some(t) = brushes.get(rt, palette.text_primary) {
-                draw_text(rt, res, &strings.retry, &res.fmt_button, &btn_rect, &t);
-            }
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                btn_rect,
+                &strings.retry,
+                false,
+                *hovered == PanelHit::RetryButton,
+            );
+        }
+
+        if let Some(link_rect) = layout.empty_troubleshoot_rect {
+            draw_link_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                link_rect,
+                &strings.troubleshooting_link_label,
+                *hovered == PanelHit::TroubleshootingLink,
+                true,
+            );
         }
     }
 }
@@ -6300,19 +6891,74 @@ unsafe fn draw_tab_monitors(
         muted: muted_brush,
     } = tab_brushes;
     let s = state.strings;
-    if state.monitors.is_empty() {
+    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    if let (Some(reason), Some(card)) = (layout.monitors_empty_reason, layout.monitors_empty_card) {
+        draw_card_bg(rt, brushes, palette, card);
+        let headline = match reason {
+            EmptyDisplayReason::NoDisplays => s.no_monitors.as_ref(),
+            EmptyDisplayReason::NoCompatibleDisplays => s.no_compatible_displays.as_ref(),
+            EmptyDisplayReason::AllDisplaysHidden => s.empty_all_hidden.as_ref(),
+        };
+        let row_scale = 1.0 + (layout.text_scale - 1.0) * 0.45;
         draw_text(
             rt,
             res,
-            &s.no_monitors_settings,
-            &res.fmt_body,
-            &rect(layout.content_left, 80.0, layout.content_right, 120.0),
-            muted_brush,
+            headline,
+            &res.fmt_body_semibold,
+            &rect(
+                card.left + 14.0,
+                card.top + 10.0,
+                card.right - 14.0,
+                card.top + (52.0 * row_scale).round(),
+            ),
+            text_brush,
         );
-        return;
+        if reason == EmptyDisplayReason::NoCompatibleDisplays {
+            draw_text(
+                rt,
+                res,
+                &s.empty_ddc_osd_hint,
+                &res.fmt_caption,
+                &rect(
+                    card.left + 14.0,
+                    card.top + (52.0 * row_scale).round(),
+                    card.right - 14.0,
+                    card.top + (94.0 * row_scale).round(),
+                ),
+                sec_brush,
+            );
+        }
+        if let Some(retry_r) = layout.monitors_retry_rect {
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                retry_r,
+                &s.retry,
+                false,
+                state.hovered == SettingsHit::MonitorsRetry,
+            );
+        }
+        if let Some(link_r) = layout.monitors_troubleshoot_rect {
+            draw_link_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                link_r,
+                &s.troubleshooting_link_label,
+                state.hovered == SettingsHit::MonitorsTroubleshootingLink,
+                false,
+            );
+        }
     }
 
-    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+    if state.monitors.is_empty() {
+        rt.PopAxisAlignedClip();
+        return;
+    }
 
     for (i, card_l) in layout.monitor_cards.iter().enumerate() {
         let Some(m) = state.monitors.get(i) else {
@@ -7854,28 +8500,43 @@ unsafe fn draw_tab_about(
 
     rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    let y0 = layout.viewport.top + 12.0 - layout.scroll_y;
-    // Identity + CalVer + active storage path card
-    let about_card = rect(cl, y0, cr, y0 + 94.0);
+    let y0 = layout.about_card_rect.top;
+    // Identity + CalVer + active storage path + clickable links + Show Intro Guide button
+    let about_card = layout.about_card_rect;
     draw_card_bg(rt, brushes, palette, about_card);
+    let (about_text_l, about_text_r) = if is_rtl {
+        (layout.about_show_intro_btn.right + 12.0, cr - 14.0)
+    } else {
+        (cl + 14.0, layout.about_show_intro_btn.left - 12.0)
+    };
     draw_text(
         rt,
         res,
         &format!("Twinkle Tray RS  v{}", upd.app_version),
         &res.fmt_body_semibold,
-        &rect(cl + 14.0, y0 + 10.0, cr - 14.0, y0 + 34.0),
+        &rect(about_text_l, y0 + 10.0, about_text_r, y0 + 34.0),
         text_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        layout.about_show_intro_btn,
+        &s.about_show_intro_label,
+        false,
+        state.hovered == SettingsHit::AboutShowIntro,
     );
     draw_text(
         rt,
         res,
         &s.about_subtitle,
         &res.fmt_caption,
-        &rect(cl + 14.0, y0 + 32.0, cr - 14.0, y0 + 52.0),
+        &rect(cl + 14.0, y0 + 34.0, cr - 14.0, y0 + 54.0),
         sec_brush,
     );
     let storage_line = if upd.storage_path.is_empty() {
-        "github.com/ID-VerNe/twinkle-tray-rs".to_string()
+        format!("{}: AppData", s.storage_label)
     } else {
         format!("{}: {}", s.storage_label, upd.storage_path)
     };
@@ -7884,16 +8545,28 @@ unsafe fn draw_tab_about(
         res,
         &storage_line,
         &res.fmt_caption,
-        &rect(cl + 14.0, y0 + 50.0, cr - 14.0, y0 + 70.0),
+        &rect(cl + 14.0, y0 + 52.0, cr - 14.0, y0 + 70.0),
         muted_brush,
     );
-    draw_text(
+    draw_link_button(
         rt,
         res,
+        brushes,
+        palette,
+        layout.about_github_link,
         "github.com/ID-VerNe/twinkle-tray-rs",
-        &res.fmt_caption,
-        &rect(cl + 14.0, y0 + 68.0, cr - 14.0, y0 + 88.0),
-        muted_brush,
+        state.hovered == SettingsHit::AboutGitHubLink,
+        false,
+    );
+    draw_link_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        layout.about_troubleshoot_link,
+        &s.troubleshooting_link_label,
+        state.hovered == SettingsHit::AboutTroubleshootingLink,
+        false,
     );
 
     // Software Updates card (anchored around scrolled update_btn)
@@ -8092,6 +8765,473 @@ unsafe fn draw_card_bg(
     }
     if let Some(border) = brushes.get(rt, palette.button_border) {
         rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_link_button(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    r: D2D_RECT_F,
+    label: &str,
+    hovered: bool,
+    centered: bool,
+) {
+    unsafe {
+        if hovered {
+            if let Some(bg) = brushes.get(rt, palette.row_hover_bg) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: r,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                rt.FillRoundedRectangle(&rr, &bg);
+            }
+        }
+        let color = if hovered {
+            palette.accent_hover
+        } else {
+            palette.accent_text
+        };
+        if let Some(fg) = brushes.get(rt, color) {
+            let text_r = rect(r.left + 4.0, r.top, r.right - 4.0, r.bottom);
+            if centered {
+                let _ = res
+                    .fmt_caption
+                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                draw_text(rt, res, label, &res.fmt_caption, &text_r, &fg);
+                let _ = res
+                    .fmt_caption
+                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            } else {
+                draw_text(rt, res, label, &res.fmt_caption, &text_r, &fg);
+            }
+            // Non-color indicator: underline link text so links are identifiable without color alone.
+            let est_w = (label.chars().count() as f32 * 6.0 * res.text_scale.min(1.5))
+                .min((text_r.right - text_r.left).max(20.0));
+            let (ul_left, ul_right) = if centered {
+                let cx = (text_r.left + text_r.right) * 0.5;
+                (cx - est_w * 0.5, cx + est_w * 0.5)
+            } else if res.is_rtl {
+                (text_r.right - est_w, text_r.right)
+            } else {
+                (text_r.left, text_r.left + est_w)
+            };
+            let ul_y = (r.bottom - 3.5).max(r.top + 14.0);
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: ul_left,
+                    y: ul_y,
+                },
+                D2D_POINT_2F {
+                    x: ul_right,
+                    y: ul_y,
+                },
+                &fg,
+                if hovered { 1.3 } else { 1.0 },
+                None,
+            );
+        }
+    }
+}
+
+/// Renders the standalone First-Run Intro window with localized title/instructions,
+/// a Direct2D taskbar-pinning diagram, and keyboard-accessible action buttons.
+pub fn draw_intro(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    state: &IntroRenderState<'_>,
+    layout: &IntroLayout,
+) {
+    unsafe {
+        let clear = if state.backdrop_transparent {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        } else {
+            palette.window_bg_solid
+        };
+        rt.Clear(Some(&clear));
+
+        let bg_color = if state.backdrop_transparent {
+            palette.window_bg_backdrop
+        } else {
+            palette.window_bg_solid
+        };
+        if let Some(bg_brush) = brushes.get(rt, bg_color) {
+            rt.FillRectangle(&rect(0.0, 0.0, layout.width, layout.height), &bg_brush);
+        }
+
+        // Header sun icon + title
+        if let Some(accent_brush) = brushes.get(rt, palette.accent_fill) {
+            draw_vector_icon(
+                rt,
+                res,
+                layout.header_icon_center,
+                11.0,
+                IconKind::Sun,
+                &accent_brush,
+            );
+        }
+        if let Some(title_brush) = brushes.get(rt, palette.text_primary) {
+            draw_text(
+                rt,
+                res,
+                &state.strings.intro_title,
+                &res.fmt_section_title,
+                &layout.title_rect,
+                &title_brush,
+            );
+        }
+
+        // Instructions body
+        if let Some(body_brush) = brushes.get(rt, palette.text_secondary) {
+            draw_text(
+                rt,
+                res,
+                &state.strings.intro_instructions,
+                &res.fmt_body,
+                &layout.instructions_rect,
+                &body_brush,
+            );
+        }
+
+        // Diagram card illustrating Windows tray overflow chevron -> taskbar pinning
+        draw_card_bg(rt, brushes, palette, layout.diagram_card);
+        draw_intro_pinning_diagram(rt, res, brushes, palette, layout);
+
+        // Diagram caption
+        if let Some(muted_brush) = brushes.get(rt, palette.text_muted) {
+            let _ = res
+                .fmt_caption
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw_text(
+                rt,
+                res,
+                &state.strings.intro_diagram_caption,
+                &res.fmt_caption,
+                &layout.diagram_caption_rect,
+                &muted_brush,
+            );
+            let _ = res
+                .fmt_caption
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        // Action buttons
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.open_panel_btn,
+            &state.strings.intro_open_panel_label,
+            false,
+            state.hovered == IntroHit::OpenPanel,
+        );
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.dismiss_btn,
+            &state.strings.intro_got_it_label,
+            true,
+            state.hovered == IntroHit::Dismiss,
+        );
+
+        // Keyboard focus ring
+        if state.show_focus_ring {
+            match state.focused {
+                IntroHit::OpenPanel => {
+                    draw_focus_ring(rt, brushes, palette, layout.open_panel_btn, 5.0);
+                }
+                IntroHit::Dismiss => {
+                    draw_focus_ring(rt, brushes, palette, layout.dismiss_btn, 5.0);
+                }
+                IntroHit::None => {}
+            }
+        }
+    }
+}
+
+unsafe fn draw_intro_pinning_diagram(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    layout: &IntroLayout,
+) {
+    let card = layout.diagram_card;
+    let diag_top = card.top + 10.0;
+    let diag_bottom = (layout.diagram_caption_rect.top - 6.0).max(diag_top + 70.0);
+    let diag_left = card.left + 16.0;
+    let diag_right = card.right - 16.0;
+    let diag_w = (diag_right - diag_left).max(160.0);
+
+    // Helper to map local diagram X (0..diag_w) with RTL mirroring
+    let map_x = |lx: f32| -> f32 {
+        if layout.is_rtl {
+            diag_right - lx
+        } else {
+            diag_left + lx
+        }
+    };
+    let map_rect = |lx0: f32, y0: f32, lx1: f32, y1: f32| -> D2D_RECT_F {
+        let a = map_x(lx0);
+        let b = map_x(lx1);
+        rect(a.min(b), y0, a.max(b), y1)
+    };
+
+    // Stylized Windows taskbar strip along the bottom of the diagram area
+    let taskbar_h = 28.0;
+    let taskbar_top = diag_bottom - taskbar_h;
+    let taskbar_r = rect(diag_left, taskbar_top, diag_right, diag_bottom);
+    if let Some(tb_bg) = brushes.get(rt, palette.footer_bg_solid) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: taskbar_r,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &tb_bg,
+        );
+    }
+    if let Some(tb_border) = brushes.get(rt, palette.border_hairline) {
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: taskbar_r,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &tb_border,
+            1.0,
+            None,
+        );
+    }
+
+    // Left decorative taskbar app slots
+    if let Some(slot_b) = brushes.get(rt, palette.track_bg) {
+        for idx in 0..3 {
+            let sx = 12.0 + idx as f32 * 22.0;
+            let sr = map_rect(sx, taskbar_top + 7.0, sx + 14.0, taskbar_top + 21.0);
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: sr,
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                },
+                &slot_b,
+            );
+        }
+    }
+
+    // Right side of taskbar: overflow chevron (^), pinned sun target slot, and clock text
+    let clock_r = map_rect(
+        diag_w - 46.0,
+        taskbar_top + 4.0,
+        diag_w - 6.0,
+        diag_bottom - 4.0,
+    );
+    if let Some(muted_b) = brushes.get(rt, palette.text_muted) {
+        let _ = res
+            .fmt_caption
+            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text(rt, res, "12:00", &res.fmt_caption, &clock_r, &muted_b);
+        let _ = res
+            .fmt_caption
+            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+
+    // Pinned tray slot (destination)
+    let pinned_cx = map_x(diag_w - 62.0);
+    let pinned_cy = taskbar_top + taskbar_h * 0.5;
+    let pinned_box = map_rect(
+        diag_w - 73.0,
+        taskbar_top + 3.0,
+        diag_w - 51.0,
+        taskbar_top + 25.0,
+    );
+    if let Some(subtle_b) = brushes.get(rt, palette.accent_subtle_bg) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: pinned_box,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            },
+            &subtle_b,
+        );
+    }
+    if let Some(accent_b) = brushes.get(rt, palette.accent_fill) {
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: pinned_box,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            },
+            &accent_b,
+            1.4,
+            None,
+        );
+        draw_vector_icon(
+            rt,
+            res,
+            D2D_POINT_2F {
+                x: pinned_cx,
+                y: pinned_cy,
+            },
+            6.5,
+            IconKind::Sun,
+            &accent_b,
+        );
+    }
+
+    // Overflow chevron (^) on taskbar
+    let chevron_cx = map_x(diag_w - 92.0);
+    let chevron_cy = taskbar_top + taskbar_h * 0.5;
+    let chevron_box = map_rect(
+        diag_w - 103.0,
+        taskbar_top + 3.0,
+        diag_w - 81.0,
+        taskbar_top + 25.0,
+    );
+    if let Some(hover_b) = brushes.get(rt, palette.button_hover) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: chevron_box,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            },
+            &hover_b,
+        );
+    }
+    if let Some(fg_b) = brushes.get(rt, palette.text_primary) {
+        draw_vector_icon(
+            rt,
+            res,
+            D2D_POINT_2F {
+                x: chevron_cx,
+                y: chevron_cy,
+            },
+            6.0,
+            IconKind::ChevronUp,
+            &fg_b,
+        );
+    }
+
+    // Overflow flyout popup above the chevron
+    let flyout_w = 88.0;
+    let flyout_h = (taskbar_top - diag_top - 10.0).clamp(44.0, 58.0);
+    let flyout_lx0 = (diag_w - 134.0).max(8.0);
+    let flyout_r = map_rect(
+        flyout_lx0,
+        taskbar_top - 8.0 - flyout_h,
+        flyout_lx0 + flyout_w,
+        taskbar_top - 8.0,
+    );
+    if let Some(fly_bg) = brushes.get(rt, palette.window_bg_solid) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: flyout_r,
+                radiusX: 6.0,
+                radiusY: 6.0,
+            },
+            &fly_bg,
+        );
+    }
+    if let Some(fly_border) = brushes.get(rt, palette.button_border) {
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: flyout_r,
+                radiusX: 6.0,
+                radiusY: 6.0,
+            },
+            &fly_border,
+            1.0,
+            None,
+        );
+    }
+
+    // Small muted app icons inside the overflow flyout + highlighted Twinkle Tray sun icon
+    let tile_y = flyout_r.top + (flyout_h - 18.0) * 0.5;
+    if let Some(slot_b) = brushes.get(rt, palette.track_bg) {
+        for idx in 0..2 {
+            let tx = flyout_lx0 + 10.0 + idx as f32 * 24.0;
+            let tr = map_rect(tx, tile_y, tx + 16.0, tile_y + 18.0);
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: tr,
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                },
+                &slot_b,
+            );
+        }
+    }
+
+    let sun_lx = flyout_lx0 + 68.0;
+    let sun_cx = map_x(sun_lx);
+    let sun_cy = tile_y + 9.0;
+    let sun_tile = map_rect(sun_lx - 10.0, tile_y - 1.0, sun_lx + 10.0, tile_y + 19.0);
+    if let Some(accent_bg) = brushes.get(rt, palette.accent_fill) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: sun_tile,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            },
+            &accent_bg,
+        );
+    }
+    if let Some(on_accent) = brushes.get(rt, palette.on_accent_fg) {
+        draw_vector_icon(
+            rt,
+            res,
+            D2D_POINT_2F {
+                x: sun_cx,
+                y: sun_cy,
+            },
+            6.5,
+            IconKind::Sun,
+            &on_accent,
+        );
+    }
+
+    // Drag arrow from the sun icon inside the overflow flyout down to the pinned taskbar slot
+    if let Some(accent_b) = brushes.get(rt, palette.accent_text) {
+        let start = D2D_POINT_2F {
+            x: sun_cx,
+            y: sun_tile.bottom + 2.0,
+        };
+        let end = D2D_POINT_2F {
+            x: pinned_cx,
+            y: pinned_box.top - 2.0,
+        };
+        rt.DrawLine(start, end, &accent_b, 1.8, Some(&res.round_stroke));
+        // Arrowhead pointing to the pinned slot
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let ux = dx / len;
+        let uy = dy / len;
+        let head = 5.5;
+        let p1 = D2D_POINT_2F {
+            x: end.x - ux * head - uy * 3.5,
+            y: end.y - uy * head + ux * 3.5,
+        };
+        let p2 = D2D_POINT_2F {
+            x: end.x - ux * head + uy * 3.5,
+            y: end.y - uy * head - ux * 3.5,
+        };
+        rt.DrawLine(end, p1, &accent_b, 1.8, Some(&res.round_stroke));
+        rt.DrawLine(end, p2, &accent_b, 1.8, Some(&res.round_stroke));
     }
 }
 
@@ -9807,5 +10947,241 @@ mod tests {
         assert_eq!(normalize_bcp47_locale("pt-BR"), "pt-BR");
         assert_eq!(normalize_bcp47_locale("ar"), "ar");
         assert_eq!(normalize_bcp47_locale(""), "en-US");
+    }
+
+    #[test]
+    fn classify_empty_states_distinguishes_zero_incompatible_and_all_hidden() {
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            classify_panel_empty_state(&[], &[], &settings),
+            Some(EmptyDisplayReason::NoDisplays)
+        );
+        assert_eq!(
+            classify_monitors_tab_empty_state(&[], &settings),
+            Some(EmptyDisplayReason::NoDisplays)
+        );
+
+        let mut incompatible = MonitorInfo::mock_monitors()[0].clone();
+        incompatible.disabled = true;
+        assert_eq!(
+            classify_panel_empty_state(&[incompatible.clone()], &[0], &settings),
+            Some(EmptyDisplayReason::NoCompatibleDisplays)
+        );
+        assert_eq!(
+            classify_monitors_tab_empty_state(&[incompatible.clone()], &settings),
+            Some(EmptyDisplayReason::NoCompatibleDisplays)
+        );
+
+        // Enabling gamma fallback makes the display controllable again.
+        settings.gamma_as_main_slider.push(incompatible.key.clone());
+        assert_eq!(
+            classify_panel_empty_state(&[incompatible.clone()], &[0], &settings),
+            None
+        );
+        assert_eq!(
+            classify_monitors_tab_empty_state(&[incompatible.clone()], &settings),
+            None
+        );
+
+        // Connected displays all hidden in settings -> AllDisplaysHidden in panel.
+        let monitors = MonitorInfo::mock_monitors();
+        assert_eq!(
+            classify_panel_empty_state(&monitors, &[], &AppSettings::default()),
+            Some(EmptyDisplayReason::AllDisplaysHidden)
+        );
+        assert_eq!(
+            classify_panel_empty_state(&monitors, &[0], &AppSettings::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn intro_layout_hit_test_focus_rtl_and_min_target_size() {
+        for ts in [1.0_f32, 1.5, 2.0] {
+            let (w, h) = intro_dimensions(ts);
+            let ltr = IntroLayout::compute(w, h, ts, false);
+            let rtl = IntroLayout::compute(w, h, ts, true);
+
+            for layout in [&ltr, &rtl] {
+                assert!(
+                    (layout.open_panel_btn.bottom - layout.open_panel_btn.top)
+                        >= MIN_TARGET_SIZE_DIP
+                );
+                assert!(
+                    (layout.dismiss_btn.bottom - layout.dismiss_btn.top) >= MIN_TARGET_SIZE_DIP
+                );
+                let ox = (layout.open_panel_btn.left + layout.open_panel_btn.right) * 0.5;
+                let oy = (layout.open_panel_btn.top + layout.open_panel_btn.bottom) * 0.5;
+                assert_eq!(layout.hit_test(ox, oy), IntroHit::OpenPanel);
+
+                let dx = (layout.dismiss_btn.left + layout.dismiss_btn.right) * 0.5;
+                let dy = (layout.dismiss_btn.top + layout.dismiss_btn.bottom) * 0.5;
+                assert_eq!(layout.hit_test(dx, dy), IntroHit::Dismiss);
+
+                let order = layout.focus_order();
+                assert_eq!(order.len(), 2);
+                assert_eq!(order[0].0, IntroHit::OpenPanel);
+                assert_eq!(order[1].0, IntroHit::Dismiss);
+            }
+            // RTL mirrors dismiss button to the left side.
+            assert!(rtl.dismiss_btn.left < ltr.dismiss_btn.left);
+        }
+    }
+
+    #[test]
+    fn panel_and_settings_empty_states_and_about_links_hit_test_and_focus() {
+        let mut settings = AppSettings::default();
+        let mut incompatible = MonitorInfo::mock_monitors()[0].clone();
+        incompatible.disabled = true;
+        let monitors = vec![incompatible];
+
+        let panel_layout = PanelLayout::compute_for_indices_with_options(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &[0],
+            &HashSet::new(),
+            &settings,
+            None,
+            0.0,
+            None,
+            1.0,
+            false,
+        );
+        assert_eq!(
+            panel_layout.empty_reason,
+            Some(EmptyDisplayReason::NoCompatibleDisplays)
+        );
+        let link_r = panel_layout
+            .empty_troubleshoot_rect
+            .expect("troubleshooting link rect");
+        assert!((link_r.bottom - link_r.top) >= MIN_TARGET_SIZE_DIP);
+        assert_eq!(
+            panel_layout.hit_test(
+                (link_r.left + link_r.right) * 0.5,
+                (link_r.top + link_r.bottom) * 0.5
+            ),
+            PanelHit::TroubleshootingLink
+        );
+        assert!(panel_layout
+            .focus_order()
+            .iter()
+            .any(|(h, _)| *h == PanelHit::TroubleshootingLink));
+
+        // AllDisplaysHidden exposes EmptyOpenSettings.
+        let visible_monitors = MonitorInfo::mock_monitors();
+        settings
+            .hidden_displays
+            .extend(visible_monitors.iter().map(|m| m.key.clone()));
+        let hidden_layout = PanelLayout::compute_for_indices_with_options(
+            PANEL_WIDTH_DIP,
+            &visible_monitors,
+            &[],
+            &HashSet::new(),
+            &settings,
+            None,
+            0.0,
+            None,
+            1.0,
+            false,
+        );
+        assert_eq!(
+            hidden_layout.empty_reason,
+            Some(EmptyDisplayReason::AllDisplaysHidden)
+        );
+        let open_r = hidden_layout
+            .empty_settings_rect
+            .expect("open settings rect");
+        assert!((open_r.bottom - open_r.top) >= MIN_TARGET_SIZE_DIP);
+        assert_eq!(
+            hidden_layout.hit_test(
+                (open_r.left + open_r.right) * 0.5,
+                (open_r.top + open_r.bottom) * 0.5
+            ),
+            PanelHit::EmptyOpenSettings
+        );
+
+        // Settings Monitors tab incompatible empty state exposes Retry + Troubleshooting link.
+        let mon_layout = SettingsLayout::compute_with_empty_reason(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Monitors,
+            monitors.len(),
+            Some(EmptyDisplayReason::NoCompatibleDisplays),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+            1.0,
+            false,
+            false,
+        );
+        let retry_r = mon_layout.monitors_retry_rect.expect("monitors retry rect");
+        let mon_link_r = mon_layout
+            .monitors_troubleshoot_rect
+            .expect("monitors troubleshoot rect");
+        assert_eq!(
+            mon_layout.hit_test(
+                (retry_r.left + retry_r.right) * 0.5,
+                (retry_r.top + retry_r.bottom) * 0.5
+            ),
+            SettingsHit::MonitorsRetry
+        );
+        assert_eq!(
+            mon_layout.hit_test(
+                (mon_link_r.left + mon_link_r.right) * 0.5,
+                (mon_link_r.top + mon_link_r.bottom) * 0.5
+            ),
+            SettingsHit::MonitorsTroubleshootingLink
+        );
+
+        // Settings About tab exposes GitHub link, Troubleshooting link, and Show Intro Guide button.
+        let about_layout = SettingsLayout::compute_with_empty_reason(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::About,
+            0,
+            None,
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+            1.0,
+            false,
+            false,
+        );
+        for (rect_f, expected) in [
+            (about_layout.about_github_link, SettingsHit::AboutGitHubLink),
+            (
+                about_layout.about_troubleshoot_link,
+                SettingsHit::AboutTroubleshootingLink,
+            ),
+            (
+                about_layout.about_show_intro_btn,
+                SettingsHit::AboutShowIntro,
+            ),
+        ] {
+            assert!((rect_f.bottom - rect_f.top) >= MIN_TARGET_SIZE_DIP);
+            assert_eq!(
+                about_layout.hit_test(
+                    (rect_f.left + rect_f.right) * 0.5,
+                    (rect_f.top + rect_f.bottom) * 0.5
+                ),
+                expected
+            );
+        }
+        let about_order = about_layout.focus_order(&AppSettings::default());
+        assert!(about_order
+            .iter()
+            .any(|(h, _)| *h == SettingsHit::AboutGitHubLink));
+        assert!(about_order
+            .iter()
+            .any(|(h, _)| *h == SettingsHit::AboutTroubleshootingLink));
+        assert!(about_order
+            .iter()
+            .any(|(h, _)| *h == SettingsHit::AboutShowIntro));
     }
 }

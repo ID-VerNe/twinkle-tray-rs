@@ -37,6 +37,8 @@ pub struct CliArgs {
     pub render_preview: Option<PathBuf>,
     pub preview_tab: Option<String>,
     pub settings: bool,
+    pub first_run: bool,
+    pub intro: bool,
 }
 
 impl CliArgs {
@@ -134,6 +136,10 @@ where
             out.expand_contrast = true;
         } else if lower == "--settings" {
             out.settings = true;
+        } else if lower == "--first-run" {
+            out.first_run = true;
+        } else if lower == "--intro" {
+            out.intro = true;
         } else if let Some(val) = strip_eq_prefix(raw, "--monitornum=") {
             out.monitor_num = val.trim().parse::<u32>().ok();
         } else if let Some(val) = strip_eq_prefix(raw, "--monitorid=") {

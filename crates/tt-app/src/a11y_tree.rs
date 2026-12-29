@@ -12,23 +12,27 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::ipc::WorkerStatus;
 use crate::renderer::{
-    panel_footer_title, PanelHit, PanelLayout, PanelStrings, SettingsHit, SettingsLayout,
-    SettingsTab,
+    panel_footer_title, EmptyDisplayReason, IntroHit, IntroLayout, PanelHit, PanelLayout,
+    PanelStrings, SettingsHit, SettingsLayout, SettingsTab,
 };
 
 pub const PANEL_ROOT_ID: NodeId = NodeId(0x1000_0001);
 pub const PANEL_STATUS_ID: NodeId = NodeId(0x1000_0002);
+pub const PANEL_EMPTY_MSG_ID: NodeId = NodeId(0x1000_0003);
 pub const SETTINGS_ROOT_ID: NodeId = NodeId(0x2000_0001);
 pub const SETTINGS_TABLIST_ID: NodeId = NodeId(0x2000_0002);
 pub const SETTINGS_STATUS_ID: NodeId = NodeId(0x2000_0003);
 pub const OVERLAY_ROOT_ID: NodeId = NodeId(0x3000_0001);
 pub const OVERLAY_STATUS_ID: NodeId = NodeId(0x3000_0002);
+pub const INTRO_ROOT_ID: NodeId = NodeId(0x4000_0001);
+pub const INTRO_DESC_ID: NodeId = NodeId(0x4000_0002);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum A11yWindowKind {
     Panel,
     Settings,
     Overlay,
+    Intro,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +194,16 @@ pub fn panel_hit_node_id(hit: &PanelHit) -> NodeId {
         PanelHit::RefreshButton => fnv1a_64(0x19, &[b"footer_refresh"]),
         PanelHit::SettingsButton => fnv1a_64(0x19, &[b"footer_settings"]),
         PanelHit::RetryButton => fnv1a_64(0x19, &[b"empty_retry"]),
+        PanelHit::TroubleshootingLink => fnv1a_64(0x19, &[b"empty_troubleshoot"]),
+        PanelHit::EmptyOpenSettings => fnv1a_64(0x19, &[b"empty_open_settings"]),
+    }
+}
+
+pub fn intro_hit_node_id(hit: IntroHit) -> NodeId {
+    match hit {
+        IntroHit::None => INTRO_ROOT_ID,
+        IntroHit::OpenPanel => fnv1a_64(0x30, &[b"intro_open_panel"]),
+        IntroHit::Dismiss => fnv1a_64(0x30, &[b"intro_dismiss"]),
     }
 }
 
@@ -476,11 +490,53 @@ pub fn build_panel_tree_update(
         root_children.push(group_id);
     }
 
+    if let Some(reason) = layout.empty_reason {
+        let mut msg = Node::new(Role::Label);
+        let text = match reason {
+            EmptyDisplayReason::NoDisplays => strings.no_monitors.to_string(),
+            EmptyDisplayReason::NoCompatibleDisplays => format!(
+                "{} {}",
+                strings.no_compatible_displays, strings.empty_ddc_osd_hint
+            ),
+            EmptyDisplayReason::AllDisplaysHidden => strings.empty_all_hidden.to_string(),
+        };
+        msg.set_label(text);
+        msg.set_bounds(dip_rect_to_physical(layout.viewport, scale));
+        nodes.push((PANEL_EMPTY_MSG_ID, msg));
+        root_children.push(PANEL_EMPTY_MSG_ID);
+    }
+
+    if let Some(r) = layout.empty_settings_rect {
+        let hit = PanelHit::EmptyOpenSettings;
+        let id = panel_hit_node_id(&hit);
+        let mut n = Node::new(Role::Button);
+        n.set_label(strings.empty_open_settings_label.as_ref());
+        n.set_bounds(dip_rect_to_physical(r, scale));
+        n.add_action(Action::Click);
+        n.add_action(Action::Focus);
+        nodes.push((id, n));
+        root_children.push(id);
+        node_map.insert(id, hit);
+    }
+
     if let Some(r) = layout.empty_retry_rect {
         let hit = PanelHit::RetryButton;
         let id = panel_hit_node_id(&hit);
         let mut n = Node::new(Role::Button);
         n.set_label(strings.retry.as_ref());
+        n.set_bounds(dip_rect_to_physical(r, scale));
+        n.add_action(Action::Click);
+        n.add_action(Action::Focus);
+        nodes.push((id, n));
+        root_children.push(id);
+        node_map.insert(id, hit);
+    }
+
+    if let Some(r) = layout.empty_troubleshoot_rect {
+        let hit = PanelHit::TroubleshootingLink;
+        let id = panel_hit_node_id(&hit);
+        let mut n = Node::new(Role::Link);
+        n.set_label(strings.troubleshooting_link_label.as_ref());
         n.set_bounds(dip_rect_to_physical(r, scale));
         n.add_action(Action::Click);
         n.add_action(Action::Focus);
@@ -1216,11 +1272,114 @@ fn describe_settings_hit(
             None,
             None,
         ),
+        SettingsHit::MonitorsRetry => (Role::Button, s.retry.to_string(), None, None),
+        SettingsHit::MonitorsTroubleshootingLink => (
+            Role::Link,
+            s.troubleshooting_link_label.to_string(),
+            None,
+            None,
+        ),
+        SettingsHit::AboutGitHubLink => (
+            Role::Link,
+            "github.com/ID-VerNe/twinkle-tray-rs".to_string(),
+            None,
+            None,
+        ),
+        SettingsHit::AboutTroubleshootingLink => (
+            Role::Link,
+            s.troubleshooting_link_label.to_string(),
+            None,
+            None,
+        ),
+        SettingsHit::AboutShowIntro => (
+            Role::Button,
+            s.about_show_intro_label.to_string(),
+            None,
+            None,
+        ),
         SettingsHit::CheckOrApplyUpdate => {
             (Role::Button, s.check_updates_label.to_string(), None, None)
         }
         SettingsHit::CloseButton => (Role::Button, s.close_label.to_string(), None, None),
     }
+}
+
+pub fn build_intro_tree_update(
+    layout: &IntroLayout,
+    strings: &PanelStrings,
+    focused: IntroHit,
+    dpi: f32,
+) -> (TreeUpdate, HashMap<NodeId, IntroHit>) {
+    let scale = (dpi.max(96.0) / 96.0) as f64;
+    let mut nodes: Vec<(NodeId, Node)> = Vec::new();
+    let mut root_children: Vec<NodeId> = Vec::new();
+    let mut node_map: HashMap<NodeId, IntroHit> = HashMap::new();
+
+    {
+        let mut desc = Node::new(Role::Label);
+        desc.set_label(format!(
+            "{} {}",
+            strings.intro_instructions, strings.intro_diagram_caption
+        ));
+        desc.set_bounds(dip_rect_to_physical(layout.instructions_rect, scale));
+        nodes.push((INTRO_DESC_ID, desc));
+        root_children.push(INTRO_DESC_ID);
+    }
+
+    for (hit, r, label) in [
+        (
+            IntroHit::OpenPanel,
+            layout.open_panel_btn,
+            strings.intro_open_panel_label.as_ref(),
+        ),
+        (
+            IntroHit::Dismiss,
+            layout.dismiss_btn,
+            strings.intro_got_it_label.as_ref(),
+        ),
+    ] {
+        let id = intro_hit_node_id(hit);
+        let mut n = Node::new(Role::Button);
+        n.set_label(label);
+        n.set_bounds(dip_rect_to_physical(r, scale));
+        n.add_action(Action::Click);
+        n.add_action(Action::Focus);
+        nodes.push((id, n));
+        root_children.push(id);
+        node_map.insert(id, hit);
+    }
+
+    let mut root = Node::new(Role::Window);
+    root.set_label(strings.intro_title.as_ref());
+    root.set_bounds(dip_rect_to_physical(
+        D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: layout.width,
+            bottom: layout.height,
+        },
+        scale,
+    ));
+    root.set_children(root_children);
+    nodes.push((INTRO_ROOT_ID, root));
+
+    let focus_id = if focused != IntroHit::None {
+        let cand = intro_hit_node_id(focused);
+        if node_map.contains_key(&cand) {
+            cand
+        } else {
+            INTRO_ROOT_ID
+        }
+    } else {
+        INTRO_ROOT_ID
+    };
+
+    let update = TreeUpdate {
+        nodes,
+        tree: Some(Tree::new(INTRO_ROOT_ID)),
+        focus: focus_id,
+    };
+    (update, node_map)
 }
 
 pub fn build_overlay_tree_update(
@@ -1408,5 +1567,118 @@ mod tests {
         assert_eq!(status.role(), Role::Status);
         assert_eq!(status.live(), Some(Live::Polite));
         assert!(status.label().unwrap_or_default().contains('%'));
+    }
+
+    #[test]
+    fn intro_tree_exposes_title_description_and_action_buttons() {
+        let strings = PanelStrings::default();
+        let (w, h) = crate::renderer::intro_dimensions(1.0);
+        let layout = IntroLayout::compute(w, h, 1.0, false);
+        let (update, map) = build_intro_tree_update(&layout, &strings, IntroHit::Dismiss, 96.0);
+
+        assert_eq!(map.get(&update.focus), Some(&IntroHit::Dismiss));
+        let desc = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == INTRO_DESC_ID)
+            .map(|(_, n)| n)
+            .expect("intro description node");
+        assert_eq!(desc.role(), Role::Label);
+        assert_eq!(desc.label(), Some(strings.intro_instructions.as_ref()));
+
+        let open_id = intro_hit_node_id(IntroHit::OpenPanel);
+        let dismiss_id = intro_hit_node_id(IntroHit::Dismiss);
+        for (id, expected_label) in [
+            (open_id, strings.intro_open_panel_label.as_ref()),
+            (dismiss_id, strings.intro_got_it_label.as_ref()),
+        ] {
+            let node = update
+                .nodes
+                .iter()
+                .find(|(nid, _)| *nid == id)
+                .map(|(_, n)| n)
+                .expect("intro button node");
+            assert_eq!(node.role(), Role::Button);
+            assert_eq!(node.label(), Some(expected_label));
+        }
+    }
+
+    #[test]
+    fn panel_and_settings_expose_link_and_button_roles_for_empty_states_and_about() {
+        let settings = AppSettings::default();
+        let strings = PanelStrings::default();
+        let mut incompatible = MonitorInfo::mock_monitors()[0].clone();
+        incompatible.disabled = true;
+        let monitors = vec![incompatible];
+
+        let panel_layout = PanelLayout::compute_for_indices_with_options(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &[0],
+            &HashSet::new(),
+            &settings,
+            None,
+            0.0,
+            None,
+            1.0,
+            false,
+        );
+        let (panel_update, _) = build_panel_tree_update(
+            &panel_layout,
+            &monitors,
+            &settings,
+            WorkerStatus::Mock,
+            &PanelHit::TroubleshootingLink,
+            &strings,
+            96.0,
+        );
+        let panel_link_id = panel_hit_node_id(&PanelHit::TroubleshootingLink);
+        let panel_link = panel_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == panel_link_id)
+            .map(|(_, n)| n)
+            .expect("panel troubleshooting link");
+        assert_eq!(panel_link.role(), Role::Link);
+
+        let about_layout = SettingsLayout::compute_with_empty_reason(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::About,
+            0,
+            None,
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+            1.0,
+            false,
+            false,
+        );
+        let (about_update, _) = build_settings_tree_update(
+            &about_layout,
+            &settings,
+            &[],
+            SettingsHit::AboutGitHubLink,
+            "",
+            &strings,
+            96.0,
+        );
+        for (hit, role) in [
+            (SettingsHit::AboutGitHubLink, Role::Link),
+            (SettingsHit::AboutTroubleshootingLink, Role::Link),
+            (SettingsHit::AboutShowIntro, Role::Button),
+        ] {
+            let id = settings_hit_node_id(hit);
+            let node = about_update
+                .nodes
+                .iter()
+                .find(|(nid, _)| *nid == id)
+                .map(|(_, n)| n)
+                .expect("about node");
+            assert_eq!(node.role(), role);
+        }
     }
 }
