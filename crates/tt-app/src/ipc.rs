@@ -508,6 +508,62 @@ impl Drop for IpcClient {
     }
 }
 
+/// Background reaper that shuts down retiring worker handles off the UI thread.
+///
+/// Used by `AppState::restart_ipc` so `IpcClient::shutdown` (which may sleep up to
+/// 200 ms waiting for the old child process to exit) never stalls the Win32 message loop.
+pub struct WorkerReaper<T: Send + 'static> {
+    tx: Option<Sender<T>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> WorkerReaper<T> {
+    pub fn start(mut cleanup: impl FnMut(T) + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel::<T>();
+        let handle = thread::Builder::new()
+            .name("tt-ipc-reaper".into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    cleanup(item);
+                }
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            handle,
+        }
+    }
+
+    /// Hands `item` to the background reaper thread without blocking the caller.
+    pub fn retire(&self, item: T) {
+        if let Some(tx) = self.tx.as_ref() {
+            let _ = tx.send(item);
+        }
+    }
+
+    /// Closes the reaper channel and waits for all retired items to finish shutting down.
+    pub fn shutdown(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for WorkerReaper<T> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub type IpcReaper = WorkerReaper<IpcClient>;
+
+pub fn start_ipc_reaper() -> IpcReaper {
+    WorkerReaper::start(|client: IpcClient| {
+        client.shutdown();
+    })
+}
+
 fn spawn_worker_shared(shared: WorkerShared) {
     let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let exe_path = find_worker_exe();
@@ -1104,5 +1160,27 @@ mod tests {
             b.next_delay(t0 + Duration::from_secs(62)),
             Some(Duration::from_secs(1))
         );
+    }
+
+    #[test]
+    fn worker_reaper_retires_slow_workers_without_blocking_caller() {
+        let retired = Arc::new(AtomicU32::new(0));
+        let retired_bg = retired.clone();
+        let mut reaper = WorkerReaper::start(move |delay_ms: u64| {
+            thread::sleep(Duration::from_millis(delay_ms));
+            retired_bg.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let start = Instant::now();
+        reaper.retire(60);
+        reaper.retire(60);
+        // Caller must return immediately rather than sleeping 120 ms.
+        assert!(
+            start.elapsed() < Duration::from_millis(30),
+            "retire must be non-blocking"
+        );
+
+        reaper.shutdown();
+        assert_eq!(retired.load(Ordering::SeqCst), 2);
     }
 }

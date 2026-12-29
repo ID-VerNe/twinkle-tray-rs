@@ -1,18 +1,20 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use tt_core::{
     percent_to_sdr_nits, resolve_remap, uses_gamma_slider, AppSettings, AutomationPriority,
     BackdropMode, MonitorInfo, MonitorType, OverlayStyle, ScheduleTransitionSpeed, ThemeMode,
 };
 use windows::core::{w, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
+    D2D1CreateFactory, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES,
 };
@@ -256,6 +258,7 @@ pub struct PanelStrings {
     pub generate_report_label: Cow<'static, str>,
     pub reenable_ddc_label: Cow<'static, str>,
     pub dismiss_label: Cow<'static, str>,
+    pub hardware_rendering_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -386,6 +389,7 @@ impl Default for PanelStrings {
             generate_report_label: Cow::Borrowed("Generate Report"),
             reenable_ddc_label: Cow::Borrowed("Re-enable DDC/CI"),
             dismiss_label: Cow::Borrowed("Dismiss"),
+            hardware_rendering_label: Cow::Borrowed("Hardware acceleration (Direct2D)"),
         }
     }
 }
@@ -487,6 +491,7 @@ pub enum SettingsHit {
     TogglePercentage,
     ToggleCompactPanel,
     ToggleHideClosedLid,
+    ToggleHardwareRendering,
     ToggleMock,
     ScrollMinus,
     ScrollPlus,
@@ -664,10 +669,29 @@ impl PanelLayout {
         settings: &AppSettings,
         banner: Option<&PanelBanner>,
     ) -> Self {
+        let all_indices: Vec<usize> = (0..monitors.len()).collect();
+        Self::compute_for_indices(
+            width,
+            monitors,
+            &all_indices,
+            expanded_features,
+            settings,
+            banner,
+        )
+    }
+
+    pub fn compute_for_indices(
+        width: f32,
+        monitors: &[MonitorInfo],
+        visible_indices: &[usize],
+        expanded_features: &HashSet<String>,
+        settings: &AppSettings,
+        banner: Option<&PanelBanner>,
+    ) -> Self {
         let compact = settings.compact_panel;
         let show_percentage = settings.show_percentage;
         let mut y = if compact { 12.0 } else { PANEL_PAD_TOP };
-        let mut rows = Vec::with_capacity(monitors.len());
+        let mut rows = Vec::with_capacity(visible_indices.len());
         let content_left = PANEL_PAD_X;
         let content_right = width - PANEL_PAD_X;
 
@@ -706,10 +730,13 @@ impl PanelLayout {
             MONITOR_GAP
         };
 
-        if monitors.is_empty() {
+        if visible_indices.is_empty() {
             y += 96.0;
         } else {
-            for (idx, m) in monitors.iter().enumerate() {
+            for (idx, &mon_idx) in visible_indices.iter().enumerate() {
+                let Some(m) = monitors.get(mon_idx) else {
+                    continue;
+                };
                 if idx > 0 {
                     y += row_gap;
                 }
@@ -1173,6 +1200,7 @@ pub struct SettingsLayout {
     pub toggle_percentage: D2D_RECT_F,
     pub toggle_compact: D2D_RECT_F,
     pub toggle_hide_lid: D2D_RECT_F,
+    pub toggle_hardware_rendering: D2D_RECT_F,
     pub toggle_mock: D2D_RECT_F,
     pub scroll_minus: D2D_RECT_F,
     pub scroll_plus: D2D_RECT_F,
@@ -1306,9 +1334,9 @@ impl SettingsLayout {
 
         // General tab rows (tight clean spacing leaving room for bottom utility buttons)
         let (seg_y0, seg_step, tog_y0, tog_step, step_y) = if has_warning_banner {
-            (100.0, 28.0, 270.0, 22.0, 410.0)
+            (98.0, 26.0, 258.0, 21.0, 410.0)
         } else {
-            (68.0, 30.0, 252.0, 24.0, 404.0)
+            (64.0, 28.0, 236.0, 23.0, 404.0)
         };
         let theme_btns = make_segs3(seg_y0);
         let backdrop_btns = make_segs3(seg_y0 + seg_step);
@@ -1347,11 +1375,17 @@ impl SettingsLayout {
             content_right,
             tog_y0 + tog_step * 4.0 + toggle_h,
         );
-        let toggle_mock = rect(
+        let toggle_hardware_rendering = rect(
             toggle_left,
             tog_y0 + tog_step * 5.0,
             content_right,
             tog_y0 + tog_step * 5.0 + toggle_h,
+        );
+        let toggle_mock = rect(
+            toggle_left,
+            tog_y0 + tog_step * 6.0,
+            content_right,
+            tog_y0 + tog_step * 6.0 + toggle_h,
         );
         let scroll_minus = rect(
             content_left + 114.0,
@@ -1748,6 +1782,7 @@ impl SettingsLayout {
             toggle_percentage,
             toggle_compact,
             toggle_hide_lid,
+            toggle_hardware_rendering,
             toggle_mock,
             scroll_minus,
             scroll_plus,
@@ -1850,6 +1885,9 @@ impl SettingsLayout {
                 }
                 if hit_rect(self.toggle_hide_lid, x, y) {
                     return SettingsHit::ToggleHideClosedLid;
+                }
+                if hit_rect(self.toggle_hardware_rendering, x, y) {
+                    return SettingsHit::ToggleHardwareRendering;
                 }
                 if hit_rect(self.toggle_mock, x, y) {
                     return SettingsHit::ToggleMock;
@@ -2085,8 +2123,246 @@ impl SettingsLayout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsLayoutKey {
+    pub width_bits: u32,
+    pub height_bits: u32,
+    pub active_tab: SettingsTab,
+    pub monitors_len: usize,
+    pub rules_len: usize,
+    pub hotkeys_len: usize,
+    pub scroll_y_bits: u32,
+    pub reset_confirm_pending: bool,
+    pub has_warning_banner: bool,
+}
+
+impl SettingsLayoutKey {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        rules_len: usize,
+        hotkeys_len: usize,
+        scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+    ) -> Self {
+        Self {
+            width_bits: width.to_bits(),
+            height_bits: height.to_bits(),
+            active_tab,
+            monitors_len,
+            rules_len,
+            hotkeys_len,
+            scroll_y_bits: scroll_y.to_bits(),
+            reset_confirm_pending,
+            has_warning_banner,
+        }
+    }
+}
+
+/// Keyed cache for [`SettingsLayout`] so `WM_MOUSEMOVE` hover hit-testing and
+/// `draw_settings_window` share the same computed geometry without redundant recomputation.
+#[derive(Debug, Default)]
+pub struct SettingsLayoutCache {
+    cached: Option<(SettingsLayoutKey, SettingsLayout)>,
+    #[cfg(test)]
+    recompute_count: usize,
+}
+
+impl SettingsLayoutCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate(&mut self) {
+        self.cached = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_compute(
+        &mut self,
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        rules_len: usize,
+        hotkeys_len: usize,
+        scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+    ) -> &SettingsLayout {
+        let key = SettingsLayoutKey::new(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            rules_len,
+            hotkeys_len,
+            scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+        );
+        let hit = self.cached.as_ref().is_some_and(|(k, _)| *k == key);
+        if !hit {
+            let layout = SettingsLayout::compute(
+                width,
+                height,
+                active_tab,
+                monitors_len,
+                rules_len,
+                hotkeys_len,
+                scroll_y,
+                reset_confirm_pending,
+                has_warning_banner,
+            );
+            self.cached = Some((key, layout));
+            #[cfg(test)]
+            {
+                self.recompute_count += 1;
+            }
+        }
+        &self.cached.as_ref().expect("just populated").1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelLayoutKey {
+    width_bits: u32,
+    monitors_len: usize,
+    expanded_len: usize,
+    compact_panel: bool,
+    show_percentage: bool,
+    hide_closed_lid: bool,
+    lid_closed: bool,
+    enable_contrast: bool,
+    enable_volume: bool,
+    enable_input_switch: bool,
+    enable_power: bool,
+    hidden_len: usize,
+    has_banner: bool,
+    banner_show_retry: bool,
+    banner_has_quarantine: bool,
+}
+
+impl PanelLayoutKey {
+    fn from_inputs(
+        width: f32,
+        monitors: &[MonitorInfo],
+        expanded_features: &HashSet<String>,
+        settings: &AppSettings,
+        lid_closed: bool,
+        banner: Option<&PanelBanner>,
+    ) -> Self {
+        Self {
+            width_bits: width.to_bits(),
+            monitors_len: monitors.len(),
+            expanded_len: expanded_features.len(),
+            compact_panel: settings.compact_panel,
+            show_percentage: settings.show_percentage,
+            hide_closed_lid: settings.hide_closed_lid,
+            lid_closed,
+            enable_contrast: settings.enable_contrast,
+            enable_volume: settings.enable_volume,
+            enable_input_switch: settings.enable_input_switch,
+            enable_power: settings.enable_power,
+            hidden_len: settings.hidden_displays.len(),
+            has_banner: banner.is_some(),
+            banner_show_retry: banner.is_some_and(|b| b.show_retry),
+            banner_has_quarantine: banner.is_some_and(|b| b.quarantined_monitor_id.is_some()),
+        }
+    }
+}
+
+/// Cached [`PanelLayout`] paired with the cached visible monitor index list so
+/// `WM_MOUSEMOVE`, `WM_LBUTTONDOWN`, and `render_panel` avoid per-event `MonitorInfo`
+/// cloning and redundant layout recomputation.
+#[derive(Debug, Default)]
+pub struct PanelLayoutCache {
+    key: Option<PanelLayoutKey>,
+    dirty: bool,
+    visible_indices: Vec<usize>,
+    layout: Option<PanelLayout>,
+    #[cfg(test)]
+    recompute_count: usize,
+}
+
+impl PanelLayoutCache {
+    pub fn new() -> Self {
+        Self {
+            key: None,
+            dirty: true,
+            visible_indices: Vec::new(),
+            layout: None,
+            #[cfg(test)]
+            recompute_count: 0,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn get_or_compute(
+        &mut self,
+        width: f32,
+        monitors: &[MonitorInfo],
+        expanded_features: &HashSet<String>,
+        settings: &AppSettings,
+        lid_closed: bool,
+        banner: Option<&PanelBanner>,
+    ) -> (&[usize], &PanelLayout) {
+        let next_key = PanelLayoutKey::from_inputs(
+            width,
+            monitors,
+            expanded_features,
+            settings,
+            lid_closed,
+            banner,
+        );
+        if self.dirty || self.layout.is_none() || self.key != Some(next_key) {
+            self.visible_indices.clear();
+            for (i, m) in monitors.iter().enumerate() {
+                if settings
+                    .hidden_displays
+                    .iter()
+                    .any(|k| k == &m.key || k == &m.id)
+                {
+                    continue;
+                }
+                if settings.hide_closed_lid && lid_closed && m.is_internal {
+                    continue;
+                }
+                self.visible_indices.push(i);
+            }
+            let layout = PanelLayout::compute_for_indices(
+                width,
+                monitors,
+                &self.visible_indices,
+                expanded_features,
+                settings,
+                banner,
+            );
+            self.layout = Some(layout);
+            self.key = Some(next_key);
+            self.dirty = false;
+            #[cfg(test)]
+            {
+                self.recompute_count += 1;
+            }
+        }
+        (
+            &self.visible_indices,
+            self.layout.as_ref().expect("just populated"),
+        )
+    }
+}
+
 pub struct PanelRenderState<'a> {
     pub monitors: &'a [MonitorInfo],
+    pub visible_indices: Option<&'a [usize]>,
     pub settings: &'a AppSettings,
     pub worker_status: WorkerStatus,
     pub expanded_features: &'a HashSet<String>,
@@ -2131,17 +2407,76 @@ pub struct SettingsRenderState<'a> {
     pub current_lux: Option<f64>,
     pub hovered: SettingsHit,
     pub backdrop_transparent: bool,
-    pub scroll_y: f32,
     pub update: UpdateViewState<'a>,
     pub report_status: Option<&'a str>,
     pub settings_warning: Option<&'a str>,
-    pub reset_confirm_pending: bool,
     pub strings: &'a PanelStrings,
+}
+
+/// Per-render-target cache of `ID2D1SolidColorBrush` instances keyed by RGBA bit pattern.
+///
+/// Direct2D solid-color brushes are device-dependent and bound strictly to the render target
+/// that created them; callers must clear or drop the cache whenever its render target is
+/// dropped, recreated, or released on idle.
+#[derive(Default)]
+pub struct BrushCache {
+    brushes: HashMap<[u32; 4], ID2D1SolidColorBrush>,
+}
+
+impl BrushCache {
+    pub fn new() -> Self {
+        Self {
+            brushes: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.brushes.clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.brushes.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.brushes.is_empty()
+    }
+
+    #[inline]
+    fn color_key(color: D2D1_COLOR_F) -> [u32; 4] {
+        [
+            color.r.to_bits(),
+            color.g.to_bits(),
+            color.b.to_bits(),
+            color.a.to_bits(),
+        ]
+    }
+
+    pub fn get(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        color: D2D1_COLOR_F,
+    ) -> Option<ID2D1SolidColorBrush> {
+        let key = Self::color_key(color);
+        if let Some(existing) = self.brushes.get(&key) {
+            return Some(existing.clone());
+        }
+        let created = unsafe { rt.CreateSolidColorBrush(&color, None) }.ok()?;
+        self.brushes.insert(key, created.clone());
+        Some(created)
+    }
 }
 
 pub struct RenderResources {
     pub d2d_factory: ID2D1Factory,
     pub round_stroke: ID2D1StrokeStyle,
+    pub icon_refresh_arc: ID2D1PathGeometry,
+    pub icon_contrast_half: ID2D1PathGeometry,
+    pub icon_volume_body: ID2D1PathGeometry,
+    pub icon_power_arc: ID2D1PathGeometry,
+    utf16_buf: RefCell<Vec<u16>>,
     pub fmt_title: IDWriteTextFormat,
     pub fmt_section_title: IDWriteTextFormat,
     pub fmt_monitor_name: IDWriteTextFormat,
@@ -2155,6 +2490,72 @@ pub struct RenderResources {
     pub fmt_overlay_val: IDWriteTextFormat,
     pub fmt_overlay_val_center: IDWriteTextFormat,
     pub fmt_caption: IDWriteTextFormat,
+}
+
+unsafe fn build_unit_arc_geometry(
+    factory: &ID2D1Factory,
+    start_deg: f32,
+    sweep_deg: f32,
+    segs: usize,
+) -> windows::core::Result<ID2D1PathGeometry> {
+    let path = factory.CreatePathGeometry()?;
+    let sink = path.Open()?;
+    for i in 0..=segs {
+        let ang = (start_deg + sweep_deg * (i as f32 / segs as f32)).to_radians();
+        let pt = D2D_POINT_2F {
+            x: ang.cos(),
+            y: ang.sin(),
+        };
+        if i == 0 {
+            sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
+        } else {
+            sink.AddLine(pt);
+        }
+    }
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    sink.Close()?;
+    Ok(path)
+}
+
+unsafe fn build_unit_contrast_half_geometry(
+    factory: &ID2D1Factory,
+) -> windows::core::Result<ID2D1PathGeometry> {
+    let path = factory.CreatePathGeometry()?;
+    let sink = path.Open()?;
+    let k = 0.552_284_8f32;
+    sink.BeginFigure(D2D_POINT_2F { x: 0.0, y: -1.0 }, D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: D2D_POINT_2F { x: k, y: -1.0 },
+        point2: D2D_POINT_2F { x: 1.0, y: -k },
+        point3: D2D_POINT_2F { x: 1.0, y: 0.0 },
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: D2D_POINT_2F { x: 1.0, y: k },
+        point2: D2D_POINT_2F { x: k, y: 1.0 },
+        point3: D2D_POINT_2F { x: 0.0, y: 1.0 },
+    });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(path)
+}
+
+unsafe fn build_unit_volume_body_geometry(
+    factory: &ID2D1Factory,
+) -> windows::core::Result<ID2D1PathGeometry> {
+    let path = factory.CreatePathGeometry()?;
+    let sink = path.Open()?;
+    sink.BeginFigure(
+        D2D_POINT_2F { x: -0.78, y: -0.32 },
+        D2D1_FIGURE_BEGIN_FILLED,
+    );
+    sink.AddLine(D2D_POINT_2F { x: -0.38, y: -0.32 });
+    sink.AddLine(D2D_POINT_2F { x: 0.08, y: -0.72 });
+    sink.AddLine(D2D_POINT_2F { x: 0.08, y: 0.72 });
+    sink.AddLine(D2D_POINT_2F { x: -0.38, y: 0.32 });
+    sink.AddLine(D2D_POINT_2F { x: -0.78, y: 0.32 });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(path)
 }
 
 impl RenderResources {
@@ -2172,6 +2573,10 @@ impl RenderResources {
                 ..Default::default()
             };
             let round_stroke = d2d_factory.CreateStrokeStyle(&stroke_props, None)?;
+            let icon_refresh_arc = build_unit_arc_geometry(&d2d_factory, 25.0, 290.0, 20)?;
+            let icon_contrast_half = build_unit_contrast_half_geometry(&d2d_factory)?;
+            let icon_volume_body = build_unit_volume_body_geometry(&d2d_factory)?;
+            let icon_power_arc = build_unit_arc_geometry(&d2d_factory, -55.0, 290.0, 18)?;
 
             let fmt_title = make_text_format(
                 &dwrite_factory,
@@ -2298,6 +2703,11 @@ impl RenderResources {
             Ok(Self {
                 d2d_factory,
                 round_stroke,
+                icon_refresh_arc,
+                icon_contrast_half,
+                icon_volume_body,
+                icon_power_arc,
+                utf16_buf: RefCell::new(Vec::with_capacity(128)),
                 fmt_title,
                 fmt_section_title,
                 fmt_monitor_name,
@@ -2366,6 +2776,7 @@ fn is_monitor_locked(m: &MonitorInfo, settings: &AppSettings) -> bool {
 pub fn draw_brightness_panel(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &PanelRenderState<'_>,
     layout: &PanelLayout,
@@ -2395,9 +2806,9 @@ pub fn draw_brightness_panel(
         } else {
             palette.window_bg_solid
         };
-        let bg_brush = match rt.CreateSolidColorBrush(&bg_color, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let bg_brush = match brushes.get(rt, bg_color) {
+            Some(b) => b,
+            None => return,
         };
 
         if radius > 0.0 {
@@ -2417,7 +2828,7 @@ pub fn draw_brightness_panel(
         } else {
             palette.footer_bg_solid
         };
-        if let Ok(footer_brush) = rt.CreateSolidColorBrush(&footer_color, None) {
+        if let Some(footer_brush) = brushes.get(rt, footer_color) {
             if radius > 0.0 {
                 let footer_rr = D2D1_ROUNDED_RECT {
                     rect: layout.footer_rect,
@@ -2438,7 +2849,7 @@ pub fn draw_brightness_panel(
         }
 
         // Footer top divider
-        if let Ok(div_brush) = rt.CreateSolidColorBrush(&palette.divider, None) {
+        if let Some(div_brush) = brushes.get(rt, palette.divider) {
             rt.DrawLine(
                 D2D_POINT_2F {
                     x: 0.0,
@@ -2455,15 +2866,29 @@ pub fn draw_brightness_panel(
         }
 
         if let (Some(banner), Some(br)) = (state.banner, layout.banner_rect) {
-            draw_panel_banner(rt, res, palette, state, layout, banner, br);
+            draw_panel_banner(rt, res, brushes, palette, state, layout, banner, br);
         }
 
-        if state.monitors.is_empty() {
-            draw_empty_state(rt, res, palette, state.hovered, state.strings, layout);
+        if layout.rows.is_empty() {
+            draw_empty_state(
+                rt,
+                res,
+                brushes,
+                palette,
+                state.hovered,
+                state.strings,
+                layout,
+            );
         } else {
-            for row in &layout.rows {
-                if let Some(m) = state.monitors.iter().find(|m| m.id == row.monitor_id) {
-                    draw_monitor_row(rt, res, palette, state, row, m, layout.compact);
+            for (row_idx, row) in layout.rows.iter().enumerate() {
+                let monitor = state
+                    .visible_indices
+                    .and_then(|indices| indices.get(row_idx).copied())
+                    .and_then(|mon_idx| state.monitors.get(mon_idx))
+                    .filter(|m| m.id == row.monitor_id)
+                    .or_else(|| state.monitors.iter().find(|m| m.id == row.monitor_id));
+                if let Some(m) = monitor {
+                    draw_monitor_row(rt, res, brushes, palette, state, row, m, layout.compact);
                 }
             }
         }
@@ -2475,7 +2900,7 @@ pub fn draw_brightness_panel(
             WorkerStatus::Connecting => palette.text_muted,
             WorkerStatus::Disconnected => palette.status_err,
         };
-        if let Ok(dot_brush) = rt.CreateSolidColorBrush(&status_color, None) {
+        if let Some(dot_brush) = brushes.get(rt, status_color) {
             let dot_cy = layout.footer_rect.top + FOOTER_HEIGHT_DIP * 0.5;
             let dot = D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: 22.0, y: dot_cy },
@@ -2494,20 +2919,28 @@ pub fn draw_brightness_panel(
             }
             _ => state.strings.title.to_string(),
         };
-        if let Ok(text_brush) = rt.CreateSolidColorBrush(&palette.text_secondary, None) {
+        if let Some(text_brush) = brushes.get(rt, palette.text_secondary) {
             let title_rect = rect(
                 33.0,
                 layout.footer_rect.top,
                 layout.power_btn.left - 6.0,
                 layout.footer_rect.bottom,
             );
-            draw_text(rt, &title_label, &res.fmt_title, &title_rect, &text_brush);
+            draw_text(
+                rt,
+                res,
+                &title_label,
+                &res.fmt_title,
+                &title_rect,
+                &text_brush,
+            );
         }
 
         // Footer action buttons: Power, Link, Refresh, Settings
         draw_icon_button(
             rt,
             res,
+            brushes,
             palette,
             layout.power_btn,
             *state.hovered == PanelHit::FooterPowerButton,
@@ -2517,6 +2950,7 @@ pub fn draw_brightness_panel(
         draw_icon_button(
             rt,
             res,
+            brushes,
             palette,
             layout.link_btn,
             *state.hovered == PanelHit::LinkButton,
@@ -2526,6 +2960,7 @@ pub fn draw_brightness_panel(
         draw_icon_button(
             rt,
             res,
+            brushes,
             palette,
             layout.refresh_btn,
             *state.hovered == PanelHit::RefreshButton,
@@ -2535,6 +2970,7 @@ pub fn draw_brightness_panel(
         draw_icon_button(
             rt,
             res,
+            brushes,
             palette,
             layout.settings_btn,
             *state.hovered == PanelHit::SettingsButton,
@@ -2557,11 +2993,11 @@ pub fn draw_brightness_panel(
             _ => None,
         };
         if let Some((anchor, text)) = tooltip {
-            draw_tooltip(rt, res, palette, anchor, text, layout.width);
+            draw_tooltip(rt, res, brushes, palette, anchor, text, layout.width);
         }
 
         // Outer hairline border
-        if let Ok(border_brush) = rt.CreateSolidColorBrush(&palette.border_hairline, None) {
+        if let Some(border_brush) = brushes.get(rt, palette.border_hairline) {
             let inset = rect(0.5, 0.5, layout.width - 0.5, layout.height - 0.5);
             if radius > 0.0 {
                 let rr = D2D1_ROUNDED_RECT {
@@ -2580,6 +3016,7 @@ pub fn draw_brightness_panel(
 fn draw_tooltip(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     anchor: D2D_RECT_F,
     text: &str,
@@ -2597,22 +3034,24 @@ fn draw_tooltip(
             radiusX: 4.0,
             radiusY: 4.0,
         };
-        if let Ok(bg) = rt.CreateSolidColorBrush(&palette.tooltip_bg, None) {
+        if let Some(bg) = brushes.get(rt, palette.tooltip_bg) {
             rt.FillRoundedRectangle(&rr, &bg);
         }
-        if let Ok(border) = rt.CreateSolidColorBrush(&palette.border_hairline, None) {
+        if let Some(border) = brushes.get(rt, palette.border_hairline) {
             rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
         }
-        if let Ok(fg) = rt.CreateSolidColorBrush(&palette.text_primary, None) {
+        if let Some(fg) = brushes.get(rt, palette.text_primary) {
             let _ = res.fmt_badge.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            draw_text(rt, text, &res.fmt_badge, &tip_rect, &fg);
+            draw_text(rt, res, text, &res.fmt_badge, &tip_rect, &fg);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_panel_banner(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &PanelRenderState<'_>,
     layout: &PanelLayout,
@@ -2641,13 +3080,13 @@ fn draw_panel_banner(
             radiusX: 6.0,
             radiusY: 6.0,
         };
-        if let Ok(bg_brush) = rt.CreateSolidColorBrush(&fill, None) {
+        if let Some(bg_brush) = brushes.get(rt, fill) {
             rt.FillRoundedRectangle(&rr, &bg_brush);
         }
-        if let Ok(border_brush) = rt.CreateSolidColorBrush(&border, None) {
+        if let Some(border_brush) = brushes.get(rt, border) {
             rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
         }
-        if let Ok(text_brush) = rt.CreateSolidColorBrush(&palette.text_primary, None) {
+        if let Some(text_brush) = brushes.get(rt, palette.text_primary) {
             let msg_rect = rect(
                 br.left + 8.0,
                 br.top + 6.0,
@@ -2656,6 +3095,7 @@ fn draw_panel_banner(
             );
             draw_text(
                 rt,
+                res,
                 &banner.message,
                 &res.fmt_caption,
                 &msg_rect,
@@ -2666,6 +3106,7 @@ fn draw_panel_banner(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 r,
                 &state.strings.retry,
@@ -2677,6 +3118,7 @@ fn draw_panel_banner(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 r,
                 &state.strings.reenable_ddc_label,
@@ -2688,6 +3130,7 @@ fn draw_panel_banner(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 r,
                 &state.strings.dismiss_label,
@@ -2701,6 +3144,7 @@ fn draw_panel_banner(
 fn draw_empty_state(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     hovered: &PanelHit,
     strings: &PanelStrings,
@@ -2711,7 +3155,7 @@ fn draw_empty_state(
         .map(|b| b.bottom + 10.0)
         .unwrap_or(PANEL_PAD_TOP);
     unsafe {
-        if let Ok(muted_brush) = rt.CreateSolidColorBrush(&palette.text_muted, None) {
+        if let Some(muted_brush) = brushes.get(rt, palette.text_muted) {
             draw_vector_icon(
                 rt,
                 res,
@@ -2724,7 +3168,7 @@ fn draw_empty_state(
                 &muted_brush,
             );
         }
-        if let Ok(text_brush) = rt.CreateSolidColorBrush(&palette.text_secondary, None) {
+        if let Some(text_brush) = brushes.get(rt, palette.text_secondary) {
             let msg_rect = rect(
                 20.0,
                 empty_base + 30.0,
@@ -2734,6 +3178,7 @@ fn draw_empty_state(
             let _ = res.fmt_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             draw_text(
                 rt,
+                res,
                 &strings.no_monitors,
                 &res.fmt_body,
                 &msg_rect,
@@ -2747,27 +3192,29 @@ fn draw_empty_state(
             } else {
                 palette.button_bg
             };
-            if let Ok(b) = rt.CreateSolidColorBrush(&bg, None) {
+            if let Some(b) = brushes.get(rt, bg) {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: btn_rect,
                     radiusX: 5.0,
                     radiusY: 5.0,
                 };
                 rt.FillRoundedRectangle(&rr, &b);
-                if let Ok(border) = rt.CreateSolidColorBrush(&palette.button_border, None) {
+                if let Some(border) = brushes.get(rt, palette.button_border) {
                     rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
                 }
             }
-            if let Ok(t) = rt.CreateSolidColorBrush(&palette.text_primary, None) {
-                draw_text(rt, &strings.retry, &res.fmt_button, &btn_rect, &t);
+            if let Some(t) = brushes.get(rt, palette.text_primary) {
+                draw_text(rt, res, &strings.retry, &res.fmt_button, &btn_rect, &t);
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_monitor_row(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &PanelRenderState<'_>,
     row: &MonitorRowLayout,
@@ -2778,19 +3225,17 @@ fn draw_monitor_row(
         let locked = is_monitor_locked(monitor, state.settings);
         let alpha = if locked { 0.35 } else { 1.0 };
 
-        let text_brush =
-            match rt.CreateSolidColorBrush(&with_alpha(palette.text_primary, alpha), None) {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-        let secondary_brush =
-            match rt.CreateSolidColorBrush(&with_alpha(palette.text_secondary, alpha), None) {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-        let muted_brush = match rt.CreateSolidColorBrush(&palette.text_muted, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let text_brush = match brushes.get(rt, with_alpha(palette.text_primary, alpha)) {
+            Some(b) => b,
+            None => return,
+        };
+        let secondary_brush = match brushes.get(rt, with_alpha(palette.text_secondary, alpha)) {
+            Some(b) => b,
+            None => return,
+        };
+        let muted_brush = match brushes.get(rt, palette.text_muted) {
+            Some(b) => b,
+            None => return,
         };
 
         // Monitor icon
@@ -2805,6 +3250,7 @@ fn draw_monitor_row(
         let display_name = monitor_display_name(monitor, state.settings);
         draw_text(
             rt,
+            res,
             display_name,
             &res.fmt_monitor_name,
             &row.name_rect,
@@ -2818,7 +3264,7 @@ fn draw_monitor_row(
         } else {
             palette.badge_bg
         };
-        if let Ok(badge_bg) = rt.CreateSolidColorBrush(&badge_col, None) {
+        if let Some(badge_bg) = brushes.get(rt, badge_col) {
             let rr = D2D1_ROUNDED_RECT {
                 rect: row.badge_rect,
                 radiusX: 4.0,
@@ -2831,8 +3277,8 @@ fn draw_monitor_row(
         } else {
             palette.text_muted
         };
-        if let Ok(bfb) = rt.CreateSolidColorBrush(&badge_fg, None) {
-            draw_text(rt, badge_label, &res.fmt_badge, &row.badge_rect, &bfb);
+        if let Some(bfb) = brushes.get(rt, badge_fg) {
+            draw_text(rt, res, badge_label, &res.fmt_badge, &row.badge_rect, &bfb);
         }
 
         // Per-monitor Power / Sleep button
@@ -2843,6 +3289,7 @@ fn draw_monitor_row(
             draw_small_icon_btn(
                 rt,
                 res,
+                brushes,
                 palette,
                 power_rect,
                 ButtonState { hovered, active },
@@ -2863,6 +3310,7 @@ fn draw_monitor_row(
             draw_small_icon_btn(
                 rt,
                 res,
+                brushes,
                 palette,
                 toggle_rect,
                 ButtonState {
@@ -2891,6 +3339,7 @@ fn draw_monitor_row(
         };
         draw_fluent_slider(
             rt,
+            brushes,
             palette,
             &row.brightness_slider,
             main_value,
@@ -2906,7 +3355,7 @@ fn draw_monitor_row(
             } else {
                 &res.fmt_value
             };
-            draw_text(rt, &val_text, fmt, &row.value_rect, &text_brush);
+            draw_text(rt, res, &val_text, fmt, &row.value_rect, &text_brush);
         }
 
         // Expanded Feature Rows
@@ -2930,6 +3379,7 @@ fn draw_monitor_row(
                 .is_some_and(|(id, kind)| id == row.monitor_id && kind == SliderKind::Contrast);
             draw_fluent_slider(
                 rt,
+                brushes,
                 palette,
                 &c_slider,
                 monitor.contrast,
@@ -2940,6 +3390,7 @@ fn draw_monitor_row(
             if state.settings.show_percentage {
                 draw_text(
                     rt,
+                    res,
                     &format!("{}", monitor.contrast),
                     &res.fmt_value_small,
                     &c_val_rect,
@@ -2966,6 +3417,7 @@ fn draw_monitor_row(
             draw_small_icon_btn(
                 rt,
                 res,
+                brushes,
                 palette,
                 mute_rect,
                 ButtonState {
@@ -2984,6 +3436,7 @@ fn draw_monitor_row(
             let v_alpha = if monitor.muted { alpha * 0.45 } else { alpha };
             draw_fluent_slider(
                 rt,
+                brushes,
                 palette,
                 &v_slider,
                 monitor.volume,
@@ -2999,6 +3452,7 @@ fn draw_monitor_row(
                 };
                 draw_text(
                     rt,
+                    res,
                     &text,
                     &res.fmt_value_small,
                     &v_val_rect,
@@ -3021,6 +3475,7 @@ fn draw_monitor_row(
                 .is_some_and(|(id, kind)| id == row.monitor_id && kind == SliderKind::Sdr);
             draw_fluent_slider(
                 rt,
+                brushes,
                 palette,
                 &s_slider,
                 sdr_pct,
@@ -3031,6 +3486,7 @@ fn draw_monitor_row(
             let nits = percent_to_sdr_nits(sdr_pct).round() as u32;
             draw_text(
                 rt,
+                res,
                 &format!("{nits}n"),
                 &res.fmt_badge,
                 &s_val_rect,
@@ -3061,6 +3517,7 @@ fn draw_monitor_row(
                 draw_input_pill(
                     rt,
                     res,
+                    brushes,
                     palette,
                     pill.rect,
                     &pill.label,
@@ -3078,9 +3535,11 @@ struct ButtonState {
     active: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_small_icon_btn(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     r: D2D_RECT_F,
     btn_state: ButtonState,
@@ -3095,7 +3554,7 @@ fn draw_small_icon_btn(
             } else {
                 palette.button_hover
             };
-            if let Ok(b) = rt.CreateSolidColorBrush(&bg, None) {
+            if let Some(b) = brushes.get(rt, bg) {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: r,
                     radiusX: 4.0,
@@ -3104,7 +3563,7 @@ fn draw_small_icon_btn(
                 rt.FillRoundedRectangle(&rr, &b);
             }
         }
-        if let Ok(brush) = rt.CreateSolidColorBrush(&icon_color, None) {
+        if let Some(brush) = brushes.get(rt, icon_color) {
             let cx = (r.left + r.right) * 0.5;
             let cy = (r.top + r.bottom) * 0.5;
             draw_vector_icon(rt, res, D2D_POINT_2F { x: cx, y: cy }, 5.8, icon, &brush);
@@ -3112,9 +3571,11 @@ fn draw_small_icon_btn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_input_pill(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     r: D2D_RECT_F,
     label: &str,
@@ -3135,13 +3596,13 @@ fn draw_input_pill(
         } else {
             palette.pill_bg
         };
-        if let Ok(b) = rt.CreateSolidColorBrush(&with_alpha(bg, bg.a * alpha), None) {
+        if let Some(b) = brushes.get(rt, with_alpha(bg, bg.a * alpha)) {
             rt.FillRoundedRectangle(&rr, &b);
         }
         if !active {
-            if let Ok(border) = rt.CreateSolidColorBrush(
-                &with_alpha(palette.pill_border, palette.pill_border.a * alpha),
-                None,
+            if let Some(border) = brushes.get(
+                rt,
+                with_alpha(palette.pill_border, palette.pill_border.a * alpha),
             ) {
                 rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
             }
@@ -3165,14 +3626,16 @@ fn draw_input_pill(
         } else {
             with_alpha(palette.text_primary, alpha)
         };
-        if let Ok(tb) = rt.CreateSolidColorBrush(&fg, None) {
-            draw_text(rt, label, &res.fmt_pill, &r, &tb);
+        if let Some(tb) = brushes.get(rt, fg) {
+            draw_text(rt, res, label, &res.fmt_pill, &r, &tb);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_fluent_slider(
     rt: &ID2D1RenderTarget,
+    brushes: &mut BrushCache,
     palette: &Palette,
     slider: &SliderRect,
     value: u8,
@@ -3192,10 +3655,9 @@ fn draw_fluent_slider(
             slider.track_right,
             slider.center_y + track_half,
         );
-        if let Ok(track_brush) = rt.CreateSolidColorBrush(
-            &with_alpha(palette.track_bg, palette.track_bg.a * alpha),
-            None,
-        ) {
+        if let Some(track_brush) =
+            brushes.get(rt, with_alpha(palette.track_bg, palette.track_bg.a * alpha))
+        {
             let rr = D2D1_ROUNDED_RECT {
                 rect: track_rect,
                 radiusX: track_half,
@@ -3215,7 +3677,7 @@ fn draw_fluent_slider(
         } else {
             palette.accent_fill
         };
-        if let Ok(fill_brush) = rt.CreateSolidColorBrush(&with_alpha(fill_col, alpha), None) {
+        if let Some(fill_brush) = brushes.get(rt, with_alpha(fill_col, alpha)) {
             let rr = D2D1_ROUNDED_RECT {
                 rect: fill_rect,
                 radiusX: track_half,
@@ -3223,9 +3685,9 @@ fn draw_fluent_slider(
             };
             rt.FillRoundedRectangle(&rr, &fill_brush);
 
-            if let Ok(shadow_brush) = rt.CreateSolidColorBrush(
-                &with_alpha(palette.thumb_shadow, palette.thumb_shadow.a * alpha),
-                None,
+            if let Some(shadow_brush) = brushes.get(
+                rt,
+                with_alpha(palette.thumb_shadow, palette.thumb_shadow.a * alpha),
             ) {
                 let outer_r = if hovered { 9.5 } else { 9.0 };
                 let shadow = D2D1_ELLIPSE {
@@ -3240,9 +3702,7 @@ fn draw_fluent_slider(
             }
 
             let outer_r = 9.0;
-            if let Ok(border_brush) =
-                rt.CreateSolidColorBrush(&with_alpha(palette.thumb_border, alpha), None)
-            {
+            if let Some(border_brush) = brushes.get(rt, with_alpha(palette.thumb_border, alpha)) {
                 let outer = D2D1_ELLIPSE {
                     point: D2D_POINT_2F {
                         x: fill_x,
@@ -3274,9 +3734,11 @@ fn draw_fluent_slider(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_overlay(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     monitors: &[MonitorInfo],
     width: f32,
@@ -3299,10 +3761,10 @@ pub fn draw_overlay(
             radiusX: radius,
             radiusY: radius,
         };
-        if let Ok(bg) = rt.CreateSolidColorBrush(&palette.overlay_bg, None) {
+        if let Some(bg) = brushes.get(rt, palette.overlay_bg) {
             rt.FillRoundedRectangle(&rr, &bg);
         }
-        if let Ok(border) = rt.CreateSolidColorBrush(&palette.border_hairline, None) {
+        if let Some(border) = brushes.get(rt, palette.border_hairline) {
             let inset = D2D1_ROUNDED_RECT {
                 rect: rect(0.5, 0.5, width - 0.5, height - 0.5),
                 radiusX: radius,
@@ -3311,21 +3773,21 @@ pub fn draw_overlay(
             rt.DrawRoundedRectangle(&inset, &border, 1.0, None);
         }
 
-        let text_brush = match rt.CreateSolidColorBrush(&palette.text_primary, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let text_brush = match brushes.get(rt, palette.text_primary) {
+            Some(b) => b,
+            None => return,
         };
-        let sec_brush = match rt.CreateSolidColorBrush(&palette.text_secondary, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let sec_brush = match brushes.get(rt, palette.text_secondary) {
+            Some(b) => b,
+            None => return,
         };
-        let track_brush = match rt.CreateSolidColorBrush(&palette.track_bg, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let track_brush = match brushes.get(rt, palette.track_bg) {
+            Some(b) => b,
+            None => return,
         };
-        let fill_brush = match rt.CreateSolidColorBrush(&palette.accent_fill, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let fill_brush = match brushes.get(rt, palette.accent_fill) {
+            Some(b) => b,
+            None => return,
         };
 
         if classic {
@@ -3346,6 +3808,7 @@ pub fn draw_overlay(
 
                 draw_text(
                     rt,
+                    res,
                     &format!("{}", m.brightness),
                     &res.fmt_overlay_val_center,
                     &col.value_rect,
@@ -3394,6 +3857,7 @@ pub fn draw_overlay(
             let val_rect = rect(bar_right + 4.0, y, width - 14.0, y + 28.0);
             draw_text(
                 rt,
+                res,
                 &format!("{}", m.brightness),
                 &res.fmt_overlay_val,
                 &val_rect,
@@ -3407,23 +3871,14 @@ pub fn draw_overlay(
 pub fn draw_settings_window(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
-    width: f32,
-    height: f32,
+    layout: &SettingsLayout,
 ) {
     unsafe {
-        let layout = SettingsLayout::compute(
-            width,
-            height,
-            state.active_tab,
-            state.monitors.len(),
-            state.settings.adjustment_times.len(),
-            state.settings.hotkeys.len(),
-            state.scroll_y,
-            state.reset_confirm_pending,
-            state.settings_warning.is_some(),
-        );
+        let width = layout.width;
+        let height = layout.height;
 
         let bg_color = if state.backdrop_transparent {
             palette.window_bg_backdrop
@@ -3441,7 +3896,7 @@ pub fn draw_settings_window(
             palette.window_bg_solid
         };
         rt.Clear(Some(&clear));
-        if let Ok(bg) = rt.CreateSolidColorBrush(&bg_color, None) {
+        if let Some(bg) = brushes.get(rt, bg_color) {
             rt.FillRectangle(&rect(0.0, 0.0, width, height), &bg);
         }
 
@@ -3451,10 +3906,10 @@ pub fn draw_settings_window(
         } else {
             palette.sidebar_bg_solid
         };
-        if let Ok(sb) = rt.CreateSolidColorBrush(&sb_col, None) {
+        if let Some(sb) = brushes.get(rt, sb_col) {
             rt.FillRectangle(&layout.sidebar_rect, &sb);
         }
-        if let Ok(div) = rt.CreateSolidColorBrush(&palette.divider, None) {
+        if let Some(div) = brushes.get(rt, palette.divider) {
             rt.DrawLine(
                 D2D_POINT_2F {
                     x: layout.sidebar_rect.right + 0.5,
@@ -3470,17 +3925,17 @@ pub fn draw_settings_window(
             );
         }
 
-        let text_brush = match rt.CreateSolidColorBrush(&palette.text_primary, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let text_brush = match brushes.get(rt, palette.text_primary) {
+            Some(b) => b,
+            None => return,
         };
-        let sec_brush = match rt.CreateSolidColorBrush(&palette.text_secondary, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let sec_brush = match brushes.get(rt, palette.text_secondary) {
+            Some(b) => b,
+            None => return,
         };
-        let muted_brush = match rt.CreateSolidColorBrush(&palette.text_muted, None) {
-            Ok(b) => b,
-            Err(_) => return,
+        let muted_brush = match brushes.get(rt, palette.text_muted) {
+            Some(b) => b,
+            None => return,
         };
 
         // Sidebar brand header
@@ -3494,6 +3949,7 @@ pub fn draw_settings_window(
         );
         draw_text(
             rt,
+            res,
             &state.strings.title,
             &res.fmt_body_semibold,
             &rect(40.0, 18.0, layout.sidebar_rect.right - 12.0, 44.0),
@@ -3520,7 +3976,7 @@ pub fn draw_settings_window(
                 } else {
                     with_alpha(palette.row_hover_bg, palette.row_hover_bg.a * 0.7)
                 };
-                if let Ok(b) = rt.CreateSolidColorBrush(&col, None) {
+                if let Some(b) = brushes.get(rt, col) {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: r,
                         radiusX: 5.0,
@@ -3530,7 +3986,7 @@ pub fn draw_settings_window(
                 }
             }
             if active {
-                if let Ok(ab) = rt.CreateSolidColorBrush(&palette.accent_fill, None) {
+                if let Some(ab) = brushes.get(rt, palette.accent_fill) {
                     let bar = D2D1_ROUNDED_RECT {
                         rect: rect(r.left + 1.0, r.top + 8.0, r.left + 4.0, r.bottom - 8.0),
                         radiusX: 1.5,
@@ -3544,7 +4000,7 @@ pub fn draw_settings_window(
             } else {
                 palette.text_secondary
             };
-            if let Ok(ib) = rt.CreateSolidColorBrush(&icon_col, None) {
+            if let Some(ib) = brushes.get(rt, icon_col) {
                 draw_vector_icon(
                     rt,
                     res,
@@ -3560,6 +4016,7 @@ pub fn draw_settings_window(
             let label_brush = if active { &text_brush } else { &sec_brush };
             draw_text(
                 rt,
+                res,
                 tab.label(state.strings),
                 if active {
                     &res.fmt_body_semibold
@@ -3574,12 +4031,13 @@ pub fn draw_settings_window(
         // Right pane section title
         draw_text(
             rt,
+            res,
             state.active_tab.label(state.strings),
             &res.fmt_section_title,
             &rect(layout.content_left, 20.0, layout.content_right, 52.0),
             &text_brush,
         );
-        if let Ok(div) = rt.CreateSolidColorBrush(&palette.divider, None) {
+        if let Some(div) = brushes.get(rt, palette.divider) {
             rt.DrawLine(
                 D2D_POINT_2F {
                     x: layout.content_left,
@@ -3603,28 +4061,33 @@ pub fn draw_settings_window(
         };
         match state.active_tab {
             SettingsTab::General => {
-                draw_tab_general(rt, res, palette, state, &layout, &text_brush, &muted_brush)
+                draw_tab_general(rt, res, brushes, palette, state, layout, tab_brushes)
             }
             SettingsTab::Monitors => {
-                draw_tab_monitors(rt, res, palette, state, &layout, tab_brushes)
+                draw_tab_monitors(rt, res, brushes, palette, state, layout, tab_brushes)
             }
             SettingsTab::Features => {
-                draw_tab_features(rt, res, palette, state, &layout, &text_brush, &muted_brush)
+                draw_tab_features(rt, res, brushes, palette, state, layout, tab_brushes)
             }
             SettingsTab::TimeAdjustments => {
-                draw_tab_time(rt, res, palette, state, &layout, tab_brushes)
+                draw_tab_time(rt, res, brushes, palette, state, layout, tab_brushes)
             }
-            SettingsTab::Hotkeys => draw_tab_hotkeys(rt, res, palette, state, &layout, tab_brushes),
+            SettingsTab::Hotkeys => {
+                draw_tab_hotkeys(rt, res, brushes, palette, state, layout, tab_brushes)
+            }
             SettingsTab::LightSensor => {
-                draw_tab_sensor(rt, res, palette, state, &layout, tab_brushes)
+                draw_tab_sensor(rt, res, brushes, palette, state, layout, tab_brushes)
             }
-            SettingsTab::About => draw_tab_about(rt, res, palette, state, &layout, tab_brushes),
+            SettingsTab::About => {
+                draw_tab_about(rt, res, brushes, palette, state, layout, tab_brushes)
+            }
         }
 
         // Footer Close button
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             layout.close_btn,
             &state.strings.close_label,
@@ -3637,12 +4100,14 @@ pub fn draw_settings_window(
 unsafe fn draw_tab_general(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    text_brush: &ID2D1SolidColorBrush,
-    muted_brush: &ID2D1SolidColorBrush,
+    tab_brushes: TabBrushes<'_>,
 ) {
+    let text_brush = tab_brushes.text;
+    let muted_brush = tab_brushes.muted;
     let cl = layout.content_left;
     let s = state.strings;
 
@@ -3654,10 +4119,10 @@ unsafe fn draw_tab_general(
             radiusX: 6.0,
             radiusY: 6.0,
         };
-        if let Ok(bg_brush) = rt.CreateSolidColorBrush(&fill, None) {
+        if let Some(bg_brush) = brushes.get(rt, fill) {
             rt.FillRoundedRectangle(&rr, &bg_brush);
         }
-        if let Ok(border_brush) = rt.CreateSolidColorBrush(&border, None) {
+        if let Some(border_brush) = brushes.get(rt, border) {
             rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
         }
         let msg_right = layout
@@ -3666,6 +4131,7 @@ unsafe fn draw_tab_general(
             .unwrap_or(br.right - 8.0);
         draw_text(
             rt,
+            res,
             warn_msg,
             &res.fmt_caption,
             &rect(br.left + 10.0, br.top + 2.0, msg_right, br.bottom - 2.0),
@@ -3675,6 +4141,7 @@ unsafe fn draw_tab_general(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 dismiss_r,
                 &s.dismiss_label,
@@ -3686,6 +4153,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
+        res,
         &s.theme_label,
         &res.fmt_body,
         &rect(
@@ -3715,6 +4183,7 @@ unsafe fn draw_tab_general(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             layout.theme_btns[i],
             theme_labels[i],
@@ -3725,6 +4194,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
+        res,
         &s.backdrop_label,
         &res.fmt_body,
         &rect(
@@ -3754,6 +4224,7 @@ unsafe fn draw_tab_general(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             layout.backdrop_btns[i],
             bd_labels[i],
@@ -3764,6 +4235,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
+        res,
         &s.overlay_style_label,
         &res.fmt_body,
         &rect(
@@ -3777,6 +4249,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.overlay_style_btns[0],
         &s.overlay_win11_label,
@@ -3786,6 +4259,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.overlay_style_btns[1],
         &s.overlay_classic_label,
@@ -3795,6 +4269,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
+        res,
         &s.tray_style_label,
         &res.fmt_body,
         &rect(
@@ -3812,6 +4287,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.tray_style_btns[0],
         &s.tray_sun_label,
@@ -3821,6 +4297,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.tray_style_btns[1],
         &s.tray_percent_label,
@@ -3830,6 +4307,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
+        res,
         &s.sleep_action_label,
         &res.fmt_body,
         &rect(
@@ -3844,6 +4322,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.sleep_action_btns[0],
         &s.sleep_windows_label,
@@ -3853,6 +4332,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.sleep_action_btns[1],
         &s.sleep_ddc_label,
@@ -3862,6 +4342,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
+        res,
         &s.taskbar_pos_label,
         &res.fmt_body,
         &rect(
@@ -3888,6 +4369,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.taskbar_pos_btn,
         tb_label,
@@ -3927,6 +4409,12 @@ unsafe fn draw_tab_general(
             SettingsHit::ToggleHideClosedLid,
         ),
         (
+            s.hardware_rendering_label.as_ref(),
+            layout.toggle_hardware_rendering,
+            state.settings.hardware_rendering,
+            SettingsHit::ToggleHardwareRendering,
+        ),
+        (
             s.use_mock_label.as_ref(),
             layout.toggle_mock,
             state.settings.use_mock_monitors,
@@ -3936,16 +4424,18 @@ unsafe fn draw_tab_general(
     for (label, tr, on, hit) in toggles {
         draw_text(
             rt,
+            res,
             label,
             &res.fmt_body,
             &rect(cl, tr.top - 3.0, tr.left - 12.0, tr.bottom + 3.0),
             text_brush,
         );
-        draw_toggle(rt, palette, tr, on, state.hovered == hit);
+        draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
     }
 
     draw_text(
         rt,
+        res,
         &s.scroll_step_label,
         &res.fmt_body,
         &rect(
@@ -3959,6 +4449,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.scroll_minus,
         "−",
@@ -3967,6 +4458,7 @@ unsafe fn draw_tab_general(
     );
     draw_text(
         rt,
+        res,
         &format!("{}", state.settings.scroll_amount),
         &res.fmt_button,
         &rect(
@@ -3980,6 +4472,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.scroll_plus,
         "+",
@@ -3989,6 +4482,7 @@ unsafe fn draw_tab_general(
 
     draw_text(
         rt,
+        res,
         &s.overlay_timeout_label,
         &res.fmt_body,
         &rect(
@@ -4002,6 +4496,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.overlay_timeout_minus,
         "−",
@@ -4011,6 +4506,7 @@ unsafe fn draw_tab_general(
     let secs = state.settings.overlay_timeout_ms as f32 / 1000.0;
     draw_text(
         rt,
+        res,
         &format!("{secs:.1}s"),
         &res.fmt_button,
         &rect(
@@ -4024,6 +4520,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.overlay_timeout_plus,
         "+",
@@ -4035,6 +4532,7 @@ unsafe fn draw_tab_general(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.open_settings_btn,
         &s.open_settings_label,
@@ -4045,6 +4543,7 @@ unsafe fn draw_tab_general(
         draw_danger_button(
             rt,
             res,
+            brushes,
             palette,
             confirm_r,
             "Confirm reset",
@@ -4054,6 +4553,7 @@ unsafe fn draw_tab_general(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             cancel_r,
             "Cancel",
@@ -4064,6 +4564,7 @@ unsafe fn draw_tab_general(
         draw_danger_button(
             rt,
             res,
+            brushes,
             palette,
             layout.reset_settings_btn,
             &s.reset_settings_label,
@@ -4075,6 +4576,7 @@ unsafe fn draw_tab_general(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             report_r,
             &s.generate_report_label,
@@ -4085,6 +4587,7 @@ unsafe fn draw_tab_general(
     if let Some(status) = state.report_status {
         draw_text(
             rt,
+            res,
             status,
             &res.fmt_caption,
             &rect(
@@ -4108,20 +4611,22 @@ struct TabBrushes<'a> {
 unsafe fn draw_tab_monitors(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    brushes: TabBrushes<'_>,
+    tab_brushes: TabBrushes<'_>,
 ) {
     let TabBrushes {
         text: text_brush,
         sec: sec_brush,
         muted: muted_brush,
-    } = brushes;
+    } = tab_brushes;
     let s = state.strings;
     if state.monitors.is_empty() {
         draw_text(
             rt,
+            res,
             &s.no_monitors_settings,
             &res.fmt_body,
             &rect(layout.content_left, 80.0, layout.content_right, 120.0),
@@ -4139,12 +4644,13 @@ unsafe fn draw_tab_monitors(
         if card_l.card.bottom < layout.viewport.top || card_l.card.top > layout.viewport.bottom {
             continue;
         }
-        draw_card_bg(rt, palette, card_l.card);
+        draw_card_bg(rt, brushes, palette, card_l.card);
 
         let name = monitor_display_name(m, state.settings);
         let badge = monitor_badge_text(m, state.settings);
         draw_text(
             rt,
+            res,
             name,
             &res.fmt_body_semibold,
             &rect(
@@ -4158,6 +4664,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.rename_btn,
             &s.rename_label,
@@ -4167,6 +4674,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.move_up,
             "↑",
@@ -4176,6 +4684,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.move_down,
             "↓",
@@ -4188,7 +4697,7 @@ unsafe fn draw_tab_monitors(
             card_l.card.right - 14.0,
             card_l.card.top + 30.0,
         );
-        if let Ok(bg) = rt.CreateSolidColorBrush(&palette.badge_bg, None) {
+        if let Some(bg) = brushes.get(rt, palette.badge_bg) {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: badge_r,
@@ -4200,6 +4709,7 @@ unsafe fn draw_tab_monitors(
         }
         draw_text(
             rt,
+            res,
             &format!("{badge} · {}", m.connector),
             &res.fmt_badge,
             &badge_r,
@@ -4219,6 +4729,7 @@ unsafe fn draw_tab_monitors(
         );
         draw_text(
             rt,
+            res,
             &info,
             &res.fmt_caption,
             &rect(
@@ -4233,6 +4744,7 @@ unsafe fn draw_tab_monitors(
         // Interactive Min / Max brightness steppers
         draw_text(
             rt,
+            res,
             &s.min_label,
             &res.fmt_caption,
             &rect(
@@ -4246,6 +4758,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.min_minus,
             "−",
@@ -4254,6 +4767,7 @@ unsafe fn draw_tab_monitors(
         );
         draw_text(
             rt,
+            res,
             &format!("{min_r}%"),
             &res.fmt_button,
             &card_l.min_val,
@@ -4262,6 +4776,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.min_plus,
             "+",
@@ -4271,6 +4786,7 @@ unsafe fn draw_tab_monitors(
 
         draw_text(
             rt,
+            res,
             &s.max_label,
             &res.fmt_caption,
             &rect(
@@ -4284,6 +4800,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.max_minus,
             "−",
@@ -4292,6 +4809,7 @@ unsafe fn draw_tab_monitors(
         );
         draw_text(
             rt,
+            res,
             &format!("{max_r}%"),
             &res.fmt_button,
             &card_l.max_val,
@@ -4300,6 +4818,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.max_plus,
             "+",
@@ -4320,6 +4839,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.vcp_btn,
             &vcp_label,
@@ -4356,6 +4876,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.toggle_hide,
             if hidden {
@@ -4369,6 +4890,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.toggle_disable_ddc,
             if ddc_off {
@@ -4382,6 +4904,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.toggle_hdr_sdr,
             &s.hdr_sdr_label,
@@ -4391,6 +4914,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.toggle_gamma,
             &s.gamma_label,
@@ -4400,6 +4924,7 @@ unsafe fn draw_tab_monitors(
         draw_segment_button(
             rt,
             res,
+            brushes,
             palette,
             card_l.toggle_extend_min,
             &s.extend_min_label,
@@ -4423,7 +4948,7 @@ unsafe fn draw_tab_monitors(
             layout.content_right + 12.0,
             track_y + thumb_h,
         );
-        if let Ok(sb_b) = rt.CreateSolidColorBrush(&palette.text_muted, None) {
+        if let Some(sb_b) = brushes.get(rt, palette.text_muted) {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: bar_r,
@@ -4439,12 +4964,14 @@ unsafe fn draw_tab_monitors(
 unsafe fn draw_tab_features(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    text_brush: &ID2D1SolidColorBrush,
-    muted_brush: &ID2D1SolidColorBrush,
+    tab_brushes: TabBrushes<'_>,
 ) {
+    let text_brush = tab_brushes.text;
+    let muted_brush = tab_brushes.muted;
     let s = state.strings;
     let items = [
         (
@@ -4483,9 +5010,10 @@ unsafe fn draw_tab_features(
             layout.content_right,
             tr.bottom + 14.0,
         );
-        draw_card_bg(rt, palette, card);
+        draw_card_bg(rt, brushes, palette, card);
         draw_text(
             rt,
+            res,
             title,
             &res.fmt_body_semibold,
             &rect(
@@ -4498,6 +5026,7 @@ unsafe fn draw_tab_features(
         );
         draw_text(
             rt,
+            res,
             sub,
             &res.fmt_caption,
             &rect(
@@ -4508,28 +5037,30 @@ unsafe fn draw_tab_features(
             ),
             muted_brush,
         );
-        draw_toggle(rt, palette, tr, on, state.hovered == hit);
+        draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
     }
 }
 
 unsafe fn draw_tab_time(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    brushes: TabBrushes<'_>,
+    tab_brushes: TabBrushes<'_>,
 ) {
     let TabBrushes {
         text: text_brush,
         sec: sec_brush,
         muted: muted_brush,
-    } = brushes;
+    } = tab_brushes;
     let s = state.strings;
     rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
     if state.settings.adjustment_times.is_empty() {
         draw_text(
             rt,
+            res,
             &s.no_rules_hint,
             &res.fmt_body,
             &rect(
@@ -4545,20 +5076,29 @@ unsafe fn draw_tab_time(
             let Some(rule) = state.settings.adjustment_times.get(i) else {
                 break;
             };
-            draw_card_bg(rt, palette, row_l.row);
+            draw_card_bg(rt, brushes, palette, row_l.row);
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 row_l.time_minus,
                 "−",
                 false,
                 state.hovered == SettingsHit::TimeRuleTimeMinus(i),
             );
-            draw_text(rt, &rule.time, &res.fmt_button, &row_l.time_val, text_brush);
+            draw_text(
+                rt,
+                res,
+                &rule.time,
+                &res.fmt_button,
+                &row_l.time_val,
+                text_brush,
+            );
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 row_l.time_plus,
                 "+",
@@ -4569,6 +5109,7 @@ unsafe fn draw_tab_time(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 row_l.bright_minus,
                 "−",
@@ -4577,6 +5118,7 @@ unsafe fn draw_tab_time(
             );
             draw_text(
                 rt,
+                res,
                 &format!("{}%", rule.brightness),
                 &res.fmt_button,
                 &row_l.bright_val,
@@ -4585,6 +5127,7 @@ unsafe fn draw_tab_time(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 row_l.bright_plus,
                 "+",
@@ -4603,6 +5146,7 @@ unsafe fn draw_tab_time(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 row_l.sun_btn,
                 sun_lbl,
@@ -4612,6 +5156,7 @@ unsafe fn draw_tab_time(
 
             draw_toggle(
                 rt,
+                brushes,
                 palette,
                 row_l.toggle,
                 rule.enabled,
@@ -4620,6 +5165,7 @@ unsafe fn draw_tab_time(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 row_l.remove_btn,
                 "×",
@@ -4631,6 +5177,7 @@ unsafe fn draw_tab_time(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.time_add_btn,
         &s.add_rule_label,
@@ -4639,6 +5186,7 @@ unsafe fn draw_tab_time(
     );
     draw_text(
         rt,
+        res,
         &s.lat_label,
         &res.fmt_caption,
         &rect(
@@ -4652,6 +5200,7 @@ unsafe fn draw_tab_time(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.lat_minus,
         "−",
@@ -4660,6 +5209,7 @@ unsafe fn draw_tab_time(
     );
     draw_text(
         rt,
+        res,
         &format!("{:.0}°", state.settings.suncalc_lat),
         &res.fmt_button,
         &rect(
@@ -4673,6 +5223,7 @@ unsafe fn draw_tab_time(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.lat_plus,
         "+",
@@ -4682,6 +5233,7 @@ unsafe fn draw_tab_time(
 
     draw_text(
         rt,
+        res,
         &s.lon_label,
         &res.fmt_caption,
         &rect(
@@ -4695,6 +5247,7 @@ unsafe fn draw_tab_time(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.lon_minus,
         "−",
@@ -4703,6 +5256,7 @@ unsafe fn draw_tab_time(
     );
     draw_text(
         rt,
+        res,
         &format!("{:.0}°", state.settings.suncalc_lon),
         &res.fmt_button,
         &rect(
@@ -4716,6 +5270,7 @@ unsafe fn draw_tab_time(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.lon_plus,
         "+",
@@ -4725,7 +5280,7 @@ unsafe fn draw_tab_time(
 
     // Scheduling options card (transition speed, continuous LERP, sensor priority, wake catch-up)
     let card = layout.time_options_card;
-    draw_card_bg(rt, palette, card);
+    draw_card_bg(rt, brushes, palette, card);
     let mid_x = layout.content_left + (layout.content_right - layout.content_left) * 0.54;
     let speed_lbl = match state.settings.adjustment_time_speed {
         ScheduleTransitionSpeed::Instant => "Instant",
@@ -4736,6 +5291,7 @@ unsafe fn draw_tab_time(
     };
     draw_text(
         rt,
+        res,
         "Transition",
         &res.fmt_caption,
         &rect(
@@ -4749,6 +5305,7 @@ unsafe fn draw_tab_time(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.time_speed_btn,
         speed_lbl,
@@ -4758,6 +5315,7 @@ unsafe fn draw_tab_time(
 
     draw_text(
         rt,
+        res,
         "Continuous LERP",
         &res.fmt_caption,
         &rect(
@@ -4770,6 +5328,7 @@ unsafe fn draw_tab_time(
     );
     draw_toggle(
         rt,
+        brushes,
         palette,
         layout.time_animate_toggle,
         state.settings.adjustment_time_animate,
@@ -4783,6 +5342,7 @@ unsafe fn draw_tab_time(
     };
     draw_text(
         rt,
+        res,
         "Sensor Mode",
         &res.fmt_caption,
         &rect(
@@ -4796,6 +5356,7 @@ unsafe fn draw_tab_time(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.time_priority_btn,
         prio_lbl,
@@ -4805,6 +5366,7 @@ unsafe fn draw_tab_time(
 
     draw_text(
         rt,
+        res,
         "Wake Catch-up",
         &res.fmt_caption,
         &rect(
@@ -4817,6 +5379,7 @@ unsafe fn draw_tab_time(
     );
     draw_toggle(
         rt,
+        brushes,
         palette,
         layout.time_wake_toggle,
         state.settings.check_time_at_startup_after_sleep,
@@ -4837,7 +5400,7 @@ unsafe fn draw_tab_time(
             layout.content_right + 12.0,
             track_y + thumb_h,
         );
-        if let Ok(sb_b) = rt.CreateSolidColorBrush(&palette.text_muted, None) {
+        if let Some(sb_b) = brushes.get(rt, palette.text_muted) {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: bar_r,
@@ -4853,25 +5416,28 @@ unsafe fn draw_tab_time(
 unsafe fn draw_tab_hotkeys(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    brushes: TabBrushes<'_>,
+    tab_brushes: TabBrushes<'_>,
 ) {
     let TabBrushes {
         text: text_brush,
         sec: sec_brush,
         muted: muted_brush,
-    } = brushes;
+    } = tab_brushes;
     let s = state.strings;
     if state.settings.hotkeys.is_empty() {
         draw_card_bg(
             rt,
+            brushes,
             palette,
             rect(layout.content_left, 76.0, layout.content_right, 152.0),
         );
         draw_text(
             rt,
+            res,
             &s.default_hotkeys_title,
             &res.fmt_body_semibold,
             &rect(
@@ -4884,6 +5450,7 @@ unsafe fn draw_tab_hotkeys(
         );
         draw_text(
             rt,
+            res,
             &s.default_hotkeys_desc,
             &res.fmt_caption,
             &rect(
@@ -4899,9 +5466,10 @@ unsafe fn draw_tab_hotkeys(
             let Some(hk) = state.settings.hotkeys.get(i) else {
                 break;
             };
-            draw_card_bg(rt, palette, row_l.row);
+            draw_card_bg(rt, brushes, palette, row_l.row);
             draw_text(
                 rt,
+                res,
                 &hk.name,
                 &res.fmt_body_semibold,
                 &rect(
@@ -4915,6 +5483,7 @@ unsafe fn draw_tab_hotkeys(
             let act_hovered = state.hovered == SettingsHit::HotkeyCycleAction(i);
             draw_text(
                 rt,
+                res,
                 &hk.action,
                 &res.fmt_caption,
                 &row_l.action_btn,
@@ -4926,7 +5495,7 @@ unsafe fn draw_tab_hotkeys(
                 row_l.toggle.left - 10.0,
                 row_l.row.bottom - 11.0,
             );
-            if let Ok(bg) = rt.CreateSolidColorBrush(&palette.badge_bg, None) {
+            if let Some(bg) = brushes.get(rt, palette.badge_bg) {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: key_r,
@@ -4936,9 +5505,10 @@ unsafe fn draw_tab_hotkeys(
                     &bg,
                 );
             }
-            draw_text(rt, &hk.accelerator, &res.fmt_badge, &key_r, sec_brush);
+            draw_text(rt, res, &hk.accelerator, &res.fmt_badge, &key_r, sec_brush);
             draw_toggle(
                 rt,
+                brushes,
                 palette,
                 row_l.toggle,
                 hk.enabled,
@@ -4947,6 +5517,7 @@ unsafe fn draw_tab_hotkeys(
             draw_segment_button(
                 rt,
                 res,
+                brushes,
                 palette,
                 row_l.remove_btn,
                 "×",
@@ -4959,6 +5530,7 @@ unsafe fn draw_tab_hotkeys(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.hotkey_add_btn,
         &s.add_hotkey_label,
@@ -4967,6 +5539,7 @@ unsafe fn draw_tab_hotkeys(
     );
     draw_text(
         rt,
+        res,
         &s.hotkey_step_label,
         &res.fmt_caption,
         &rect(
@@ -4980,6 +5553,7 @@ unsafe fn draw_tab_hotkeys(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.hotkey_step_minus,
         "−",
@@ -4988,6 +5562,7 @@ unsafe fn draw_tab_hotkeys(
     );
     draw_text(
         rt,
+        res,
         &format!("{}%", state.settings.hotkey_percent),
         &res.fmt_button,
         &rect(
@@ -5001,6 +5576,7 @@ unsafe fn draw_tab_hotkeys(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.hotkey_step_plus,
         "+",
@@ -5012,16 +5588,17 @@ unsafe fn draw_tab_hotkeys(
 unsafe fn draw_tab_sensor(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    brushes: TabBrushes<'_>,
+    tab_brushes: TabBrushes<'_>,
 ) {
     let TabBrushes {
         text: text_brush,
         sec: sec_brush,
         muted: muted_brush,
-    } = brushes;
+    } = tab_brushes;
     let cl = layout.content_left;
     let cr = layout.content_right;
     let cfg = &state.settings.light_sensor;
@@ -5029,6 +5606,7 @@ unsafe fn draw_tab_sensor(
 
     draw_text(
         rt,
+        res,
         &s.enable_sensor_label,
         &res.fmt_body,
         &rect(cl, 76.0, layout.toggle_light_sensor.left - 12.0, 104.0),
@@ -5036,6 +5614,7 @@ unsafe fn draw_tab_sensor(
     );
     draw_toggle(
         rt,
+        brushes,
         palette,
         layout.toggle_light_sensor,
         cfg.enabled,
@@ -5044,6 +5623,7 @@ unsafe fn draw_tab_sensor(
 
     draw_text(
         rt,
+        res,
         &s.sensor_source_label,
         &res.fmt_body,
         &rect(cl, 118.0, cl + 180.0, 146.0),
@@ -5053,6 +5633,7 @@ unsafe fn draw_tab_sensor(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.sensor_source_btns[0],
         &s.sensor_windows_label,
@@ -5062,6 +5643,7 @@ unsafe fn draw_tab_sensor(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.sensor_source_btns[1],
         &s.sensor_fake_label,
@@ -5070,29 +5652,49 @@ unsafe fn draw_tab_sensor(
     );
 
     // Interactive 2x2 stepper grid for Lux / Brightness range
-    let draw_stepper = |label: &str,
-                        m_r: D2D_RECT_F,
-                        p_r: D2D_RECT_F,
-                        val: String,
-                        mh: SettingsHit,
-                        ph: SettingsHit,
-                        lx: f32| {
+    let mut draw_stepper = |label: &str,
+                            m_r: D2D_RECT_F,
+                            p_r: D2D_RECT_F,
+                            val: String,
+                            mh: SettingsHit,
+                            ph: SettingsHit,
+                            lx: f32| {
         draw_text(
             rt,
+            res,
             label,
             &res.fmt_caption,
             &rect(lx, m_r.top, m_r.left - 6.0, m_r.bottom),
             sec_brush,
         );
-        draw_segment_button(rt, res, palette, m_r, "−", false, state.hovered == mh);
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            m_r,
+            "−",
+            false,
+            state.hovered == mh,
+        );
         draw_text(
             rt,
+            res,
             &val,
             &res.fmt_button,
             &rect(m_r.right, m_r.top, p_r.left, p_r.bottom),
             text_brush,
         );
-        draw_segment_button(rt, res, palette, p_r, "+", false, state.hovered == ph);
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            p_r,
+            "+",
+            false,
+            state.hovered == ph,
+        );
     };
     let col2_x = cl + (cr - cl) * 0.52;
     draw_stepper(
@@ -5133,13 +5735,14 @@ unsafe fn draw_tab_sensor(
     );
 
     let card = rect(cl, 232.0, cr, 396.0);
-    draw_card_bg(rt, palette, card);
+    draw_card_bg(rt, brushes, palette, card);
     let lux_str = state
         .current_lux
         .map(|l| format!("{l:.1} lux"))
         .unwrap_or_else(|| s.unavailable_label.to_string());
     draw_text(
         rt,
+        res,
         &format!("{}: {lux_str}", s.current_reading_label),
         &res.fmt_body_semibold,
         &rect(
@@ -5152,6 +5755,7 @@ unsafe fn draw_tab_sensor(
     );
     draw_text(
         rt,
+        res,
         &format!(
             "{}: {} ms   ·   {:.0}–{:.0} lux   ·   {}–{}%",
             s.sensor_poll_label,
@@ -5176,7 +5780,7 @@ unsafe fn draw_tab_sensor(
     let gy = card.top + 64.0;
     let gw = (card.right - card.left) - 40.0;
     let gh = 74.0;
-    if let Ok(axis) = rt.CreateSolidColorBrush(&palette.divider, None) {
+    if let Some(axis) = brushes.get(rt, palette.divider) {
         rt.DrawLine(
             D2D_POINT_2F { x: gx, y: gy + gh },
             D2D_POINT_2F {
@@ -5203,7 +5807,7 @@ unsafe fn draw_tab_sensor(
     );
     if preview_points.len() >= 2 {
         let max_lux = cfg.max_lux.max(1.0);
-        if let Ok(accent) = rt.CreateSolidColorBrush(&palette.accent_fill, None) {
+        if let Some(accent) = brushes.get(rt, palette.accent_fill) {
             let mut prev: Option<D2D_POINT_2F> = None;
             for (lux, pct) in &preview_points {
                 let x = gx + ((*lux / max_lux).clamp(0.0, 1.0) as f32) * gw;
@@ -5226,6 +5830,7 @@ unsafe fn draw_tab_sensor(
     }
     draw_text(
         rt,
+        res,
         "0 lux",
         &res.fmt_caption,
         &rect(gx, gy + gh + 2.0, gx + 60.0, gy + gh + 20.0),
@@ -5233,6 +5838,7 @@ unsafe fn draw_tab_sensor(
     );
     draw_text(
         rt,
+        res,
         &format!("{:.0} lux", cfg.max_lux),
         &res.fmt_overlay_val,
         &rect(gx + gw - 80.0, gy + gh + 2.0, gx + gw, gy + gh + 20.0),
@@ -5243,16 +5849,17 @@ unsafe fn draw_tab_sensor(
 unsafe fn draw_tab_about(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     state: &SettingsRenderState<'_>,
     layout: &SettingsLayout,
-    brushes: TabBrushes<'_>,
+    tab_brushes: TabBrushes<'_>,
 ) {
     let TabBrushes {
         text: text_brush,
         sec: sec_brush,
         muted: muted_brush,
-    } = brushes;
+    } = tab_brushes;
     let cl = layout.content_left;
     let cr = layout.content_right;
     let s = state.strings;
@@ -5260,9 +5867,10 @@ unsafe fn draw_tab_about(
 
     // Identity + CalVer + active storage path card
     let about_card = rect(cl, 74.0, cr, 168.0);
-    draw_card_bg(rt, palette, about_card);
+    draw_card_bg(rt, brushes, palette, about_card);
     draw_text(
         rt,
+        res,
         &format!("Twinkle Tray RS  v{}", upd.app_version),
         &res.fmt_body_semibold,
         &rect(cl + 14.0, 84.0, cr - 14.0, 108.0),
@@ -5270,6 +5878,7 @@ unsafe fn draw_tab_about(
     );
     draw_text(
         rt,
+        res,
         &s.about_subtitle,
         &res.fmt_caption,
         &rect(cl + 14.0, 106.0, cr - 14.0, 126.0),
@@ -5282,6 +5891,7 @@ unsafe fn draw_tab_about(
     };
     draw_text(
         rt,
+        res,
         &storage_line,
         &res.fmt_caption,
         &rect(cl + 14.0, 124.0, cr - 14.0, 144.0),
@@ -5289,6 +5899,7 @@ unsafe fn draw_tab_about(
     );
     draw_text(
         rt,
+        res,
         "github.com/ID-VerNe/twinkle-tray-rs",
         &res.fmt_caption,
         &rect(cl + 14.0, 142.0, cr - 14.0, 162.0),
@@ -5297,9 +5908,10 @@ unsafe fn draw_tab_about(
 
     // Software Updates card
     let upd_card = rect(cl, 180.0, cr, 266.0);
-    draw_card_bg(rt, palette, upd_card);
+    draw_card_bg(rt, brushes, palette, upd_card);
     draw_text(
         rt,
+        res,
         &s.updates_title,
         &res.fmt_body_semibold,
         &rect(cl + 14.0, 190.0, layout.update_btn.left - 12.0, 212.0),
@@ -5307,6 +5919,7 @@ unsafe fn draw_tab_about(
     );
     draw_text(
         rt,
+        res,
         upd.status_text,
         &res.fmt_caption,
         &rect(cl + 14.0, 212.0, layout.update_btn.left - 12.0, 234.0),
@@ -5318,6 +5931,7 @@ unsafe fn draw_tab_about(
     draw_segment_button(
         rt,
         res,
+        brushes,
         palette,
         layout.update_btn,
         upd.button_label,
@@ -5329,7 +5943,7 @@ unsafe fn draw_tab_about(
 
     if let Some(pct) = upd.progress {
         let bar_r = rect(cl + 14.0, 246.0, cr - 14.0, 252.0);
-        if let Ok(tr) = rt.CreateSolidColorBrush(&palette.track_bg, None) {
+        if let Some(tr) = brushes.get(rt, palette.track_bg) {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: bar_r,
@@ -5346,7 +5960,7 @@ unsafe fn draw_tab_about(
             bar_r.left + (bar_r.right - bar_r.left) * frac,
             bar_r.bottom,
         );
-        if let Ok(fb) = rt.CreateSolidColorBrush(&palette.accent_fill, None) {
+        if let Some(fb) = brushes.get(rt, palette.accent_fill) {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: fill_r,
@@ -5360,9 +5974,10 @@ unsafe fn draw_tab_about(
 
     // Live memory card
     let mem_card = rect(cl, 278.0, cr, 412.0);
-    draw_card_bg(rt, palette, mem_card);
+    draw_card_bg(rt, brushes, palette, mem_card);
     draw_text(
         rt,
+        res,
         &s.memory_title,
         &res.fmt_body_semibold,
         &rect(cl + 14.0, 290.0, cr - 14.0, 314.0),
@@ -5398,6 +6013,7 @@ unsafe fn draw_tab_about(
 
     draw_text(
         rt,
+        res,
         &ui_line,
         &res.fmt_caption,
         &rect(cl + 14.0, 320.0, cr - 14.0, 340.0),
@@ -5405,6 +6021,7 @@ unsafe fn draw_tab_about(
     );
     draw_text(
         rt,
+        res,
         &worker_line,
         &res.fmt_caption,
         &rect(cl + 14.0, 340.0, cr - 14.0, 360.0),
@@ -5412,6 +6029,7 @@ unsafe fn draw_tab_about(
     );
     draw_text(
         rt,
+        res,
         &total_line,
         &res.fmt_body_semibold,
         &rect(cl + 14.0, 364.0, cr - 14.0, 386.0),
@@ -5421,7 +6039,7 @@ unsafe fn draw_tab_about(
     // Visual memory bar relative to 64 MB budget
     let bar_r = rect(cl + 14.0, 392.0, cr - 14.0, 400.0);
     let budget = 64.0f32;
-    if let Ok(tr) = rt.CreateSolidColorBrush(&palette.track_bg, None) {
+    if let Some(tr) = brushes.get(rt, palette.track_bg) {
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: bar_r,
@@ -5438,7 +6056,7 @@ unsafe fn draw_tab_about(
         bar_r.left + (bar_r.right - bar_r.left) * frac,
         bar_r.bottom,
     );
-    if let Ok(fb) = rt.CreateSolidColorBrush(&palette.accent_fill, None) {
+    if let Some(fb) = brushes.get(rt, palette.accent_fill) {
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: fill_r,
@@ -5450,23 +6068,30 @@ unsafe fn draw_tab_about(
     }
 }
 
-unsafe fn draw_card_bg(rt: &ID2D1RenderTarget, palette: &Palette, card_rect: D2D_RECT_F) {
+unsafe fn draw_card_bg(
+    rt: &ID2D1RenderTarget,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    card_rect: D2D_RECT_F,
+) {
     let rr = D2D1_ROUNDED_RECT {
         rect: card_rect,
         radiusX: 6.0,
         radiusY: 6.0,
     };
-    if let Ok(card_bg) = rt.CreateSolidColorBrush(&palette.card_bg, None) {
+    if let Some(card_bg) = brushes.get(rt, palette.card_bg) {
         rt.FillRoundedRectangle(&rr, &card_bg);
     }
-    if let Ok(border) = rt.CreateSolidColorBrush(&palette.button_border, None) {
+    if let Some(border) = brushes.get(rt, palette.button_border) {
         rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_segment_button(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     r: D2D_RECT_F,
     label: &str,
@@ -5486,11 +6111,11 @@ fn draw_segment_button(
             radiusX: 5.0,
             radiusY: 5.0,
         };
-        if let Ok(b) = rt.CreateSolidColorBrush(&bg, None) {
+        if let Some(b) = brushes.get(rt, bg) {
             rt.FillRoundedRectangle(&rr, &b);
         }
         if !active {
-            if let Ok(border) = rt.CreateSolidColorBrush(&palette.button_border, None) {
+            if let Some(border) = brushes.get(rt, palette.button_border) {
                 rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
             }
         }
@@ -5513,15 +6138,17 @@ fn draw_segment_button(
         } else {
             palette.text_primary
         };
-        if let Ok(t) = rt.CreateSolidColorBrush(&fg, None) {
-            draw_text(rt, label, &res.fmt_button, &r, &t);
+        if let Some(t) = brushes.get(rt, fg) {
+            draw_text(rt, res, label, &res.fmt_button, &r, &t);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_danger_button(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     r: D2D_RECT_F,
     label: &str,
@@ -5545,12 +6172,12 @@ fn draw_danger_button(
         } else {
             palette.button_bg
         };
-        if let Ok(b) = rt.CreateSolidColorBrush(&bg, None) {
+        if let Some(b) = brushes.get(rt, bg) {
             rt.FillRoundedRectangle(&rr, &b);
         }
         if !filled {
             let border_col = with_alpha(palette.status_err, if hovered { 0.85 } else { 0.55 });
-            if let Ok(border) = rt.CreateSolidColorBrush(&border_col, None) {
+            if let Some(border) = brushes.get(rt, border_col) {
                 rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
             }
         }
@@ -5573,13 +6200,20 @@ fn draw_danger_button(
         } else {
             palette.status_err
         };
-        if let Ok(t) = rt.CreateSolidColorBrush(&fg, None) {
-            draw_text(rt, label, &res.fmt_button, &r, &t);
+        if let Some(t) = brushes.get(rt, fg) {
+            draw_text(rt, res, label, &res.fmt_button, &r, &t);
         }
     }
 }
 
-fn draw_toggle(rt: &ID2D1RenderTarget, palette: &Palette, r: D2D_RECT_F, on: bool, hovered: bool) {
+fn draw_toggle(
+    rt: &ID2D1RenderTarget,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    r: D2D_RECT_F,
+    on: bool,
+    hovered: bool,
+) {
     unsafe {
         let radius = (r.bottom - r.top) * 0.5;
         let rr = D2D1_ROUNDED_RECT {
@@ -5593,7 +6227,7 @@ fn draw_toggle(rt: &ID2D1RenderTarget, palette: &Palette, r: D2D_RECT_F, on: boo
             } else {
                 palette.accent_fill
             };
-            if let Ok(b) = rt.CreateSolidColorBrush(&col, None) {
+            if let Some(b) = brushes.get(rt, col) {
                 rt.FillRoundedRectangle(&rr, &b);
             }
             let knob_col = if palette.is_dark {
@@ -5611,7 +6245,7 @@ fn draw_toggle(rt: &ID2D1RenderTarget, palette: &Palette, r: D2D_RECT_F, on: boo
                     a: 1.0,
                 }
             };
-            if let Ok(kb) = rt.CreateSolidColorBrush(&knob_col, None) {
+            if let Some(kb) = brushes.get(rt, knob_col) {
                 let knob = D2D1_ELLIPSE {
                     point: D2D_POINT_2F {
                         x: r.right - radius,
@@ -5623,13 +6257,13 @@ fn draw_toggle(rt: &ID2D1RenderTarget, palette: &Palette, r: D2D_RECT_F, on: boo
                 rt.FillEllipse(&knob, &kb);
             }
         } else {
-            if let Ok(b) = rt.CreateSolidColorBrush(&palette.toggle_off_bg, None) {
+            if let Some(b) = brushes.get(rt, palette.toggle_off_bg) {
                 rt.FillRoundedRectangle(&rr, &b);
             }
-            if let Ok(border) = rt.CreateSolidColorBrush(&palette.toggle_off_border, None) {
+            if let Some(border) = brushes.get(rt, palette.toggle_off_border) {
                 rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
             }
-            if let Ok(kb) = rt.CreateSolidColorBrush(&palette.text_secondary, None) {
+            if let Some(kb) = brushes.get(rt, palette.text_secondary) {
                 let knob = D2D1_ELLIPSE {
                     point: D2D_POINT_2F {
                         x: r.left + radius,
@@ -5666,9 +6300,11 @@ enum IconKind {
     Info,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_icon_button(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
+    brushes: &mut BrushCache,
     palette: &Palette,
     r: D2D_RECT_F,
     hovered: bool,
@@ -5677,7 +6313,7 @@ fn draw_icon_button(
 ) {
     unsafe {
         if active {
-            if let Ok(ab) = rt.CreateSolidColorBrush(&palette.button_active_bg, None) {
+            if let Some(ab) = brushes.get(rt, palette.button_active_bg) {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: r,
                     radiusX: 5.0,
@@ -5686,7 +6322,7 @@ fn draw_icon_button(
                 rt.FillRoundedRectangle(&rr, &ab);
             }
         } else if hovered {
-            if let Ok(hb) = rt.CreateSolidColorBrush(&palette.button_hover, None) {
+            if let Some(hb) = brushes.get(rt, palette.button_hover) {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: r,
                     radiusX: 5.0,
@@ -5702,7 +6338,7 @@ fn draw_icon_button(
         } else {
             palette.text_secondary
         };
-        if let Ok(brush) = rt.CreateSolidColorBrush(&col, None) {
+        if let Some(brush) = brushes.get(rt, col) {
             let cx = (r.left + r.right) * 0.5;
             let cy = (r.top + r.bottom) * 0.5;
             draw_vector_icon(rt, res, D2D_POINT_2F { x: cx, y: cy }, 7.6, icon, &brush);
@@ -5814,29 +6450,24 @@ fn draw_vector_icon(
             }
             IconKind::Refresh => {
                 let r = radius * 0.78;
-                if let Ok(path) = res.d2d_factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        let start_deg = 25.0f32;
-                        let sweep_deg = 290.0f32;
-                        let segs = 20usize;
-                        for i in 0..=segs {
-                            let ang =
-                                (start_deg + sweep_deg * (i as f32 / segs as f32)).to_radians();
-                            let pt = D2D_POINT_2F {
-                                x: cx + r * ang.cos(),
-                                y: cy + r * ang.sin(),
-                            };
-                            if i == 0 {
-                                sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
-                            } else {
-                                sink.AddLine(pt);
-                            }
-                        }
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                        let _ = sink.Close();
-                        rt.DrawGeometry(&path, brush, sw, Some(&res.round_stroke));
-                    }
-                }
+                let mut prev = Matrix3x2::default();
+                rt.GetTransform(&mut prev);
+                let local = Matrix3x2 {
+                    M11: r,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: r,
+                    M31: cx,
+                    M32: cy,
+                };
+                rt.SetTransform(&(local * prev));
+                rt.DrawGeometry(
+                    &res.icon_refresh_arc,
+                    brush,
+                    sw / r.max(0.001),
+                    Some(&res.round_stroke),
+                );
+                rt.SetTransform(&prev);
                 let end_ang = (25.0f32 + 290.0f32).to_radians();
                 let ex = cx + r * end_ang.cos();
                 let ey = cy + r * end_ang.sin();
@@ -5914,85 +6545,39 @@ fn draw_vector_icon(
                     sw,
                     None,
                 );
-                if let Ok(path) = res.d2d_factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        let k = 0.552_284_8 * radius;
-                        sink.BeginFigure(
-                            D2D_POINT_2F {
-                                x: cx,
-                                y: cy - radius,
-                            },
-                            D2D1_FIGURE_BEGIN_FILLED,
-                        );
-                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                            point1: D2D_POINT_2F {
-                                x: cx + k,
-                                y: cy - radius,
-                            },
-                            point2: D2D_POINT_2F {
-                                x: cx + radius,
-                                y: cy - k,
-                            },
-                            point3: D2D_POINT_2F {
-                                x: cx + radius,
-                                y: cy,
-                            },
-                        });
-                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                            point1: D2D_POINT_2F {
-                                x: cx + radius,
-                                y: cy + k,
-                            },
-                            point2: D2D_POINT_2F {
-                                x: cx + k,
-                                y: cy + radius,
-                            },
-                            point3: D2D_POINT_2F {
-                                x: cx,
-                                y: cy + radius,
-                            },
-                        });
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        rt.FillGeometry(&path, brush, None);
-                    }
-                }
+                let mut prev = Matrix3x2::default();
+                rt.GetTransform(&mut prev);
+                let local = Matrix3x2 {
+                    M11: radius,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: radius,
+                    M31: cx,
+                    M32: cy,
+                };
+                rt.SetTransform(&(local * prev));
+                rt.FillGeometry(&res.icon_contrast_half, brush, None);
+                rt.SetTransform(&prev);
             }
             IconKind::Volume | IconKind::VolumeMuted => {
-                if let Ok(path) = res.d2d_factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        sink.BeginFigure(
-                            D2D_POINT_2F {
-                                x: cx - radius * 0.78,
-                                y: cy - radius * 0.32,
-                            },
-                            D2D1_FIGURE_BEGIN_FILLED,
-                        );
-                        sink.AddLine(D2D_POINT_2F {
-                            x: cx - radius * 0.38,
-                            y: cy - radius * 0.32,
-                        });
-                        sink.AddLine(D2D_POINT_2F {
-                            x: cx + radius * 0.08,
-                            y: cy - radius * 0.72,
-                        });
-                        sink.AddLine(D2D_POINT_2F {
-                            x: cx + radius * 0.08,
-                            y: cy + radius * 0.72,
-                        });
-                        sink.AddLine(D2D_POINT_2F {
-                            x: cx - radius * 0.38,
-                            y: cy + radius * 0.32,
-                        });
-                        sink.AddLine(D2D_POINT_2F {
-                            x: cx - radius * 0.78,
-                            y: cy + radius * 0.32,
-                        });
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        rt.DrawGeometry(&path, brush, sw * 0.9, Some(&res.round_stroke));
-                    }
-                }
+                let mut prev = Matrix3x2::default();
+                rt.GetTransform(&mut prev);
+                let local = Matrix3x2 {
+                    M11: radius,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: radius,
+                    M31: cx,
+                    M32: cy,
+                };
+                rt.SetTransform(&(local * prev));
+                rt.DrawGeometry(
+                    &res.icon_volume_body,
+                    brush,
+                    (sw * 0.9) / radius.max(0.001),
+                    Some(&res.round_stroke),
+                );
+                rt.SetTransform(&prev);
                 if matches!(icon, IconKind::Volume) {
                     rt.DrawLine(
                         D2D_POINT_2F {
@@ -6078,29 +6663,24 @@ fn draw_vector_icon(
             IconKind::Power => {
                 // U+E7E8 equivalent: open ring at top + vertical stem
                 let r = radius * 0.78;
-                if let Ok(path) = res.d2d_factory.CreatePathGeometry() {
-                    if let Ok(sink) = path.Open() {
-                        let start_deg = -55.0f32;
-                        let sweep_deg = 290.0f32;
-                        let segs = 18usize;
-                        for i in 0..=segs {
-                            let ang =
-                                (start_deg + sweep_deg * (i as f32 / segs as f32)).to_radians();
-                            let pt = D2D_POINT_2F {
-                                x: cx + r * ang.cos(),
-                                y: cy + r * ang.sin(),
-                            };
-                            if i == 0 {
-                                sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
-                            } else {
-                                sink.AddLine(pt);
-                            }
-                        }
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                        let _ = sink.Close();
-                        rt.DrawGeometry(&path, brush, sw, Some(&res.round_stroke));
-                    }
-                }
+                let mut prev = Matrix3x2::default();
+                rt.GetTransform(&mut prev);
+                let local = Matrix3x2 {
+                    M11: r,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: r,
+                    M31: cx,
+                    M32: cy,
+                };
+                rt.SetTransform(&(local * prev));
+                rt.DrawGeometry(
+                    &res.icon_power_arc,
+                    brush,
+                    sw / r.max(0.001),
+                    Some(&res.round_stroke),
+                );
+                rt.SetTransform(&prev);
                 rt.DrawLine(
                     D2D_POINT_2F {
                         x: cx,
@@ -6437,12 +7017,15 @@ fn make_text_format(
 
 fn draw_text(
     rt: &ID2D1RenderTarget,
+    res: &RenderResources,
     text: &str,
     fmt: &IDWriteTextFormat,
     layout_rect: &D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let mut utf16 = res.utf16_buf.borrow_mut();
+    utf16.clear();
+    utf16.extend(text.encode_utf16());
     unsafe {
         rt.DrawText(
             &utf16,
@@ -6555,5 +7138,211 @@ mod tests {
         let sr = layout.rows[0].brightness_slider;
         let hit = layout.hit_test((sr.hit.left + sr.hit.right) * 0.5, sr.center_y);
         assert_eq!(hit, PanelHit::BrightnessSlider(monitors[1].id.clone()));
+    }
+
+    #[test]
+    fn panel_layout_cache_reuses_and_invalidates_on_state_changes() {
+        let monitors = MonitorInfo::mock_monitors();
+        let mut settings = AppSettings::default();
+        let mut expanded = HashSet::new();
+        let mut cache = PanelLayoutCache::new();
+
+        {
+            let (indices, layout) = cache.get_or_compute(
+                PANEL_WIDTH_DIP,
+                &monitors,
+                &expanded,
+                &settings,
+                false,
+                None,
+            );
+            assert_eq!(layout.rows.len(), monitors.len());
+            assert_eq!(indices.len(), monitors.len());
+        }
+        assert_eq!(cache.recompute_count, 1);
+
+        // Repeated query with identical inputs must hit the cache without recomputing.
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 1);
+
+        // Expanding features invalidates and recomputes.
+        expanded.insert(monitors[0].id.clone());
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 2);
+
+        // Toggling compact panel invalidates and recomputes.
+        settings.compact_panel = true;
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 3);
+
+        // Showing a panel banner invalidates and recomputes.
+        let banner = PanelBanner {
+            severity: BannerSeverity::Warning,
+            message: "Test banner".to_string(),
+            show_retry: false,
+            quarantined_monitor_id: None,
+        };
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            Some(&banner),
+        );
+        assert_eq!(cache.recompute_count, 4);
+
+        // Explicit invalidate forces recompute even with identical inputs.
+        cache.invalidate();
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            Some(&banner),
+        );
+        assert_eq!(cache.recompute_count, 5);
+    }
+
+    #[test]
+    fn settings_layout_cache_reuses_and_invalidates_on_key_changes() {
+        let mut cache = SettingsLayoutCache::new();
+
+        let _ = cache.get_or_compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::General,
+            2,
+            1,
+            1,
+            0.0,
+            false,
+            false,
+        );
+        assert_eq!(cache.recompute_count, 1);
+
+        // Same key hits cache.
+        let _ = cache.get_or_compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::General,
+            2,
+            1,
+            1,
+            0.0,
+            false,
+            false,
+        );
+        assert_eq!(cache.recompute_count, 1);
+
+        // Switching tab recomputes.
+        let _ = cache.get_or_compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::About,
+            2,
+            1,
+            1,
+            0.0,
+            false,
+            false,
+        );
+        assert_eq!(cache.recompute_count, 2);
+
+        // Changing scroll recomputes.
+        let _ = cache.get_or_compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::About,
+            2,
+            1,
+            1,
+            24.0,
+            false,
+            false,
+        );
+        assert_eq!(cache.recompute_count, 3);
+
+        // Changing monitor count recomputes.
+        let _ = cache.get_or_compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::About,
+            3,
+            1,
+            1,
+            24.0,
+            false,
+            false,
+        );
+        assert_eq!(cache.recompute_count, 4);
+    }
+
+    #[test]
+    fn settings_general_tab_hardware_rendering_toggle_hit_tests_without_overlap() {
+        for has_warning in [false, true] {
+            let layout = SettingsLayout::compute(
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+                SettingsTab::General,
+                2,
+                0,
+                0,
+                0.0,
+                false,
+                has_warning,
+            );
+            let r = layout.toggle_hardware_rendering;
+            let cx = (r.left + r.right) * 0.5;
+            let cy = (r.top + r.bottom) * 0.5;
+            assert_eq!(
+                layout.hit_test(cx, cy),
+                SettingsHit::ToggleHardwareRendering,
+                "has_warning={has_warning}"
+            );
+            assert!(
+                layout.toggle_hardware_rendering.top > layout.toggle_hide_lid.bottom,
+                "hardware toggle overlaps hide_lid toggle (has_warning={has_warning})"
+            );
+            assert!(
+                layout.toggle_mock.top > layout.toggle_hardware_rendering.bottom,
+                "mock toggle overlaps hardware toggle (has_warning={has_warning})"
+            );
+            assert!(
+                layout.scroll_minus.top > layout.toggle_mock.bottom,
+                "scroll controls overlap mock toggle (has_warning={has_warning})"
+            );
+        }
+    }
+
+    #[test]
+    fn brush_cache_starts_empty_and_clears() {
+        let mut cache = BrushCache::new();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        cache.clear();
+        assert!(cache.is_empty());
     }
 }

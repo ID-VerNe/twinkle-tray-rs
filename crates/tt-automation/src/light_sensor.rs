@@ -10,6 +10,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 /// Errors produced by ambient light sensor backends.
 #[derive(Debug, Clone, PartialEq)]
@@ -496,17 +500,81 @@ impl WindowsAmbientLightSensor {
         Self { last_count: 0 }
     }
 
-    fn read_windows_lux() -> Result<(f64, usize), SensorError> {
+    /// Reads lux assuming COM is already initialized on the calling thread
+    /// (e.g. a dedicated MTA worker thread initialized once with `COINIT_MULTITHREADED`).
+    pub fn read_lux_in_mta(&mut self) -> Result<f64, SensorError> {
+        match Self::read_windows_lux_initialized() {
+            Ok((lux, count)) => {
+                self.last_count = count;
+                Ok(lux)
+            }
+            Err(err) => {
+                self.last_count = 0;
+                Err(err)
+            }
+        }
+    }
+
+    fn read_windows_lux_initialized() -> Result<(f64, usize), SensorError> {
         use windows::Win32::Devices::Sensors::{
             ISensorManager, SensorManager, SENSOR_DATA_TYPE_LIGHT_LEVEL_LUX,
             SENSOR_TYPE_AMBIENT_LIGHT,
         };
-        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_MULTITHREADED,
-        };
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
         use windows::Win32::System::Variant::{VT_I4, VT_R4, VT_R8, VT_UI4};
+
+        unsafe {
+            let manager: ISensorManager =
+                CoCreateInstance(&SensorManager, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|_| SensorError::Unavailable)?;
+
+            let collection = manager
+                .GetSensorsByType(&SENSOR_TYPE_AMBIENT_LIGHT)
+                .map_err(|_| SensorError::Unavailable)?;
+
+            let count = collection
+                .GetCount()
+                .map_err(|_| SensorError::Unavailable)?;
+            if count == 0 {
+                return Err(SensorError::Unavailable);
+            }
+
+            let sensor = collection
+                .GetAt(0)
+                .map_err(|e| SensorError::ReadFailed(format!("GetAt(0): {e}")))?;
+
+            let report = sensor
+                .GetData()
+                .map_err(|e| SensorError::ReadFailed(format!("GetData: {e}")))?;
+
+            let value = report
+                .GetSensorValue(&SENSOR_DATA_TYPE_LIGHT_LEVEL_LUX)
+                .map_err(|e| SensorError::ReadFailed(format!("GetSensorValue: {e}")))?;
+
+            let raw = &value.as_raw().Anonymous.Anonymous;
+            let lux = match raw.vt {
+                x if x == VT_R4.0 => raw.Anonymous.fltVal as f64,
+                x if x == VT_R8.0 => raw.Anonymous.dblVal,
+                x if x == VT_UI4.0 => raw.Anonymous.ulVal as f64,
+                x if x == VT_I4.0 => raw.Anonymous.lVal as f64,
+                other => {
+                    return Err(SensorError::ReadFailed(format!(
+                        "unsupported PROPVARIANT vt={other}"
+                    )));
+                }
+            };
+
+            if !lux.is_finite() || lux < 0.0 {
+                return Err(SensorError::InvalidReading(lux));
+            }
+
+            Ok((lux, count as usize))
+        }
+    }
+
+    fn read_windows_lux() -> Result<(f64, usize), SensorError> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -517,53 +585,7 @@ impl WindowsAmbientLightSensor {
                 )));
             }
 
-            let result = (|| -> Result<(f64, usize), SensorError> {
-                let manager: ISensorManager =
-                    CoCreateInstance(&SensorManager, None, CLSCTX_INPROC_SERVER)
-                        .map_err(|_| SensorError::Unavailable)?;
-
-                let collection = manager
-                    .GetSensorsByType(&SENSOR_TYPE_AMBIENT_LIGHT)
-                    .map_err(|_| SensorError::Unavailable)?;
-
-                let count = collection
-                    .GetCount()
-                    .map_err(|_| SensorError::Unavailable)?;
-                if count == 0 {
-                    return Err(SensorError::Unavailable);
-                }
-
-                let sensor = collection
-                    .GetAt(0)
-                    .map_err(|e| SensorError::ReadFailed(format!("GetAt(0): {e}")))?;
-
-                let report = sensor
-                    .GetData()
-                    .map_err(|e| SensorError::ReadFailed(format!("GetData: {e}")))?;
-
-                let value = report
-                    .GetSensorValue(&SENSOR_DATA_TYPE_LIGHT_LEVEL_LUX)
-                    .map_err(|e| SensorError::ReadFailed(format!("GetSensorValue: {e}")))?;
-
-                let raw = &value.as_raw().Anonymous.Anonymous;
-                let lux = match raw.vt {
-                    x if x == VT_R4.0 => raw.Anonymous.fltVal as f64,
-                    x if x == VT_R8.0 => raw.Anonymous.dblVal,
-                    x if x == VT_UI4.0 => raw.Anonymous.ulVal as f64,
-                    x if x == VT_I4.0 => raw.Anonymous.lVal as f64,
-                    other => {
-                        return Err(SensorError::ReadFailed(format!(
-                            "unsupported PROPVARIANT vt={other}"
-                        )));
-                    }
-                };
-
-                if !lux.is_finite() || lux < 0.0 {
-                    return Err(SensorError::InvalidReading(lux));
-                }
-
-                Ok((lux, count as usize))
-            })();
+            let result = Self::read_windows_lux_initialized();
 
             if should_uninit {
                 CoUninitialize();
@@ -621,6 +643,166 @@ pub struct WindowsAmbientLightSensor;
 impl WindowsAmbientLightSensor {
     pub fn new() -> Self {
         Self
+    }
+
+    pub fn read_lux_in_mta(&mut self) -> Result<f64, SensorError> {
+        Err(SensorError::Unavailable)
+    }
+}
+
+#[derive(Default)]
+struct SensorWorkerState {
+    pending_kind: Option<SensorKind>,
+    shutdown: bool,
+}
+
+/// Dedicated background ambient light sensor polling worker.
+///
+/// Initializes COM once with `COINIT_MULTITHREADED` on Windows and deduplicates
+/// in-flight poll requests so slow hardware sensor reads never pile up or block
+/// the UI thread.
+pub struct LightSensorWorker {
+    shared: Arc<(Mutex<SensorWorkerState>, Condvar)>,
+    in_flight: Arc<AtomicBool>,
+    rx: Mutex<Receiver<Option<f64>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LightSensorWorker {
+    /// Starts the background polling thread using the real Windows COM sensor
+    /// (for [`SensorKind::Windows`]) and [`FakeLightSensor`] (for [`SensorKind::Fake`]).
+    pub fn start(on_reading: Option<Box<dyn Fn() + Send + 'static>>) -> Self {
+        let mut win_sensor = WindowsAmbientLightSensor::new();
+        let mut fake_sensor = FakeLightSensor::new(220.0);
+        Self::start_with_reader(
+            Box::new(move |kind| match kind {
+                SensorKind::Fake => fake_sensor.read_lux().ok(),
+                SensorKind::Windows | SensorKind::Yocto => win_sensor.read_lux_in_mta().ok(),
+            }),
+            on_reading,
+        )
+    }
+
+    /// Starts the background polling thread with a custom reader closure (used in tests).
+    pub fn start_with_reader(
+        mut reader: Box<dyn FnMut(SensorKind) -> Option<f64> + Send + 'static>,
+        on_reading: Option<Box<dyn Fn() + Send + 'static>>,
+    ) -> Self {
+        let shared = Arc::new((Mutex::new(SensorWorkerState::default()), Condvar::new()));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<Option<f64>>();
+
+        let worker_shared = shared.clone();
+        let worker_in_flight = in_flight.clone();
+        let handle = thread::Builder::new()
+            .name("tt-light-sensor".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                let com_initialized = unsafe {
+                    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+                    CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()
+                };
+
+                let (lock, cv) = &*worker_shared;
+                loop {
+                    let kind = {
+                        let Ok(mut state) = lock.lock() else {
+                            break;
+                        };
+                        loop {
+                            if state.shutdown {
+                                break None;
+                            }
+                            if let Some(k) = state.pending_kind.take() {
+                                break Some(k);
+                            }
+                            let Ok(guard) = cv.wait(state) else {
+                                break None;
+                            };
+                            state = guard;
+                        }
+                    };
+
+                    let Some(kind) = kind else {
+                        break;
+                    };
+
+                    let reading = reader(kind);
+                    worker_in_flight.store(false, Ordering::Release);
+                    let _ = tx.send(reading);
+                    if let Some(cb) = on_reading.as_ref() {
+                        cb();
+                    }
+                }
+
+                worker_in_flight.store(false, Ordering::Release);
+
+                #[cfg(windows)]
+                if com_initialized {
+                    unsafe {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            shared,
+            in_flight,
+            rx: Mutex::new(rx),
+            handle,
+        }
+    }
+
+    /// Requests a non-blocking sensor poll on the background thread.
+    ///
+    /// Returns `true` if a new poll was scheduled, or `false` if a poll is already
+    /// in flight (deduplicated) or the worker is shutting down.
+    pub fn request_poll(&self, kind: SensorKind) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            if state.shutdown {
+                self.in_flight.store(false, Ordering::Release);
+                return false;
+            }
+            state.pending_kind = Some(kind);
+            cv.notify_one();
+            true
+        } else {
+            self.in_flight.store(false, Ordering::Release);
+            false
+        }
+    }
+
+    /// Non-blocking check for the next completed sensor reading.
+    pub fn try_recv(&self) -> Option<Option<f64>> {
+        self.rx.lock().ok().and_then(|rx| rx.try_recv().ok())
+    }
+
+    /// Stops the background polling thread and joins it cleanly.
+    pub fn shutdown(&mut self) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.shutdown = true;
+            state.pending_kind = None;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LightSensorWorker {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -992,5 +1174,64 @@ mod tests {
         // Full 0..1000 lux, 0..100% produces clean 2-point diagonal
         let diag = build_lux_preview_points(0.0, 1000.0, 0, 100);
         assert_eq!(diag, vec![(0.0, 0), (1000.0, 100)]);
+    }
+
+    #[test]
+    fn light_sensor_worker_deduplicates_in_flight_polls_and_shuts_down_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_worker = calls.clone();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (notified_tx, notified_rx) = mpsc::channel::<()>();
+
+        let mut worker = LightSensorWorker::start_with_reader(
+            Box::new(move |kind| {
+                let n = calls_worker.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                }
+                match kind {
+                    SensorKind::Fake => Some(250.0 + n as f64),
+                    SensorKind::Windows | SensorKind::Yocto => Some(100.0 + n as f64),
+                }
+            }),
+            Some(Box::new(move || {
+                let _ = notified_tx.send(());
+            })),
+        );
+
+        let t0 = Instant::now();
+        assert!(worker.request_poll(SensorKind::Windows));
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first poll should start on worker thread");
+
+        // While first poll is blocked, additional requests are deduplicated immediately.
+        assert!(!worker.request_poll(SensorKind::Windows));
+        assert!(!worker.request_poll(SensorKind::Fake));
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // Unblock the first poll and verify reading arrives.
+        let _ = release_tx.send(());
+        notified_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("notify callback should fire");
+        assert_eq!(worker.try_recv(), Some(Some(100.0)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Once completed, a new poll is accepted.
+        assert!(worker.request_poll(SensorKind::Fake));
+        notified_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second notify callback should fire");
+        assert_eq!(worker.try_recv(), Some(Some(251.0)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        worker.shutdown();
+        assert!(!worker.request_poll(SensorKind::Fake));
     }
 }

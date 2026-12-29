@@ -23,9 +23,10 @@ use windows::Win32::System::Com::{
 use crate::ipc::WorkerStatus;
 use crate::memory::{current_process_memory, MemoryStats};
 use crate::renderer::{
-    draw_brightness_panel, draw_overlay, draw_settings_window, overlay_dimensions, PanelHit,
-    PanelLayout, PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsRenderState,
-    SettingsTab, UpdateViewState, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    draw_brightness_panel, draw_overlay, draw_settings_window, overlay_dimensions, BrushCache,
+    PanelHit, PanelLayout, PanelRenderState, PanelStrings, RenderResources, SettingsHit,
+    SettingsLayout, SettingsRenderState, SettingsTab, UpdateViewState, PANEL_WIDTH_DIP,
+    SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark};
 
@@ -175,8 +176,10 @@ unsafe fn render_panel_inner(
     let strings = PanelStrings::default();
 
     render_to_png(&res, output_path, layout.width, layout.height, |rt| {
+        let mut brushes = BrushCache::new();
         let state = PanelRenderState {
             monitors: &monitors,
+            visible_indices: None,
             settings: &settings,
             worker_status: WorkerStatus::Mock,
             expanded_features: &expanded,
@@ -187,7 +190,7 @@ unsafe fn render_panel_inner(
             banner: None,
             strings: &strings,
         };
-        draw_brightness_panel(rt, &res, &palette, &state, &layout);
+        draw_brightness_panel(rt, &res, &mut brushes, &palette, &state, &layout);
     })
 }
 
@@ -220,12 +223,25 @@ unsafe fn render_settings_inner(
         private_mb: 1.18,
     });
 
+    let layout = SettingsLayout::compute(
+        SETTINGS_WIDTH_DIP,
+        SETTINGS_HEIGHT_DIP,
+        tab,
+        monitors.len(),
+        settings.adjustment_times.len(),
+        settings.hotkeys.len(),
+        0.0,
+        false,
+        false,
+    );
+
     render_to_png(
         &res,
         output_path,
         SETTINGS_WIDTH_DIP,
         SETTINGS_HEIGHT_DIP,
         |rt| {
+            let mut brushes = BrushCache::new();
             let state = SettingsRenderState {
                 settings: &settings,
                 monitors: &monitors,
@@ -236,7 +252,6 @@ unsafe fn render_settings_inner(
                 current_lux: Some(285.0),
                 hovered: SettingsHit::None,
                 backdrop_transparent: false,
-                scroll_y: 0.0,
                 update: UpdateViewState {
                     app_version: "2026.1229.181200",
                     storage_path: "%LOCALAPPDATA%\\TwinkleTrayRs",
@@ -247,17 +262,9 @@ unsafe fn render_settings_inner(
                 },
                 report_status: None,
                 settings_warning: None,
-                reset_confirm_pending: false,
                 strings: &strings,
             };
-            draw_settings_window(
-                rt,
-                &res,
-                &palette,
-                &state,
-                SETTINGS_WIDTH_DIP,
-                SETTINGS_HEIGHT_DIP,
-            );
+            draw_settings_window(rt, &res, &mut brushes, &palette, &state, &layout);
         },
     )
 }
@@ -278,7 +285,17 @@ unsafe fn render_overlay_inner(
     let (width, height) = overlay_dimensions(monitors.len(), classic);
 
     render_to_png(&res, output_path, width, height, |rt| {
-        draw_overlay(rt, &res, &palette, &monitors, width, height, classic);
+        let mut brushes = BrushCache::new();
+        draw_overlay(
+            rt,
+            &res,
+            &mut brushes,
+            &palette,
+            &monitors,
+            width,
+            height,
+            classic,
+        );
     })
 }
 
