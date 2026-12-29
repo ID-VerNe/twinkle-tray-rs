@@ -95,6 +95,78 @@ pub fn get_brightness_from_lux(lux: f64, min_lux: f64, max_lux: f64) -> u8 {
     (((lux - min_lux) / span) * 100.0).clamp(0.0, 100.0).round() as u8
 }
 
+/// Evaluate ambient `lux` against bounded `[min_lux, max_lux]` and `[min_brightness, max_brightness]`
+/// using [`LuxCurve::linear`].
+///
+/// - When `lux`, `min_lux`, or `max_lux` is non-finite, or `min_lux >= max_lux`, returns clamped
+///   `min_brightness` without dividing by zero.
+pub fn get_brightness_from_lux_bounds(
+    lux: f64,
+    min_lux: f64,
+    max_lux: f64,
+    min_brightness: u8,
+    max_brightness: u8,
+) -> u8 {
+    let lo = min_brightness.min(100);
+    let hi = max_brightness.min(100).max(lo);
+    if !lux.is_finite() || !min_lux.is_finite() || !max_lux.is_finite() || max_lux <= min_lux {
+        return lo;
+    }
+    LuxCurve::linear(min_lux, max_lux).evaluate(lux, lo, hi)
+}
+
+/// Build preview points `(lux, brightness)` for the active bounded lux ramp across `0.0..=max_lux`
+/// matching [`get_brightness_from_lux_bounds`].
+pub fn build_lux_preview_points(
+    min_lux: f64,
+    max_lux: f64,
+    min_brightness: u8,
+    max_brightness: u8,
+) -> Vec<(f64, u8)> {
+    let lo = min_brightness.min(100);
+    let hi = max_brightness.min(100).max(lo);
+    let safe_max = if max_lux.is_finite() && max_lux > 0.0 {
+        max_lux
+    } else {
+        1.0
+    };
+
+    if !min_lux.is_finite() || !max_lux.is_finite() || max_lux <= min_lux || lo == hi {
+        return vec![(0.0, lo), (safe_max, lo)];
+    }
+
+    let span = max_lux - min_lux;
+    let ramp_start = (min_lux + (lo as f64 / 100.0) * span).clamp(0.0, safe_max);
+    let ramp_end = (min_lux + (hi as f64 / 100.0) * span).clamp(ramp_start, safe_max);
+
+    let mut pts: Vec<(f64, u8)> = Vec::with_capacity(4);
+    let push_pt = |pts: &mut Vec<(f64, u8)>, x: f64, y: u8| {
+        if let Some(last) = pts.last_mut() {
+            if (last.0 - x).abs() <= f64::EPSILON {
+                last.1 = y;
+                return;
+            }
+        }
+        pts.push((x, y));
+    };
+
+    let y_at_zero = get_brightness_from_lux_bounds(0.0, min_lux, max_lux, lo, hi);
+    push_pt(&mut pts, 0.0, y_at_zero);
+    if ramp_start > 0.0 && ramp_start < safe_max {
+        push_pt(&mut pts, ramp_start, lo);
+    }
+    if ramp_end > ramp_start && ramp_end < safe_max {
+        push_pt(&mut pts, ramp_end, hi);
+    }
+    let y_at_max = get_brightness_from_lux_bounds(safe_max, min_lux, max_lux, lo, hi);
+    push_pt(&mut pts, safe_max, y_at_max);
+
+    if pts.len() < 2 {
+        pts.push((safe_max, y_at_max));
+    }
+    pts
+}
+
 /// Piecewise-linear curve interpolation with min/max brightness clamping.
 pub fn get_brightness_from_curve(
     lux: f64,
@@ -854,5 +926,71 @@ mod tests {
             ) => {}
             Err(other) => panic!("unexpected error variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lux_bounds_linear_mapping_and_clamping() {
+        // Linear ramp from 100..500 lux, clamped to 20..80%
+        assert_eq!(
+            get_brightness_from_lux_bounds(0.0, 100.0, 500.0, 20, 80),
+            20
+        );
+        assert_eq!(
+            get_brightness_from_lux_bounds(100.0, 100.0, 500.0, 20, 80),
+            20
+        );
+        assert_eq!(
+            get_brightness_from_lux_bounds(300.0, 100.0, 500.0, 20, 80),
+            50
+        );
+        assert_eq!(
+            get_brightness_from_lux_bounds(460.0, 100.0, 500.0, 20, 80),
+            80
+        );
+        assert_eq!(
+            get_brightness_from_lux_bounds(900.0, 100.0, 500.0, 20, 80),
+            80
+        );
+    }
+
+    #[test]
+    fn lux_bounds_handles_equal_inverted_and_non_finite() {
+        // Equal or inverted bounds safely clamp to min_brightness without dividing by zero
+        assert_eq!(
+            get_brightness_from_lux_bounds(250.0, 500.0, 500.0, 15, 90),
+            15
+        );
+        assert_eq!(
+            get_brightness_from_lux_bounds(250.0, 600.0, 200.0, 15, 90),
+            15
+        );
+        // Non-finite lux or bounds return clamped min_brightness
+        assert_eq!(
+            get_brightness_from_lux_bounds(f64::NAN, 0.0, 1000.0, 12, 95),
+            12
+        );
+        assert_eq!(
+            get_brightness_from_lux_bounds(f64::INFINITY, 0.0, 1000.0, 12, 95),
+            12
+        );
+        assert_eq!(
+            get_brightness_from_lux_bounds(100.0, f64::NAN, 1000.0, 12, 95),
+            12
+        );
+    }
+
+    #[test]
+    fn lux_preview_points_match_bounded_ramp() {
+        let pts = build_lux_preview_points(100.0, 500.0, 20, 80);
+        // Ramp starts at 100 + 0.2 * 400 = 180 lux (20%), ends at 100 + 0.8 * 400 = 420 lux (80%)
+        assert_eq!(pts, vec![(0.0, 20), (180.0, 20), (420.0, 80), (500.0, 80)]);
+
+        // Equal bounds produce a flat preview line at min_brightness
+        let flat = build_lux_preview_points(300.0, 300.0, 25, 90);
+        assert_eq!(flat, vec![(0.0, 25), (300.0, 25)]);
+
+        // Full 0..1000 lux, 0..100% produces clean 2-point diagonal
+        let diag = build_lux_preview_points(0.0, 1000.0, 0, 100);
+        assert_eq!(diag, vec![(0.0, 0), (1000.0, 100)]);
     }
 }

@@ -253,30 +253,31 @@ pub fn remap_from_hardware(hw_percent: u8, min: u8, max: u8) -> u8 {
         .clamp(0.0, 100.0) as u8
 }
 
-/// Applies piecewise-linear calibration curve interpolation matching Twinkle Tray's `Utils.getCalibratedValue`.
-///
-/// - Clamps `val` to `[0.0, 100.0]`.
-/// - Inserts `(0.0, 0.0)` and `(100.0, 100.0)` if absent.
-/// - Sorts control points by input (`p.0`).
-/// - When `reverse` is `false`, maps input -> output; when `true`, maps output -> input
-///   (returning the midpoint input if a segment has equal outputs).
-pub fn get_calibrated_value(val: f64, points: &[(f64, f64)], reverse: bool) -> f64 {
-    let target = val.clamp(0.0, 100.0);
-    let mut curve: Vec<(f64, f64)> = points
-        .iter()
-        .copied()
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
-        .map(|(x, y)| (x.clamp(0.0, 100.0), y.clamp(0.0, 100.0)))
-        .collect();
-
-    if !curve.iter().any(|(x, _)| *x == 0.0) {
-        curve.push((0.0, 0.0));
+#[inline]
+fn is_normalized_curve(points: &[(f64, f64)]) -> bool {
+    if points.len() < 2 {
+        return false;
     }
-    if !curve.iter().any(|(x, _)| *x == 100.0) {
-        curve.push((100.0, 100.0));
+    let mut prev_x: Option<f64> = None;
+    for &(x, y) in points {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !(0.0..=100.0).contains(&x)
+            || !(0.0..=100.0).contains(&y)
+        {
+            return false;
+        }
+        if let Some(px) = prev_x {
+            if px.total_cmp(&x) == std::cmp::Ordering::Greater {
+                return false;
+            }
+        }
+        prev_x = Some(x);
     }
-    curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+    points[0].0 == 0.0 && points[points.len() - 1].0 == 100.0
+}
 
+fn interpolate_curve(target: f64, curve: &[(f64, f64)], reverse: bool) -> f64 {
     if reverse {
         for w in curve.windows(2) {
             let (x0, y0) = w[0];
@@ -310,6 +311,40 @@ pub fn get_calibrated_value(val: f64, points: &[(f64, f64)], reverse: bool) -> f
     }
 
     target
+}
+
+/// Applies piecewise-linear calibration curve interpolation matching Twinkle Tray's `Utils.getCalibratedValue`.
+///
+/// - Clamps `val` to `[0.0, 100.0]`.
+/// - Inserts `(0.0, 0.0)` and `(100.0, 100.0)` if absent.
+/// - Sorts control points by input (`p.0`).
+/// - When `reverse` is `false`, maps input -> output; when `true`, maps output -> input
+///   (returning the midpoint input if a segment has equal outputs).
+pub fn get_calibrated_value(val: f64, points: &[(f64, f64)], reverse: bool) -> f64 {
+    let target = val.clamp(0.0, 100.0);
+    if points.is_empty() {
+        return target;
+    }
+    if is_normalized_curve(points) {
+        return interpolate_curve(target, points, reverse);
+    }
+
+    let mut curve: Vec<(f64, f64)> = points
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .map(|(x, y)| (x.clamp(0.0, 100.0), y.clamp(0.0, 100.0)))
+        .collect();
+
+    if !curve.iter().any(|(x, _)| *x == 0.0) {
+        curve.push((0.0, 0.0));
+    }
+    if !curve.iter().any(|(x, _)| *x == 100.0) {
+        curve.push((100.0, 100.0));
+    }
+    curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    interpolate_curve(target, &curve, reverse)
 }
 
 /// Splits a UI brightness percentage across hardware brightness and software gamma

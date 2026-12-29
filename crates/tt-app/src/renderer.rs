@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use tt_core::{
-    percent_to_sdr_nits, resolve_remap, uses_gamma_slider, AppSettings, BackdropMode, MonitorInfo,
-    MonitorType, OverlayStyle, ThemeMode,
+    percent_to_sdr_nits, resolve_remap, uses_gamma_slider, AppSettings, AutomationPriority,
+    BackdropMode, MonitorInfo, MonitorType, OverlayStyle, ScheduleTransitionSpeed, ThemeMode,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -430,6 +430,10 @@ pub enum SettingsHit {
     SunCalcLatPlus,
     SunCalcLonMinus,
     SunCalcLonPlus,
+    TimeSpeedCycle,
+    TimeToggleAnimate,
+    TimeToggleWakeCatchup,
+    TimePriorityCycle,
     // Hotkeys
     HotkeyToggle(usize),
     HotkeyCycleAction(usize),
@@ -1020,6 +1024,11 @@ pub struct SettingsLayout {
     pub lat_plus: D2D_RECT_F,
     pub lon_minus: D2D_RECT_F,
     pub lon_plus: D2D_RECT_F,
+    pub time_options_card: D2D_RECT_F,
+    pub time_speed_btn: D2D_RECT_F,
+    pub time_animate_toggle: D2D_RECT_F,
+    pub time_wake_toggle: D2D_RECT_F,
+    pub time_priority_btn: D2D_RECT_F,
     // Hotkeys
     pub hotkey_rows: Vec<HotkeyRowLayout>,
     pub hotkey_add_btn: D2D_RECT_F,
@@ -1151,10 +1160,18 @@ impl SettingsLayout {
         } else {
             monitors_len as f32 * card_h + (monitors_len - 1) as f32 * card_gap + 8.0
         };
-        let max_scroll = if active_tab == SettingsTab::Monitors {
-            (total_mon_h - vp_h).max(0.0)
-        } else {
-            0.0
+        let total_time_h = {
+            let rules_h = if rules_len == 0 {
+                44.0
+            } else {
+                rules_len.min(6) as f32 * 52.0
+            };
+            rules_h + 6.0 + 30.0 + 10.0 + 74.0 + 12.0
+        };
+        let max_scroll = match active_tab {
+            SettingsTab::Monitors => (total_mon_h - vp_h).max(0.0),
+            SettingsTab::TimeAdjustments => (total_time_h - vp_h).max(0.0),
+            _ => 0.0,
         };
         let clamped_scroll = scroll_y.clamp(0.0, max_scroll);
 
@@ -1263,8 +1280,13 @@ impl SettingsLayout {
         let toggle_feat_power = rect(toggle_left, 238.0, content_right, 238.0 + toggle_h);
 
         // Time Adjustments tab
+        let time_scroll = if active_tab == SettingsTab::TimeAdjustments {
+            clamped_scroll
+        } else {
+            0.0
+        };
         let mut time_rows = Vec::with_capacity(rules_len.min(6));
-        let mut ty = 74.0;
+        let mut ty = 74.0 - time_scroll;
         for _ in 0..rules_len.min(6) {
             let row = rect(content_left, ty, content_right, ty + 44.0);
             let sy = ty + 10.0;
@@ -1304,12 +1326,12 @@ impl SettingsLayout {
             });
             ty += 52.0;
         }
-        let time_add_btn = rect(
-            content_left,
-            (ty + 6.0).min(height - 96.0),
-            content_left + 116.0,
-            (ty + 36.0).min(height - 66.0),
-        );
+        let add_top = if rules_len == 0 {
+            76.0 - time_scroll + 44.0
+        } else {
+            ty + 6.0
+        };
+        let time_add_btn = rect(content_left, add_top, content_left + 116.0, add_top + 30.0);
         let coord_y = time_add_btn.top + 3.0;
         let lon_plus = rect(content_right - 24.0, coord_y, content_right, coord_y + 24.0);
         let lon_minus = rect(
@@ -1329,6 +1351,25 @@ impl SettingsLayout {
             coord_y,
             lat_plus.left - 46.0,
             coord_y + 24.0,
+        );
+        let opt_top = time_add_btn.bottom + 10.0;
+        let time_options_card = rect(content_left, opt_top, content_right, opt_top + 74.0);
+        let mid_x = content_left + (content_right - content_left) * 0.54;
+        let opt_r1_y = opt_top + 10.0;
+        let opt_r2_y = opt_top + 42.0;
+        let time_speed_btn = rect(mid_x - 102.0, opt_r1_y, mid_x - 12.0, opt_r1_y + 24.0);
+        let time_animate_toggle = rect(
+            content_right - 12.0 - toggle_w,
+            opt_r1_y + 1.5,
+            content_right - 12.0,
+            opt_r1_y + 1.5 + toggle_h,
+        );
+        let time_priority_btn = rect(mid_x - 144.0, opt_r2_y, mid_x - 12.0, opt_r2_y + 24.0);
+        let time_wake_toggle = rect(
+            content_right - 12.0 - toggle_w,
+            opt_r2_y + 1.5,
+            content_right - 12.0,
+            opt_r2_y + 1.5 + toggle_h,
         );
 
         // Hotkeys tab
@@ -1468,6 +1509,11 @@ impl SettingsLayout {
             lat_plus,
             lon_minus,
             lon_plus,
+            time_options_card,
+            time_speed_btn,
+            time_animate_toggle,
+            time_wake_toggle,
+            time_priority_btn,
             hotkey_rows,
             hotkey_add_btn,
             hotkey_step_minus,
@@ -1635,6 +1681,9 @@ impl SettingsLayout {
                 }
             }
             SettingsTab::TimeAdjustments => {
+                if !hit_rect(self.viewport, x, y) {
+                    return SettingsHit::None;
+                }
                 for (i, row) in self.time_rows.iter().enumerate() {
                     if hit_rect(row.time_minus, x, y) {
                         return SettingsHit::TimeRuleTimeMinus(i);
@@ -1672,6 +1721,18 @@ impl SettingsLayout {
                 }
                 if hit_rect(self.lon_plus, x, y) {
                     return SettingsHit::SunCalcLonPlus;
+                }
+                if hit_rect(self.time_speed_btn, x, y) {
+                    return SettingsHit::TimeSpeedCycle;
+                }
+                if hit_rect(self.time_animate_toggle, x, y) {
+                    return SettingsHit::TimeToggleAnimate;
+                }
+                if hit_rect(self.time_wake_toggle, x, y) {
+                    return SettingsHit::TimeToggleWakeCatchup;
+                }
+                if hit_rect(self.time_priority_btn, x, y) {
+                    return SettingsHit::TimePriorityCycle;
                 }
             }
             SettingsTab::Hotkeys => {
@@ -3896,12 +3957,18 @@ unsafe fn draw_tab_time(
         muted: muted_brush,
     } = brushes;
     let s = state.strings;
+    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
     if state.settings.adjustment_times.is_empty() {
         draw_text(
             rt,
             &s.no_rules_hint,
             &res.fmt_body,
-            &rect(layout.content_left, 80.0, layout.content_right, 118.0),
+            &rect(
+                layout.content_left,
+                80.0 - layout.scroll_y,
+                layout.content_right,
+                118.0 - layout.scroll_y,
+            ),
             muted_brush,
         );
     } else {
@@ -4086,6 +4153,132 @@ unsafe fn draw_tab_time(
         false,
         state.hovered == SettingsHit::SunCalcLonPlus,
     );
+
+    // Scheduling options card (transition speed, continuous LERP, sensor priority, wake catch-up)
+    let card = layout.time_options_card;
+    draw_card_bg(rt, palette, card);
+    let mid_x = layout.content_left + (layout.content_right - layout.content_left) * 0.54;
+    let speed_lbl = match state.settings.adjustment_time_speed {
+        ScheduleTransitionSpeed::Instant => "Instant",
+        ScheduleTransitionSpeed::Slow => "Slow",
+        ScheduleTransitionSpeed::Medium => "Medium",
+        ScheduleTransitionSpeed::Fast => "Fast",
+        ScheduleTransitionSpeed::VeryFast => "Very Fast",
+    };
+    draw_text(
+        rt,
+        "Transition",
+        &res.fmt_caption,
+        &rect(
+            card.left + 12.0,
+            layout.time_speed_btn.top,
+            layout.time_speed_btn.left - 6.0,
+            layout.time_speed_btn.bottom,
+        ),
+        sec_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.time_speed_btn,
+        speed_lbl,
+        state.settings.adjustment_time_speed != ScheduleTransitionSpeed::Instant,
+        state.hovered == SettingsHit::TimeSpeedCycle,
+    );
+
+    draw_text(
+        rt,
+        "Continuous LERP",
+        &res.fmt_caption,
+        &rect(
+            mid_x + 8.0,
+            layout.time_speed_btn.top,
+            layout.time_animate_toggle.left - 8.0,
+            layout.time_speed_btn.bottom,
+        ),
+        sec_brush,
+    );
+    draw_toggle(
+        rt,
+        palette,
+        layout.time_animate_toggle,
+        state.settings.adjustment_time_animate,
+        state.hovered == SettingsHit::TimeToggleAnimate,
+    );
+
+    let prio_lbl = match state.settings.automation_priority {
+        AutomationPriority::LightSensorWithScheduleFallback => "Sensor + Fallback",
+        AutomationPriority::ScheduleOverridesLightSensor => "Schedule First",
+        AutomationPriority::ScheduleCapsLightSensor => "Schedule Caps",
+    };
+    draw_text(
+        rt,
+        "Sensor Mode",
+        &res.fmt_caption,
+        &rect(
+            card.left + 12.0,
+            layout.time_priority_btn.top,
+            layout.time_priority_btn.left - 6.0,
+            layout.time_priority_btn.bottom,
+        ),
+        sec_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        palette,
+        layout.time_priority_btn,
+        prio_lbl,
+        true,
+        state.hovered == SettingsHit::TimePriorityCycle,
+    );
+
+    draw_text(
+        rt,
+        "Wake Catch-up",
+        &res.fmt_caption,
+        &rect(
+            mid_x + 8.0,
+            layout.time_priority_btn.top,
+            layout.time_wake_toggle.left - 8.0,
+            layout.time_priority_btn.bottom,
+        ),
+        sec_brush,
+    );
+    draw_toggle(
+        rt,
+        palette,
+        layout.time_wake_toggle,
+        state.settings.check_time_at_startup_after_sleep,
+        state.hovered == SettingsHit::TimeToggleWakeCatchup,
+    );
+
+    rt.PopAxisAlignedClip();
+
+    if layout.max_scroll > 0.0 {
+        let vp_h = (layout.viewport.bottom - layout.viewport.top).max(1.0);
+        let total_h = vp_h + layout.max_scroll;
+        let thumb_h = (vp_h * (vp_h / total_h)).max(28.0);
+        let track_y =
+            layout.viewport.top + (layout.scroll_y / layout.max_scroll) * (vp_h - thumb_h);
+        let bar_r = rect(
+            layout.content_right + 8.0,
+            track_y,
+            layout.content_right + 12.0,
+            track_y + thumb_h,
+        );
+        if let Ok(sb_b) = rt.CreateSolidColorBrush(&palette.text_muted, None) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: bar_r,
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &sb_b,
+            );
+        }
+    }
 }
 
 unsafe fn draw_tab_hotkeys(
@@ -4433,11 +4626,17 @@ unsafe fn draw_tab_sensor(
             None,
         );
     }
-    if cfg.curve.len() >= 2 {
+    let preview_points = tt_automation::light_sensor::build_lux_preview_points(
+        cfg.min_lux,
+        cfg.max_lux,
+        cfg.min_brightness,
+        cfg.max_brightness,
+    );
+    if preview_points.len() >= 2 {
         let max_lux = cfg.max_lux.max(1.0);
         if let Ok(accent) = rt.CreateSolidColorBrush(&palette.accent_fill, None) {
             let mut prev: Option<D2D_POINT_2F> = None;
-            for (lux, pct) in &cfg.curve {
+            for (lux, pct) in &preview_points {
                 let x = gx + ((*lux / max_lux).clamp(0.0, 1.0) as f32) * gw;
                 let y = gy + gh - ((*pct as f32 / 100.0).clamp(0.0, 1.0)) * gh;
                 let pt = D2D_POINT_2F { x, y };
