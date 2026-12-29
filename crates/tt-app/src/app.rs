@@ -28,7 +28,11 @@ use tt_core::{
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
 use tt_platform::cli::{BrightnessOp, CliArgs};
-use tt_platform::hotkey::{parse_accelerator, register_hotkey, unregister_hotkey};
+use tt_platform::hotkey::{
+    apply_offset, format_accelerator, is_modifier_vk, parse_accelerator, register_hotkey,
+    unregister_hotkey, HotkeyCombo, HotkeyCycleState, MOD_ALT as HK_MOD_ALT,
+    MOD_CONTROL as HK_MOD_CONTROL, MOD_SHIFT as HK_MOD_SHIFT, MOD_WIN as HK_MOD_WIN,
+};
 use tt_platform::pipe::{NamedPipeServer, PipeRequest};
 use tt_platform::single_instance::decode_copydata;
 use tt_platform::udp::UdpCommandServer;
@@ -60,8 +64,9 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -75,10 +80,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
     WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
-    WM_QUIT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_QUIT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use crate::ipc::{
@@ -88,11 +94,12 @@ use crate::memory::{
     current_process_memory, memory_stats_pair_display_eq, process_memory_by_pid, MemoryStats,
 };
 use crate::renderer::{
-    draw_brightness_panel, draw_overlay, draw_settings_window, overlay_dimensions, BannerSeverity,
-    BrushCache, PanelBanner, PanelHit, PanelLayout, PanelLayoutCache, PanelRenderState,
-    PanelStrings, RenderResources, SettingsHit, SettingsLayout, SettingsLayoutCache,
-    SettingsRenderState, SettingsTab, SliderKind, UpdateViewState, PANEL_WIDTH_DIP,
-    SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+    draw_brightness_panel, draw_overlay, draw_settings_window, hotkey_action_has_preset,
+    hotkey_action_has_target, overlay_dimensions, BannerSeverity, BrushCache, HotkeyRegStatus,
+    PanelBanner, PanelHit, PanelLayout, PanelLayoutCache, PanelRenderState, PanelStrings,
+    RenderResources, SettingsHit, SettingsLayout, SettingsLayoutCache, SettingsRenderState,
+    SettingsTab, SliderKind, UpdateViewState, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP,
+    SETTINGS_WIDTH_DIP,
 };
 use crate::theme::{
     apply_dwm_styling, build_palette, is_windows_11, read_windows_accent_color, resolve_is_dark,
@@ -248,6 +255,7 @@ enum DeferredAction {
     SyncAutomationTimer,
     SyncTransitionTimer,
     SyncMemoryTimer,
+    SuspendHotkeys,
     ReregisterHotkeys,
     PromptMonitorRename { index: usize },
 }
@@ -281,9 +289,20 @@ fn render_target_type_candidates(hardware_rendering: bool) -> &'static [D2D1_REN
     }
 }
 
+#[derive(Debug, Clone)]
 struct RegisteredHotkey {
     id: i32,
+    binding_id: String,
     action: String,
+    target_monitor: Option<String>,
+    brightness_value: u8,
+    cycle_presets: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct HotkeyCaptureState {
+    index: usize,
+    previous_accelerator: String,
 }
 
 struct AppState {
@@ -338,6 +357,9 @@ struct AppState {
     transition_timer_interval_ms: Option<u64>,
 
     registered_hotkeys: Vec<RegisteredHotkey>,
+    hotkey_statuses: Vec<HotkeyRegStatus>,
+    hotkey_capture: Option<HotkeyCaptureState>,
+    hotkey_cycle_state: HotkeyCycleState,
     pending_cli: Option<CliArgs>,
 
     storage_paths: StoragePaths,
@@ -637,8 +659,39 @@ impl AppState {
         (layout, indices)
     }
 
+    fn hotkey_conflict_flags(&self) -> Vec<bool> {
+        let capturing = self.hotkey_capture.as_ref().map(|c| c.index);
+        self.settings
+            .hotkeys
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                if capturing == Some(i) {
+                    false
+                } else {
+                    self.hotkey_statuses
+                        .get(i)
+                        .copied()
+                        .is_some_and(HotkeyRegStatus::has_conflict)
+                }
+            })
+            .collect()
+    }
+
+    fn cancel_hotkey_capture(&mut self) -> bool {
+        let Some(cap) = self.hotkey_capture.take() else {
+            return false;
+        };
+        if let Some(hk) = self.settings.hotkeys.get_mut(cap.index) {
+            hk.accelerator = cap.previous_accelerator;
+        }
+        self.settings_layout_cache.invalidate();
+        true
+    }
+
     fn settings_layout_cached(&mut self) -> &SettingsLayout {
         let has_warning = self.active_settings_warning().is_some();
+        let conflicts = self.hotkey_conflict_flags();
         self.settings_layout_cache.get_or_compute(
             SETTINGS_WIDTH_DIP,
             SETTINGS_HEIGHT_DIP,
@@ -646,6 +699,7 @@ impl AppState {
             self.monitors.len(),
             self.settings.adjustment_times.len(),
             self.settings.hotkeys.len(),
+            &conflicts,
             self.settings_scroll_y,
             self.reset_confirm_pending,
             has_warning,
@@ -859,6 +913,7 @@ impl AppState {
             }
         };
         let has_warning = self.active_settings_warning().is_some();
+        let conflicts = self.hotkey_conflict_flags();
         let layout = self.settings_layout_cache.get_or_compute(
             SETTINGS_WIDTH_DIP,
             SETTINGS_HEIGHT_DIP,
@@ -866,6 +921,7 @@ impl AppState {
             self.monitors.len(),
             self.settings.adjustment_times.len(),
             self.settings.hotkeys.len(),
+            &conflicts,
             self.settings_scroll_y,
             self.reset_confirm_pending,
             has_warning,
@@ -947,6 +1003,8 @@ impl AppState {
                 },
                 report_status: self.report_status.as_deref(),
                 settings_warning,
+                capturing_hotkey: self.hotkey_capture.as_ref().map(|c| c.index),
+                hotkey_statuses: &self.hotkey_statuses,
             };
             if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
                 draw_settings_window(
@@ -1683,6 +1741,145 @@ impl AppState {
     fn handle_hotkey_delta(&mut self, sign: i32) -> Vec<DeferredAction> {
         let step = self.settings.hotkey_percent.clamp(1, 50) as i32 * sign;
         self.handle_delta_with_step(step)
+    }
+
+    fn find_monitor_index_by_target(&self, target: &str) -> Option<usize> {
+        self.monitors
+            .iter()
+            .position(|m| m.key == target || m.id == target)
+    }
+
+    fn handle_hotkey_delta_target(
+        &mut self,
+        sign: i32,
+        target_monitor: Option<&str>,
+    ) -> Vec<DeferredAction> {
+        let Some(target) = target_monitor else {
+            return self.handle_hotkey_delta(sign);
+        };
+        let Some(idx) = self.find_monitor_index_by_target(target) else {
+            return Vec::new();
+        };
+        let step = self.settings.hotkey_percent.clamp(1, 50) as f64 * sign as f64;
+        let current = self.monitors[idx].brightness as f64;
+        let next = apply_offset(current, step);
+        let id = self.monitors[idx].id.clone();
+        if !self.dispatch_brightness_route(idx, next, true) {
+            return Vec::new();
+        }
+        let cancelled = self.cancel_transitions_for(&[id]);
+        self.update_tray_tooltip();
+        let mut acts = vec![DeferredAction::ShowOverlay, DeferredAction::RenderPanel];
+        if cancelled {
+            acts.push(DeferredAction::SyncTransitionTimer);
+        }
+        acts
+    }
+
+    fn handle_hotkey_set_brightness(
+        &mut self,
+        level: u8,
+        target_monitor: Option<&str>,
+    ) -> Vec<DeferredAction> {
+        let target_val = level.min(100);
+        let indices: Vec<usize> = match target_monitor {
+            Some(key) => self.find_monitor_index_by_target(key).into_iter().collect(),
+            None => (0..self.monitors.len()).collect(),
+        };
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let mut changed = false;
+        let mut cancelled_ids = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let id = self.monitors[idx].id.clone();
+            if self.dispatch_brightness_route(idx, target_val, true) {
+                cancelled_ids.push(id);
+                changed = true;
+            }
+        }
+        let cancelled = self.cancel_transitions_for(&cancelled_ids);
+        if !changed {
+            return Vec::new();
+        }
+        self.update_tray_tooltip();
+        let mut acts = vec![DeferredAction::ShowOverlay, DeferredAction::RenderPanel];
+        if cancelled {
+            acts.push(DeferredAction::SyncTransitionTimer);
+        }
+        acts
+    }
+
+    fn handle_hotkey_cycle_brightness(
+        &mut self,
+        binding_id: &str,
+        presets: &[u8],
+        target_monitor: Option<&str>,
+    ) -> Vec<DeferredAction> {
+        let values: Vec<f64> = if presets.is_empty() {
+            vec![25.0, 50.0, 75.0, 100.0]
+        } else {
+            presets.iter().map(|&v| v.min(100) as f64).collect()
+        };
+        let current = match target_monitor {
+            Some(key) => self
+                .find_monitor_index_by_target(key)
+                .map(|i| self.monitors[i].brightness)
+                .unwrap_or(0),
+            None => self
+                .monitors
+                .iter()
+                .find(|m| !m.disabled)
+                .map(|m| m.brightness)
+                .unwrap_or(0),
+        };
+        let Some(next) = self.hotkey_cycle_state.next_brightness_with_tolerance(
+            binding_id,
+            current as i32,
+            &values,
+            2.0,
+        ) else {
+            return Vec::new();
+        };
+        self.handle_hotkey_set_brightness(next, target_monitor)
+    }
+
+    fn handle_hotkey_turn_off_displays(
+        &mut self,
+        target_monitor: Option<&str>,
+    ) -> Vec<DeferredAction> {
+        if let Some(key) = target_monitor {
+            if let Some(idx) = self.find_monitor_index_by_target(key) {
+                let id = self.monitors[idx].id.clone();
+                self.monitors[idx].power_on = false;
+                if let Some(ipc) = self.ipc.as_ref() {
+                    ipc.set_power(id, false);
+                }
+                return vec![DeferredAction::RenderPanel];
+            }
+            return Vec::new();
+        }
+        self.sleep_all_displays();
+        Vec::new()
+    }
+
+    fn handle_hotkey_action(&mut self, hk: &RegisteredHotkey) -> Vec<DeferredAction> {
+        match hk.action.as_str() {
+            "brightness_up" => self.handle_hotkey_delta_target(1, hk.target_monitor.as_deref()),
+            "brightness_down" => self.handle_hotkey_delta_target(-1, hk.target_monitor.as_deref()),
+            "set_brightness" => {
+                self.handle_hotkey_set_brightness(hk.brightness_value, hk.target_monitor.as_deref())
+            }
+            "cycle_brightness" => self.handle_hotkey_cycle_brightness(
+                &hk.binding_id,
+                &hk.cycle_presets,
+                hk.target_monitor.as_deref(),
+            ),
+            "turn_off_displays" => {
+                self.handle_hotkey_turn_off_displays(hk.target_monitor.as_deref())
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn sync_scheduler_config(&mut self) {
@@ -2678,24 +2875,51 @@ fn build_tray_labels(catalog: &Catalog) -> TrayMenuLabels {
     }
 }
 
-fn register_configured_hotkeys(hwnd: HWND, bindings: &[HotkeyBinding]) -> Vec<RegisteredHotkey> {
+fn register_configured_hotkeys(
+    hwnd: HWND,
+    bindings: &[HotkeyBinding],
+) -> (Vec<RegisteredHotkey>, Vec<HotkeyRegStatus>) {
     let mut registered = Vec::new();
+    let mut statuses = Vec::with_capacity(bindings.len());
+    let mut seen_combos: HashSet<(u32, u32)> = HashSet::new();
     let mut next_id = HOTKEY_BASE_ID;
+    let mod_mask = HK_MOD_CONTROL | HK_MOD_ALT | HK_MOD_SHIFT | HK_MOD_WIN;
+
     for b in bindings {
         if !b.enabled {
+            statuses.push(HotkeyRegStatus::Disabled);
             continue;
         }
-        if let Ok(combo) = parse_accelerator(&b.accelerator) {
-            if register_hotkey(hwnd.0 as isize, next_id, combo).is_ok() {
-                registered.push(RegisteredHotkey {
-                    id: next_id,
-                    action: b.action.clone(),
-                });
-                next_id += 1;
-            }
+        if b.accelerator.trim().is_empty() {
+            statuses.push(HotkeyRegStatus::Unset);
+            continue;
+        }
+        let Ok(combo) = parse_accelerator(&b.accelerator) else {
+            statuses.push(HotkeyRegStatus::InvalidAccelerator);
+            continue;
+        };
+        let norm_key = (combo.modifiers & mod_mask, combo.vk);
+        if !seen_combos.insert(norm_key) {
+            statuses.push(HotkeyRegStatus::Duplicate);
+            continue;
+        }
+        if register_hotkey(hwnd.0 as isize, next_id, combo).is_ok() {
+            registered.push(RegisteredHotkey {
+                id: next_id,
+                binding_id: b.id.clone(),
+                action: b.action.clone(),
+                target_monitor: b.target_monitor.clone(),
+                brightness_value: b.brightness_value,
+                cycle_presets: b.cycle_presets.clone(),
+            });
+            next_id += 1;
+            statuses.push(HotkeyRegStatus::Registered);
+        } else {
+            statuses.push(HotkeyRegStatus::OsConflict);
         }
     }
-    if registered.is_empty() {
+
+    if bindings.is_empty() {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
                 hwnd,
@@ -2712,14 +2936,23 @@ fn register_configured_hotkeys(hwnd: HWND, bindings: &[HotkeyBinding]) -> Vec<Re
         }
         registered.push(RegisteredHotkey {
             id: HOTKEY_UP_ID,
+            binding_id: "default_up".into(),
             action: "brightness_up".into(),
+            target_monitor: None,
+            brightness_value: 50,
+            cycle_presets: Vec::new(),
         });
         registered.push(RegisteredHotkey {
             id: HOTKEY_DOWN_ID,
+            binding_id: "default_down".into(),
             action: "brightness_down".into(),
+            target_monitor: None,
+            brightness_value: 50,
+            cycle_presets: Vec::new(),
         });
     }
-    registered
+
+    (registered, statuses)
 }
 
 fn unregister_all_hotkeys(hwnd: HWND, registered: &mut Vec<RegisteredHotkey>) {
@@ -2876,6 +3109,14 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 if let Ok(mut s) = state.try_borrow_mut() {
+                    if s.cancel_hotkey_capture() {
+                        let panel_hwnd = s.panel_hwnd;
+                        unregister_all_hotkeys(panel_hwnd, &mut s.registered_hotkeys);
+                        let (registered, statuses) =
+                            register_configured_hotkeys(panel_hwnd, &s.settings.hotkeys);
+                        s.registered_hotkeys = registered;
+                        s.hotkey_statuses = statuses;
+                    }
                     s.settings_rt.clear();
                     s.release_graphics_if_idle();
                 }
@@ -2974,11 +3215,22 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     }
                 }
             }
+            DeferredAction::SuspendHotkeys => {
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    let hwnd = s.panel_hwnd;
+                    unregister_all_hotkeys(hwnd, &mut s.registered_hotkeys);
+                }
+            }
             DeferredAction::ReregisterHotkeys => {
                 if let Ok(mut s) = state.try_borrow_mut() {
                     let hwnd = s.panel_hwnd;
                     unregister_all_hotkeys(hwnd, &mut s.registered_hotkeys);
-                    s.registered_hotkeys = register_configured_hotkeys(hwnd, &s.settings.hotkeys);
+                    let (registered, statuses) =
+                        register_configured_hotkeys(hwnd, &s.settings.hotkeys);
+                    s.registered_hotkeys = registered;
+                    s.hotkey_statuses = statuses;
+                    s.settings_layout_cache.invalidate();
+                    s.render_settings();
                 }
             }
             DeferredAction::PromptMonitorRename { index } => {
@@ -3134,6 +3386,9 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             active_transitions: HashMap::new(),
             transition_timer_interval_ms: None,
             registered_hotkeys: Vec::new(),
+            hotkey_statuses: Vec::new(),
+            hotkey_capture: None,
+            hotkey_cycle_state: HotkeyCycleState::new(),
             pending_cli: opts.initial_cli,
             storage_paths,
             storage_label,
@@ -3246,7 +3501,10 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 s.settings.use_mock_monitors,
                 initial_cfg,
             ));
-            s.registered_hotkeys = register_configured_hotkeys(panel_hwnd, &s.settings.hotkeys);
+            let (registered, statuses) =
+                register_configured_hotkeys(panel_hwnd, &s.settings.hotkeys);
+            s.registered_hotkeys = registered;
+            s.hotkey_statuses = statuses;
             if let Ok((srv, rx)) =
                 NamedPipeServer::start_default(panel_hwnd.0 as isize, WM_APP_PIPE)
             {
@@ -3846,25 +4104,18 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
-            let action = state.try_borrow().ok().and_then(|s| {
-                s.registered_hotkeys
-                    .iter()
-                    .find(|h| h.id == id)
-                    .map(|h| h.action.clone())
-            });
-            let acts = match action.as_deref() {
-                Some("brightness_up") => state
+            let matched = state
+                .try_borrow()
+                .ok()
+                .and_then(|s| s.registered_hotkeys.iter().find(|h| h.id == id).cloned());
+            let acts = match matched {
+                Some(ref hk) if hk.action == "toggle_panel" => toggle_panel_action(state),
+                Some(ref hk) => state
                     .try_borrow_mut()
                     .ok()
-                    .map(|mut s| s.handle_hotkey_delta(1))
+                    .map(|mut s| s.handle_hotkey_action(hk))
                     .unwrap_or_default(),
-                Some("brightness_down") => state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.handle_hotkey_delta(-1))
-                    .unwrap_or_default(),
-                Some("toggle_panel") => toggle_panel_action(state),
-                _ => {
+                None => {
                     if id == HOTKEY_UP_ID {
                         state
                             .try_borrow_mut()
@@ -4064,7 +4315,121 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            execute_actions(state, vec![DeferredAction::HideSettings]);
+            let mut acts = Vec::new();
+            if let Ok(mut s) = state.try_borrow_mut() {
+                if s.cancel_hotkey_capture() {
+                    acts.push(DeferredAction::ReregisterHotkeys);
+                }
+            }
+            acts.push(DeferredAction::HideSettings);
+            execute_actions(state, acts);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let acts = state
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut s| {
+                        if s.cancel_hotkey_capture() {
+                            vec![
+                                DeferredAction::ReregisterHotkeys,
+                                DeferredAction::RenderSettings,
+                            ]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                execute_actions(state, acts);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KILLFOCUS => {
+            let acts = state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| {
+                    if s.cancel_hotkey_capture() {
+                        vec![
+                            DeferredAction::ReregisterHotkeys,
+                            DeferredAction::RenderSettings,
+                        ]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .unwrap_or_default();
+            execute_actions(state, acts);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let is_capturing = state
+                .try_borrow()
+                .ok()
+                .is_some_and(|s| s.hotkey_capture.is_some());
+            if !is_capturing {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let vk = wparam.0 as u32;
+            if vk == VK_ESCAPE.0 as u32 {
+                let acts = state
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut s| {
+                        if s.cancel_hotkey_capture() {
+                            vec![
+                                DeferredAction::ReregisterHotkeys,
+                                DeferredAction::RenderSettings,
+                            ]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                execute_actions(state, acts);
+                return LRESULT(0);
+            }
+            if is_modifier_vk(vk) {
+                return LRESULT(0);
+            }
+            let mut modifiers = 0u32;
+            if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                modifiers |= HK_MOD_CONTROL;
+            }
+            if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+                modifiers |= HK_MOD_ALT;
+            }
+            if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+                modifiers |= HK_MOD_SHIFT;
+            }
+            if (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+            {
+                modifiers |= HK_MOD_WIN;
+            }
+            if let Some(accel) = format_accelerator(HotkeyCombo { modifiers, vk }) {
+                let acts = state
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut s| {
+                        if let Some(cap) = s.hotkey_capture.take() {
+                            if let Some(hk) = s.settings.hotkeys.get_mut(cap.index) {
+                                hk.accelerator = accel;
+                            }
+                            s.settings_layout_cache.invalidate();
+                            s.save_settings();
+                            vec![
+                                DeferredAction::ReregisterHotkeys,
+                                DeferredAction::RenderSettings,
+                            ]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                execute_actions(state, acts);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -4132,6 +4497,15 @@ unsafe extern "system" fn settings_wnd_proc(
                 let hit = s.settings_layout_cached().hit_test(x, y);
                 let mut acts = Vec::new();
                 let mut changed = false;
+                if let Some(cap_idx) = s.hotkey_capture.as_ref().map(|c| c.index) {
+                    if !matches!(hit, SettingsHit::HotkeyBadge(i) if i == cap_idx)
+                        && !matches!(hit, SettingsHit::HotkeyAdd)
+                    {
+                        s.cancel_hotkey_capture();
+                        acts.push(DeferredAction::ReregisterHotkeys);
+                        acts.push(DeferredAction::RenderSettings);
+                    }
+                }
                 match hit {
                     SettingsHit::Tab(tab) => {
                         s.settings_tab = tab;
@@ -4382,23 +4756,21 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     SettingsHit::TimeRuleAdd => {
-                        if s.settings.adjustment_times.len() < 6 {
-                            let idx = s.settings.adjustment_times.len();
-                            let (time, bright) = match idx {
-                                0 => ("08:00", 85),
-                                1 => ("18:00", 50),
-                                _ => ("22:00", 25),
-                            };
-                            s.settings.adjustment_times.push(AdjustmentTimeRule {
-                                time: time.into(),
-                                brightness: bright,
-                                enabled: true,
-                                ..Default::default()
-                            });
-                            s.sync_scheduler_config();
-                            acts.push(DeferredAction::SyncAutomationTimer);
-                            changed = true;
-                        }
+                        let idx = s.settings.adjustment_times.len();
+                        let (time, bright) = match idx {
+                            0 => ("08:00", 85),
+                            1 => ("18:00", 50),
+                            _ => ("22:00", 25),
+                        };
+                        s.settings.adjustment_times.push(AdjustmentTimeRule {
+                            time: time.into(),
+                            brightness: bright,
+                            enabled: true,
+                            ..Default::default()
+                        });
+                        s.sync_scheduler_config();
+                        acts.push(DeferredAction::SyncAutomationTimer);
+                        changed = true;
                     }
                     SettingsHit::SleepActionWindows => {
                         s.settings.sleep_action = "ps".into();
@@ -4508,6 +4880,21 @@ unsafe extern "system" fn settings_wnd_proc(
                             changed = true;
                         }
                     }
+                    SettingsHit::HotkeyBadge(i) => {
+                        if let Some(hk) = s.settings.hotkeys.get(i) {
+                            let already_this =
+                                s.hotkey_capture.as_ref().is_some_and(|c| c.index == i);
+                            if !already_this {
+                                s.hotkey_capture = Some(HotkeyCaptureState {
+                                    index: i,
+                                    previous_accelerator: hk.accelerator.clone(),
+                                });
+                                s.settings_layout_cache.invalidate();
+                                acts.push(DeferredAction::SuspendHotkeys);
+                                acts.push(DeferredAction::RenderSettings);
+                            }
+                        }
+                    }
                     SettingsHit::HotkeyToggle(i) => {
                         if let Some(hk) = s.settings.hotkeys.get_mut(i) {
                             hk.enabled = !hk.enabled;
@@ -4518,6 +4905,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     SettingsHit::HotkeyRemove(i) => {
                         if i < s.settings.hotkeys.len() {
                             s.settings.hotkeys.remove(i);
+                            if i < s.hotkey_statuses.len() {
+                                s.hotkey_statuses.remove(i);
+                            }
                             acts.push(DeferredAction::ReregisterHotkeys);
                             changed = true;
                         }
@@ -4526,10 +4916,62 @@ unsafe extern "system" fn settings_wnd_proc(
                         if let Some(hk) = s.settings.hotkeys.get_mut(i) {
                             hk.action = match hk.action.as_str() {
                                 "brightness_up" => "brightness_down".into(),
-                                "brightness_down" => "toggle_panel".into(),
+                                "brightness_down" => "set_brightness".into(),
+                                "set_brightness" => "cycle_brightness".into(),
+                                "cycle_brightness" => "toggle_panel".into(),
+                                "toggle_panel" => "turn_off_displays".into(),
                                 _ => "brightness_up".into(),
                             };
+                            acts.push(DeferredAction::ReregisterHotkeys);
                             changed = true;
+                        }
+                    }
+                    SettingsHit::HotkeyCycleTarget(i) => {
+                        let monitor_keys: Vec<String> =
+                            s.monitors.iter().map(|m| m.key.clone()).collect();
+                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                            if hotkey_action_has_target(&hk.action) {
+                                hk.target_monitor = match hk.target_monitor.as_deref() {
+                                    None => monitor_keys.first().cloned(),
+                                    Some(cur) => {
+                                        if let Some(pos) =
+                                            monitor_keys.iter().position(|k| k == cur)
+                                        {
+                                            monitor_keys.get(pos + 1).cloned()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                acts.push(DeferredAction::ReregisterHotkeys);
+                                changed = true;
+                            }
+                        }
+                    }
+                    SettingsHit::HotkeyPresetMinus(i) => {
+                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                            if hotkey_action_has_preset(&hk.action) {
+                                if hk.action == "set_brightness" {
+                                    hk.brightness_value = hk.brightness_value.saturating_sub(5);
+                                } else {
+                                    hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, -1);
+                                }
+                                acts.push(DeferredAction::ReregisterHotkeys);
+                                changed = true;
+                            }
+                        }
+                    }
+                    SettingsHit::HotkeyPresetPlus(i) => {
+                        if let Some(hk) = s.settings.hotkeys.get_mut(i) {
+                            if hotkey_action_has_preset(&hk.action) {
+                                if hk.action == "set_brightness" {
+                                    hk.brightness_value = (hk.brightness_value + 5).min(100);
+                                } else {
+                                    hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, 1);
+                                }
+                                acts.push(DeferredAction::ReregisterHotkeys);
+                                changed = true;
+                            }
                         }
                     }
                     SettingsHit::OverlayTimeoutMinus => {
@@ -4622,18 +5064,35 @@ unsafe extern "system" fn settings_wnd_proc(
                         changed = true;
                     }
                     SettingsHit::HotkeyAdd => {
-                        if s.settings.hotkeys.len() < 6 {
-                            let idx = s.settings.hotkeys.len() + 1;
-                            s.settings.hotkeys.push(HotkeyBinding {
-                                id: format!("hk_{idx}"),
-                                name: format!("Shortcut {idx}"),
-                                accelerator: "Ctrl+Alt+B".into(),
-                                action: "toggle_panel".into(),
-                                enabled: true,
-                            });
-                            acts.push(DeferredAction::ReregisterHotkeys);
-                            changed = true;
+                        s.cancel_hotkey_capture();
+                        let mut next_num = s.settings.hotkeys.len() + 1;
+                        while s
+                            .settings
+                            .hotkeys
+                            .iter()
+                            .any(|h| h.id == format!("hk_{next_num}"))
+                        {
+                            next_num += 1;
                         }
+                        let new_idx = s.settings.hotkeys.len();
+                        s.settings.hotkeys.push(HotkeyBinding {
+                            id: format!("hk_{next_num}"),
+                            name: format!("Shortcut {next_num}"),
+                            accelerator: String::new(),
+                            action: "toggle_panel".into(),
+                            enabled: true,
+                            ..Default::default()
+                        });
+                        s.hotkey_statuses.push(HotkeyRegStatus::Unset);
+                        s.hotkey_capture = Some(HotkeyCaptureState {
+                            index: new_idx,
+                            previous_accelerator: String::new(),
+                        });
+                        s.settings_layout_cache.invalidate();
+                        let max_scroll = s.settings_layout_cached().max_scroll;
+                        s.settings_scroll_y = max_scroll;
+                        acts.push(DeferredAction::SuspendHotkeys);
+                        acts.push(DeferredAction::RenderSettings);
                     }
                     SettingsHit::ToggleLightSensor => {
                         s.settings.light_sensor.enabled = !s.settings.light_sensor.enabled;
@@ -4726,6 +5185,19 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn step_cycle_preset(current: &[u8], delta: isize) -> Vec<u8> {
+    const PROFILES: &[&[u8]] = &[
+        &[25, 50, 75, 100],
+        &[10, 50, 100],
+        &[0, 50, 100],
+        &[20, 40, 60, 80, 100],
+        &[15, 35, 70, 100],
+    ];
+    let cur_idx = PROFILES.iter().position(|&p| p == current).unwrap_or(0) as isize;
+    let next_idx = (cur_idx + delta).rem_euclid(PROFILES.len() as isize) as usize;
+    PROFILES[next_idx].to_vec()
 }
 
 fn to_scheduler_speed(speed: ScheduleTransitionSpeed) -> AdjustmentSpeed {

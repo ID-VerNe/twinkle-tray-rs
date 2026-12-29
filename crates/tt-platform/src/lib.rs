@@ -17,9 +17,10 @@ pub use cli::{
 };
 pub use error::PlatformError;
 pub use hotkey::{
-    apply_offset, parse_accelerator, parse_cycle_value, register_hotkey, unregister_hotkey,
-    HotkeyCombo, HotkeyCycleState, HotkeyParseError, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-    MOD_WIN,
+    apply_offset, format_accelerator, format_vk_token, is_modifier_vk, parse_accelerator,
+    parse_cycle_value, register_hotkey, unregister_hotkey, HotkeyCombo, HotkeyCycleState,
+    HotkeyParseError, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_BRIGHTNESS_DOWN,
+    VK_BRIGHTNESS_UP,
 };
 pub use pipe::{
     parse_pipe_line, send_pipe_command, split_command_line, NamedPipeServer, PipeRequest,

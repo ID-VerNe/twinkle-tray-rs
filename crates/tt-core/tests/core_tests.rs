@@ -212,6 +212,7 @@ fn settings_defaults_roundtrip_and_compat() {
             accelerator: "Ctrl+Alt+Up".to_string(),
             action: "offset:+10".to_string(),
             enabled: true,
+            ..Default::default()
         }],
         adjustment_times: vec![AdjustmentTimeRule {
             time: "22:00".to_string(),
