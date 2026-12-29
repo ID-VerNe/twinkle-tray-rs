@@ -1,25 +1,41 @@
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
-    LPARAM, WPARAM,
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HWND, LPARAM, WAIT_EVENT, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
+    WaitForMultipleObjects, INFINITE,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::cli::{parse_args, CliArgs};
@@ -31,12 +47,13 @@ pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\twinkle-tray\cmds";
 const PIPE_BUFFER_SIZE: u32 = 4096;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-/// A parsed command received from the named pipe server.
+/// A parsed command received from the named pipe or UDP server.
 pub struct PipeRequest {
     pub args: CliArgs,
     pub raw: String,
@@ -112,11 +129,64 @@ pub fn parse_pipe_line(line: &str) -> Option<CliArgs> {
     Some(parse_args(tokens))
 }
 
+/// Shared IPC dispatch helper used by both the named pipe and UDP server loops.
+///
+/// Guards `parse_pipe_line` against panics, forwards valid commands to the UI
+/// channel, wakes the UI window if `wakeup_hwnd != 0`, and waits up to
+/// `REPLY_TIMEOUT` for a response. Returns `None` if the receiver has been
+/// dropped so callers can exit their accept loop cleanly.
+pub(crate) fn dispatch_ipc_line(
+    raw: String,
+    wakeup_hwnd: isize,
+    wakeup_msg: u32,
+    tx: &mpsc::Sender<PipeRequest>,
+) -> Option<String> {
+    let parsed = catch_unwind(AssertUnwindSafe(|| parse_pipe_line(&raw)))
+        .ok()
+        .flatten();
+
+    let Some(args) = parsed else {
+        return Some(r#"{"error":"invalid command"}"#.to_string());
+    };
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<String>(1);
+    if tx
+        .send(PipeRequest {
+            args,
+            raw,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return None;
+    }
+
+    if wakeup_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(wakeup_hwnd as *mut _),
+                wakeup_msg,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    let reply_text = reply_rx
+        .recv_timeout(REPLY_TIMEOUT)
+        .unwrap_or_else(|_| r#"{"error":"timeout"}"#.to_string());
+    Some(reply_text)
+}
+
 struct HandleGuard(HANDLE);
+
+// Win32 named pipe and event handles can safely be transferred/signaled across threads.
+unsafe impl Send for HandleGuard {}
+unsafe impl Sync for HandleGuard {}
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -124,10 +194,115 @@ impl Drop for HandleGuard {
     }
 }
 
-/// Lightweight blocking Windows named pipe server running on a dedicated `std::thread`.
+struct LocalMemGuard(*mut c_void);
+
+impl Drop for LocalMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.0));
+            }
+        }
+    }
+}
+
+/// Builds a Win32 `SECURITY_DESCRIPTOR` with an explicit DACL granting
+/// `GENERIC_ALL` exclusively to the current process token's user SID.
+fn create_current_user_security_descriptor() -> Result<LocalMemGuard, PlatformError> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(|e| PlatformError::win32("OpenProcessToken", e.code().0 as u32))?;
+    let token_guard = HandleGuard(token);
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token_guard.0, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        return Err(PlatformError::win32("GetTokenInformation(size)", unsafe {
+            GetLastError().0
+        }));
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    unsafe {
+        GetTokenInformation(
+            token_guard.0,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .map_err(|e| PlatformError::win32("GetTokenInformation(TokenUser)", e.code().0 as u32))?;
+
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_pwstr = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }
+        .map_err(|e| PlatformError::win32("ConvertSidToStringSidW", e.code().0 as u32))?;
+    let _sid_mem = LocalMemGuard(sid_pwstr.0.cast());
+
+    let sid_str = unsafe { sid_pwstr.to_string() }
+        .map_err(|e| PlatformError::InvalidArgument(format!("decode user SID: {e}")))?;
+
+    let sddl = format!("D:(A;;GA;;;{sid_str})");
+    let sddl_wide = to_wide_null(&sddl);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| {
+        PlatformError::win32(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            e.code().0 as u32,
+        )
+    })?;
+
+    Ok(LocalMemGuard(sd.0))
+}
+
+fn create_hardened_pipe(pipe_name: &str) -> Result<HandleGuard, PlatformError> {
+    let sd = create_current_user_security_descriptor()?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: BOOL(0),
+    };
+    let wide = to_wide_null(pipe_name);
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(wide.as_ptr()),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            PIPE_BUFFER_SIZE,
+            PIPE_BUFFER_SIZE,
+            0,
+            Some(&sa),
+        )
+    };
+    if pipe.is_invalid() {
+        return Err(PlatformError::win32("CreateNamedPipeW", unsafe {
+            GetLastError().0
+        }));
+    }
+    Ok(HandleGuard(pipe))
+}
+
+fn create_manual_reset_event() -> Result<HandleGuard, PlatformError> {
+    let event = unsafe { CreateEventW(None, true, false, None) }
+        .map_err(|e| PlatformError::win32("CreateEventW", e.code().0 as u32))?;
+    Ok(HandleGuard(event))
+}
+
+/// Hardened overlapped Windows named pipe server running on a dedicated `std::thread`.
 pub struct NamedPipeServer {
     pipe_name: String,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<HandleGuard>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -144,15 +319,17 @@ impl NamedPipeServer {
         wakeup_hwnd: isize,
         wakeup_msg: u32,
     ) -> Result<(Self, mpsc::Receiver<PipeRequest>), PlatformError> {
+        let pipe = create_hardened_pipe(pipe_name)?;
+        let stop_event = Arc::new(create_manual_reset_event()?);
         let (tx, rx) = mpsc::channel::<PipeRequest>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let name_bg = pipe_name.to_string();
+        let stop_event_bg = Arc::clone(&stop_event);
 
         let join = thread::Builder::new()
             .name("tt-pipe-server".to_string())
             .spawn(move || {
-                run_server_loop(&name_bg, wakeup_hwnd, wakeup_msg, stop_bg, tx);
+                run_server_loop(pipe, wakeup_hwnd, wakeup_msg, stop_bg, stop_event_bg, tx);
             })
             .map_err(|e| PlatformError::InvalidArgument(format!("spawn pipe thread: {e}")))?;
 
@@ -160,6 +337,7 @@ impl NamedPipeServer {
             Self {
                 pipe_name: pipe_name.to_string(),
                 stop,
+                stop_event,
                 handle: Some(join),
             },
             rx,
@@ -175,20 +353,8 @@ impl NamedPipeServer {
         if self.stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Unblock ConnectNamedPipe by briefly connecting a dummy client.
-        let wide = to_wide_null(&self.pipe_name);
         unsafe {
-            if let Ok(h) = CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                None,
-            ) {
-                let _ = CloseHandle(h);
-            }
+            let _ = SetEvent(self.stop_event.0);
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -202,89 +368,272 @@ impl Drop for NamedPipeServer {
     }
 }
 
+enum OverlappedWait {
+    Completed(u32),
+    Stopped,
+    TimedOut,
+    Failed,
+}
+
+fn wait_overlapped(
+    pipe: HANDLE,
+    overlapped: &mut OVERLAPPED,
+    stop_event: HANDLE,
+    io_event: HANDLE,
+    timeout_ms: u32,
+) -> OverlappedWait {
+    let handles = [stop_event, io_event];
+    let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+    let io_signaled = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+
+    if wait == io_signaled {
+        let mut transferred = 0u32;
+        return match unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, false) } {
+            Ok(()) => OverlappedWait::Completed(transferred),
+            Err(_) => OverlappedWait::Failed,
+        };
+    }
+
+    // Cancel pending I/O and block until the kernel releases the stack OVERLAPPED & buffer.
+    unsafe {
+        let _ = CancelIoEx(pipe, Some(overlapped));
+        let mut transferred = 0u32;
+        let _ = GetOverlappedResult(pipe, overlapped, &mut transferred, true);
+    }
+
+    if wait == WAIT_OBJECT_0 {
+        OverlappedWait::Stopped
+    } else if wait == WAIT_TIMEOUT {
+        OverlappedWait::TimedOut
+    } else {
+        OverlappedWait::Failed
+    }
+}
+
+enum ConnectStatus {
+    Connected,
+    Stopped,
+    Failed,
+}
+
+fn connect_overlapped(pipe: HANDLE, stop_event: HANDLE, io_event: HANDLE) -> ConnectStatus {
+    unsafe {
+        let _ = ResetEvent(io_event);
+    }
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+
+    match unsafe { ConnectNamedPipe(pipe, Some(&mut overlapped)) } {
+        Ok(()) => ConnectStatus::Connected,
+        Err(_) => match unsafe { GetLastError() } {
+            ERROR_PIPE_CONNECTED => ConnectStatus::Connected,
+            ERROR_IO_PENDING => {
+                match wait_overlapped(pipe, &mut overlapped, stop_event, io_event, INFINITE) {
+                    OverlappedWait::Completed(_) => ConnectStatus::Connected,
+                    OverlappedWait::Stopped => ConnectStatus::Stopped,
+                    OverlappedWait::TimedOut | OverlappedWait::Failed => ConnectStatus::Failed,
+                }
+            }
+            _ => ConnectStatus::Failed,
+        },
+    }
+}
+
+fn remaining_timeout_ms(deadline: Instant) -> Option<u32> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return None;
+    }
+    Some(rem.as_millis().clamp(1, u32::MAX as u128) as u32)
+}
+
+fn read_line_overlapped(
+    pipe: HANDLE,
+    stop_event: HANDLE,
+    io_event: HANDLE,
+    timeout: Duration,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 512];
+
+    while out.len() < MAX_REQUEST_BYTES {
+        let timeout_ms = remaining_timeout_ms(deadline)?;
+        unsafe {
+            let _ = ResetEvent(io_event);
+        }
+        let mut overlapped = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
+        let mut read = 0u32;
+
+        let ok = unsafe {
+            ReadFile(
+                pipe,
+                Some(&mut chunk),
+                Some(&mut read),
+                Some(&mut overlapped),
+            )
+        };
+        let bytes_read = match ok {
+            Ok(()) => read,
+            Err(_) => {
+                if unsafe { GetLastError() } == ERROR_IO_PENDING {
+                    match wait_overlapped(pipe, &mut overlapped, stop_event, io_event, timeout_ms) {
+                        OverlappedWait::Completed(n) => n,
+                        OverlappedWait::Stopped | OverlappedWait::TimedOut => return None,
+                        OverlappedWait::Failed => break,
+                    }
+                } else {
+                    // Includes ERROR_BROKEN_PIPE (EOF) and other client disconnects.
+                    break;
+                }
+            }
+        };
+
+        if bytes_read == 0 {
+            break;
+        }
+        let slice = &chunk[..bytes_read as usize];
+        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            out.extend_from_slice(&slice[..pos]);
+            break;
+        }
+        out.extend_from_slice(slice);
+        if (bytes_read as usize) < chunk.len() {
+            break;
+        }
+    }
+
+    Some(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+fn write_line_overlapped(
+    pipe: HANDLE,
+    text: &str,
+    stop_event: HANDLE,
+    io_event: HANDLE,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut bytes = text.as_bytes().to_vec();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let Some(timeout_ms) = remaining_timeout_ms(deadline) else {
+            return false;
+        };
+        unsafe {
+            let _ = ResetEvent(io_event);
+        }
+        let mut overlapped = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+
+        let ok = unsafe {
+            WriteFile(
+                pipe,
+                Some(&bytes[offset..]),
+                Some(&mut written),
+                Some(&mut overlapped),
+            )
+        };
+        let bytes_written = match ok {
+            Ok(()) => written,
+            Err(_) => {
+                if unsafe { GetLastError() } == ERROR_IO_PENDING {
+                    match wait_overlapped(pipe, &mut overlapped, stop_event, io_event, timeout_ms) {
+                        OverlappedWait::Completed(n) => n,
+                        OverlappedWait::Stopped
+                        | OverlappedWait::TimedOut
+                        | OverlappedWait::Failed => return false,
+                    }
+                } else {
+                    return false;
+                }
+            }
+        };
+
+        if bytes_written == 0 {
+            return false;
+        }
+        offset += bytes_written as usize;
+    }
+
+    true
+}
+
 fn run_server_loop(
-    pipe_name: &str,
+    pipe: HandleGuard,
     wakeup_hwnd: isize,
     wakeup_msg: u32,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<HandleGuard>,
     tx: mpsc::Sender<PipeRequest>,
 ) {
-    let wide = to_wide_null(pipe_name);
+    let Ok(io_event) = create_manual_reset_event() else {
+        return;
+    };
 
     while !stop.load(Ordering::SeqCst) {
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                PIPE_BUFFER_SIZE,
-                PIPE_BUFFER_SIZE,
-                0,
-                None,
-            )
-        };
-        if pipe.is_invalid() {
-            thread::sleep(Duration::from_millis(200));
-            continue;
+        match connect_overlapped(pipe.0, stop_event.0, io_event.0) {
+            ConnectStatus::Connected => {}
+            ConnectStatus::Stopped => break,
+            ConnectStatus::Failed => {
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe.0);
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
         }
-        let guard = HandleGuard(pipe);
 
-        let connected = unsafe { ConnectNamedPipe(guard.0, None) };
-        let is_connected = connected.is_ok() || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-        if !is_connected || stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) {
             unsafe {
-                let _ = DisconnectNamedPipe(guard.0);
+                let _ = DisconnectNamedPipe(pipe.0);
+            }
+            break;
+        }
+
+        let Some(raw) = read_line_overlapped(pipe.0, stop_event.0, io_event.0, IO_TIMEOUT) else {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe.0);
             }
             continue;
-        }
-
-        let raw = read_line(guard.0);
+        };
         if raw.trim().is_empty() {
             unsafe {
-                let _ = DisconnectNamedPipe(guard.0);
+                let _ = DisconnectNamedPipe(pipe.0);
             }
             continue;
         }
 
-        let reply_text = if let Some(args) = parse_pipe_line(&raw) {
-            let (reply_tx, reply_rx) = mpsc::sync_channel::<String>(1);
-            if tx
-                .send(PipeRequest {
-                    args,
-                    raw,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                break;
+        let Some(reply_text) = dispatch_ipc_line(raw, wakeup_hwnd, wakeup_msg, &tx) else {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe.0);
             }
-            if wakeup_hwnd != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(wakeup_hwnd as *mut _),
-                        wakeup_msg,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-            reply_rx
-                .recv_timeout(REPLY_TIMEOUT)
-                .unwrap_or_else(|_| r#"{"error":"timeout"}"#.to_string())
-        } else {
-            r#"{"error":"invalid command"}"#.to_string()
+            break;
         };
 
-        write_line(guard.0, &reply_text);
+        let _ = write_line_overlapped(pipe.0, &reply_text, stop_event.0, io_event.0, IO_TIMEOUT);
         unsafe {
-            let _ = FlushFileBuffers(guard.0);
-            let _ = DisconnectNamedPipe(guard.0);
+            let _ = DisconnectNamedPipe(pipe.0);
         }
     }
 }
 
-fn read_line(handle: HANDLE) -> String {
+fn read_line_sync(handle: HANDLE) -> String {
     let mut out = Vec::new();
     let mut chunk = [0u8; 512];
     while out.len() < MAX_REQUEST_BYTES {
@@ -306,7 +655,7 @@ fn read_line(handle: HANDLE) -> String {
     String::from_utf8_lossy(&out).trim().to_string()
 }
 
-fn write_line(handle: HANDLE, text: &str) {
+fn write_line_sync(handle: HANDLE, text: &str) {
     let mut bytes = text.as_bytes().to_vec();
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
@@ -327,13 +676,62 @@ pub fn send_pipe_command(pipe_name: &str, line: &str) -> Result<String, Platform
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             None,
         )
     }
     .map_err(|e| PlatformError::win32("CreateFileW(pipe)", e.code().0 as u32))?;
     let guard = HandleGuard(handle);
 
-    write_line(guard.0, line);
-    Ok(read_line(guard.0))
+    write_line_sync(guard.0, line);
+    Ok(read_line_sync(guard.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_ipc_line_returns_valid_reply() {
+        let (tx, rx) = mpsc::channel::<PipeRequest>();
+        let worker = thread::spawn(move || {
+            let req = rx.recv().expect("receive request");
+            assert!(req.args.list);
+            assert_eq!(req.raw, "--List");
+            req.reply.send(r#"[{"num":1}]"#.to_string()).unwrap();
+        });
+
+        let reply = dispatch_ipc_line("--List".to_string(), 0, 0, &tx);
+        assert_eq!(reply.as_deref(), Some(r#"[{"num":1}]"#));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn dispatch_ipc_line_rejects_invalid_command() {
+        let (tx, rx) = mpsc::channel::<PipeRequest>();
+        let reply = dispatch_ipc_line(r#"{"type":"unknown"}"#.to_string(), 0, 0, &tx);
+        assert_eq!(reply.as_deref(), Some(r#"{"error":"invalid command"}"#));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_ipc_line_returns_none_when_receiver_dropped() {
+        let (tx, rx) = mpsc::channel::<PipeRequest>();
+        drop(rx);
+        let reply = dispatch_ipc_line("--List".to_string(), 0, 0, &tx);
+        assert_eq!(reply, None);
+    }
+
+    #[test]
+    fn dispatch_ipc_line_returns_timeout_when_reply_sender_dropped() {
+        let (tx, rx) = mpsc::channel::<PipeRequest>();
+        let worker = thread::spawn(move || {
+            let req = rx.recv().expect("receive request");
+            drop(req.reply);
+        });
+
+        let reply = dispatch_ipc_line("--List".to_string(), 0, 0, &tx);
+        assert_eq!(reply.as_deref(), Some(r#"{"error":"timeout"}"#));
+        worker.join().unwrap();
+    }
 }

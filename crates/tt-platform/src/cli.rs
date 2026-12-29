@@ -191,10 +191,14 @@ where
 }
 
 fn strip_eq_prefix<'a>(raw: &'a str, prefix_lower: &str) -> Option<&'a str> {
-    if raw.len() >= prefix_lower.len()
-        && raw[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower)
-    {
-        Some(&raw[prefix_lower.len()..])
+    debug_assert!(prefix_lower.is_ascii());
+    if !prefix_lower.is_ascii() {
+        return None;
+    }
+    let prefix_bytes = prefix_lower.as_bytes();
+    let head = raw.as_bytes().get(..prefix_bytes.len())?;
+    if head.eq_ignore_ascii_case(prefix_bytes) {
+        Some(&raw[prefix_bytes.len()..])
     } else {
         None
     }
