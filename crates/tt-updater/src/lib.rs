@@ -13,8 +13,8 @@ pub use apply::{render_apply_script, write_apply_script};
 pub use http::{check_for_updates, download_and_verify, verify_sha256_file};
 pub use sha256::{sha256_file, sha256_hex, Sha256};
 pub use types::{
-    select_portable_asset, UpdateAsset, UpdateError, UpdateManifest, UpdateState, UpdateStatus,
-    DEFAULT_FEED_URL,
+    select_portable_asset, verify_sha256sums_entry, UpdateAsset, UpdateError, UpdateManifest,
+    UpdateSignatureInfo, UpdateState, UpdateStatus, DEFAULT_FEED_URL,
 };
 pub use version::{is_newer, parse_calver};
 
@@ -173,5 +173,73 @@ mod tests {
         assert!(text.contains("Remove-Item -LiteralPath $ZipPath"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_manifest_deserialization_and_is_signed() {
+        let signed_json = r#"{
+            "version": "2026.1229.185800",
+            "tag": "v2026.1229.185800",
+            "assets": [],
+            "signed": {
+                "sums": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  twinkle-tray-rs.zip\n",
+                "sig": "AAAA"
+            }
+        }"#;
+        let signed: UpdateManifest = serde_json::from_str(signed_json).expect("parse signed");
+        assert!(signed.is_signed());
+        assert_eq!(signed.signed.as_ref().unwrap().sig, "AAAA");
+
+        let unsigned_json = r#"{
+            "version": "2026.1229.185800",
+            "assets": []
+        }"#;
+        let unsigned: UpdateManifest = serde_json::from_str(unsigned_json).expect("parse unsigned");
+        assert!(!unsigned.is_signed());
+
+        let blank_json = r#"{
+            "version": "2026.1229.185800",
+            "assets": [],
+            "signed": { "sums": "  ", "sig": "" }
+        }"#;
+        let blank: UpdateManifest = serde_json::from_str(blank_json).expect("parse blank signed");
+        assert!(!blank.is_signed());
+    }
+
+    #[test]
+    fn verify_sha256sums_entry_matches_and_rejects_errors() {
+        let sums = "\
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.bin\n\
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *twinkle-tray-rs.zip\n";
+
+        assert!(verify_sha256sums_entry(
+            sums,
+            "twinkle-tray-rs.zip",
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        )
+        .is_ok());
+
+        assert!(matches!(
+            verify_sha256sums_entry(
+                sums,
+                "twinkle-tray-rs.zip",
+                "0000000000000000000000000000000000000000000000000000000000000000"
+            ),
+            Err(UpdateError::ChecksumMismatch { .. })
+        ));
+
+        assert!(matches!(
+            verify_sha256sums_entry(
+                sums,
+                "missing.zip",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            ),
+            Err(UpdateError::MissingChecksum)
+        ));
+
+        assert!(matches!(
+            verify_sha256sums_entry(sums, "twinkle-tray-rs.zip", ""),
+            Err(UpdateError::MissingChecksum)
+        ));
     }
 }

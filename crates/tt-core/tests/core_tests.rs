@@ -6,11 +6,12 @@ use tt_core::{
     clamp_percent, clamp_software_brightness, decode_json_line, encode_json_line,
     format_tray_tooltip, get_calibrated_value, get_feature_maximum, get_feature_raw_range,
     get_volume_maximum, lerp_step, load_settings, percent_to_raw, percent_to_sdr_nits,
-    raw_to_percent, raw_to_percent_range, remap_from_hardware, remap_to_hardware, resolve_remap,
-    save_settings, scale_feature, scale_volume, sdr_nits_to_percent, set_monitor_remap,
-    split_extended_minimum, unscale_feature, unscale_volume, uses_gamma_slider, AdjustmentTimeRule,
-    AppSettings, BackdropMode, DdcSentinel, Event, HotkeyBinding, InputSource, MonitorInfo,
-    MonitorType, OverlayStyle, Request, Response, StoragePaths, ThemeMode, TransactionalFileSaver,
+    raw_to_percent, raw_to_percent_range, remap_from_hardware, remap_to_hardware,
+    resolve_calibration_points, resolve_remap, save_settings, scale_feature, scale_volume,
+    sdr_nits_to_percent, set_monitor_remap, split_extended_minimum, unscale_feature,
+    unscale_volume, uses_gamma_slider, AdjustmentTimeRule, AppSettings, BackdropMode, DdcSentinel,
+    Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType, OverlayStyle, Request, Response,
+    StoragePaths, ThemeMode, TransactionalFileSaver,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -513,6 +514,45 @@ fn calibration_curve_forward_and_reverse() {
     // Flat segment returns midpoint input on reverse.
     let flat = [(20.0, 50.0), (60.0, 50.0)];
     assert!((get_calibrated_value(50.0, &flat, true) - 40.0).abs() < 1e-6);
+
+    // Lookup precedence: name < key < id, empty slice treated as None.
+    let mut settings = AppSettings::default();
+    let monitor = MonitorInfo {
+        id: "DISPLAY\\CAL\\1".to_string(),
+        key: "CAL_KEY".to_string(),
+        name: "Cal Monitor".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(resolve_calibration_points(&settings, &monitor), None);
+
+    settings
+        .calibration_points
+        .insert("Cal Monitor".to_string(), vec![(50.0, 20.0)]);
+    assert_eq!(
+        resolve_calibration_points(&settings, &monitor),
+        Some([(50.0, 20.0)].as_slice())
+    );
+
+    settings
+        .calibration_points
+        .insert("CAL_KEY".to_string(), vec![(50.0, 30.0)]);
+    assert_eq!(
+        resolve_calibration_points(&settings, &monitor),
+        Some([(50.0, 30.0)].as_slice())
+    );
+
+    settings
+        .calibration_points
+        .insert("DISPLAY\\CAL\\1".to_string(), vec![(50.0, 40.0)]);
+    assert_eq!(
+        resolve_calibration_points(&settings, &monitor),
+        Some([(50.0, 40.0)].as_slice())
+    );
+
+    settings
+        .calibration_points
+        .insert("DISPLAY\\CAL\\1".to_string(), vec![]);
+    assert_eq!(resolve_calibration_points(&settings, &monitor), None);
 }
 
 #[test]

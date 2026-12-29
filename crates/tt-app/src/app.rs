@@ -13,10 +13,10 @@ use tt_automation::power::{decode_power_broadcast, PowerEvent, PowerNotification
 use tt_automation::scheduler::{AdjustmentEvent, SchedulerConfig, TimeScheduler};
 use tt_core::{
     apply_linked_delta_with_settings, average_tray_brightness, default_settings_path,
-    format_tray_tooltip, load_settings_or_default, remap_from_hardware, remap_to_hardware,
-    resolve_remap, save_settings, set_monitor_remap, split_extended_minimum, AdjustmentTimeRule,
-    AppSettings, BackdropMode, HotkeyBinding, MonitorInfo, OverlayStyle, StoragePaths, ThemeMode,
-    EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+    format_tray_tooltip, get_calibrated_value, load_settings_or_default, remap_from_hardware,
+    remap_to_hardware, resolve_calibration_points, resolve_remap, save_settings, set_monitor_remap,
+    split_extended_minimum, AdjustmentTimeRule, AppSettings, BackdropMode, HotkeyBinding,
+    MonitorInfo, OverlayStyle, StoragePaths, ThemeMode, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -47,24 +47,25 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendNotifyMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG,
-    MSLLHOOKSTRUCT, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_COMMAND,
-    WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendNotifyMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_BROADCAST,
+    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SC_MONITORPOWER, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use crate::ipc::{IpcClient, IpcMessage, WorkerStatus, WM_APP_IPC};
@@ -157,6 +158,7 @@ enum DeferredAction {
     ShowTrayMenu { panel_visible: bool },
     SyncAutomationTimer,
     ReregisterHotkeys,
+    PromptMonitorRename { index: usize },
 }
 
 struct RegisteredHotkey {
@@ -275,6 +277,13 @@ impl AppState {
     }
 
     fn monitor_hw_target(&self, m: &MonitorInfo, ui_percent: u8) -> (u8, Option<u8>) {
+        let calibrated = if let Some(pts) = resolve_calibration_points(&self.settings, m) {
+            get_calibrated_value(ui_percent as f64, pts, false)
+                .round()
+                .clamp(0.0, 100.0) as u8
+        } else {
+            ui_percent
+        };
         let (min, max) = resolve_remap(&self.settings, m);
         let extend_on = self
             .settings
@@ -289,10 +298,10 @@ impl AppState {
                 .or_else(|| self.settings.extend_minimum_breakpoints.get(&m.id))
                 .copied()
                 .unwrap_or(EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
-            let (hw_pct, gamma_pct) = split_extended_minimum(ui_percent, bp);
+            let (hw_pct, gamma_pct) = split_extended_minimum(calibrated, bp);
             (remap_to_hardware(hw_pct, min, max), Some(gamma_pct))
         } else {
-            (remap_to_hardware(ui_percent, min, max), None)
+            (remap_to_hardware(calibrated, min, max), None)
         }
     }
 
@@ -685,9 +694,17 @@ impl AppState {
                 IpcMessage::Monitors(mut list) => {
                     for m in &mut list {
                         let (min, max) = resolve_remap(&self.settings, m);
-                        if (min, max) != (0, 100) {
-                            m.brightness = remap_from_hardware(m.brightness, min, max);
+                        let mut ui = if (min, max) != (0, 100) {
+                            remap_from_hardware(m.brightness, min, max)
+                        } else {
+                            m.brightness
+                        };
+                        if let Some(pts) = resolve_calibration_points(&self.settings, m) {
+                            ui = get_calibrated_value(ui as f64, pts, true)
+                                .round()
+                                .clamp(0.0, 100.0) as u8;
                         }
+                        m.brightness = ui;
                     }
                     let count_changed = list.len() != self.monitors.len();
                     self.monitors = list;
@@ -1502,6 +1519,7 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         taskbar_pos_label: fixed("Taskbar", "任务栏位置"),
         lat_label: fixed("Lat", "纬度"),
         lon_label: fixed("Lon", "经度"),
+        rename_label: fixed("Rename", "重命名"),
     }
 }
 
@@ -1777,6 +1795,36 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     let hwnd = s.panel_hwnd;
                     unregister_all_hotkeys(hwnd, &mut s.registered_hotkeys);
                     s.registered_hotkeys = register_configured_hotkeys(hwnd, &s.settings.hotkeys);
+                }
+            }
+            DeferredAction::PromptMonitorRename { index } => {
+                let info = state.try_borrow().ok().and_then(|s| {
+                    let m = s.monitors.get(index)?;
+                    let current = s
+                        .settings
+                        .custom_names
+                        .get(&m.key)
+                        .cloned()
+                        .unwrap_or_else(|| m.name.clone());
+                    Some((s.settings_hwnd, m.key.clone(), current))
+                });
+                let Some((owner, key, current)) = info else {
+                    continue;
+                };
+                if let Some(result) = prompt_rename_dialog(owner, &current) {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        match result {
+                            RenameResult::Set(name) => {
+                                s.settings.custom_names.insert(key, name);
+                            }
+                            RenameResult::Reset => {
+                                s.settings.custom_names.remove(&key);
+                            }
+                        }
+                        s.save_settings();
+                        s.render_settings();
+                        s.render_panel();
+                    }
                 }
             }
         }
@@ -3003,6 +3051,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         acts.push(DeferredAction::RenderSettings);
                         acts.push(DeferredAction::RenderPanel);
                     }
+                    SettingsHit::MonitorRename(i) => {
+                        acts.push(DeferredAction::PromptMonitorRename { index: i });
+                    }
                     SettingsHit::MonitorMoveUp(i) => {
                         if i > 0 && i < s.monitors.len() {
                             s.monitors.swap(i, i - 1);
@@ -3302,6 +3353,192 @@ fn resize_rt(slot: &mut Option<ID2D1HwndRenderTarget>, hwnd: HWND) {
                 height: h,
             });
         }
+    }
+}
+
+enum RenameResult {
+    Set(String),
+    Reset,
+}
+
+const RENAME_EDIT_ID: usize = 2001;
+const RENAME_OK_ID: usize = 1;
+const RENAME_CANCEL_ID: usize = 2;
+const RENAME_RESET_ID: usize = 3;
+
+struct RenameDlgState {
+    edit_hwnd: HWND,
+    result: Option<RenameResult>,
+    done: bool,
+}
+
+unsafe extern "system" fn rename_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return LRESULT(0);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameDlgState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
+                RENAME_OK_ID => {
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(st.edit_hwnd, &mut buf);
+                    let text = String::from_utf16_lossy(&buf[..len as usize])
+                        .trim()
+                        .to_string();
+                    st.result = if text.is_empty() {
+                        Some(RenameResult::Reset)
+                    } else {
+                        Some(RenameResult::Set(text))
+                    };
+                    st.done = true;
+                }
+                RENAME_RESET_ID => {
+                    st.result = Some(RenameResult::Reset);
+                    st.done = true;
+                }
+                RENAME_CANCEL_ID => {
+                    st.result = None;
+                    st.done = true;
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            st.result = None;
+            st.done = true;
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn prompt_rename_dialog(owner: HWND, current: &str) -> Option<RenameResult> {
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let cls = w!("TwinkleTrayRs.RenameDlg");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(rename_dlg_proc),
+            hInstance: hinstance,
+            hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let mut owner_rect = RECT::default();
+        let _ = GetWindowRect(owner, &mut owner_rect);
+        let w = 320;
+        let h = 132;
+        let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
+        let y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
+
+        let mut dlg_state = RenameDlgState {
+            edit_hwnd: HWND::default(),
+            result: None,
+            done: false,
+        };
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            cls,
+            w!("Rename Display"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            None,
+            hinstance,
+            Some((&mut dlg_state as *mut RenameDlgState).cast()),
+        )
+        .ok()?;
+
+        let mut initial_w: Vec<u16> = current.encode_utf16().collect();
+        initial_w.push(0);
+        let edit = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            PCWSTR(initial_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_BORDER,
+            16,
+            16,
+            272,
+            26,
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_EDIT_ID as *mut _),
+            hinstance,
+            None,
+        )
+        .ok()?;
+        dlg_state.edit_hwnd = edit;
+
+        let _ = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            w!("Reset"),
+            WS_CHILD | WS_VISIBLE,
+            16,
+            56,
+            72,
+            26,
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_RESET_ID as *mut _),
+            hinstance,
+            None,
+        );
+        let _ = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            w!("Cancel"),
+            WS_CHILD | WS_VISIBLE,
+            136,
+            56,
+            72,
+            26,
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_CANCEL_ID as *mut _),
+            hinstance,
+            None,
+        );
+        let _ = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            w!("OK"),
+            WS_CHILD | WS_VISIBLE,
+            216,
+            56,
+            72,
+            26,
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_OK_ID as *mut _),
+            hinstance,
+            None,
+        );
+
+        let _ = SetFocus(edit);
+        let _ = SetForegroundWindow(hwnd);
+        let mut msg = MSG::default();
+        while !dlg_state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = DestroyWindow(hwnd);
+        dlg_state.result
     }
 }
 

@@ -10,6 +10,13 @@ use tt_core::storage::{StoragePaths, TransactionalFileSaver};
 pub const DEFAULT_FEED_URL: &str =
     "https://github.com/ID-VerNe/twinkle-tray-rs/releases/latest/download/update.json";
 
+/// Optional Ed25519 signature metadata emitted by `scripts/generate_update_manifest.py`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateSignatureInfo {
+    pub sums: String,
+    pub sig: String,
+}
+
 /// Release update manifest published as `update.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateManifest {
@@ -22,6 +29,17 @@ pub struct UpdateManifest {
     pub notes: String,
     #[serde(default)]
     pub assets: Vec<UpdateAsset>,
+    #[serde(default)]
+    pub signed: Option<UpdateSignatureInfo>,
+}
+
+impl UpdateManifest {
+    /// Returns `true` when the manifest carries non-empty `SHA256SUMS` and signature fields.
+    pub fn is_signed(&self) -> bool {
+        self.signed
+            .as_ref()
+            .is_some_and(|s| !s.sums.trim().is_empty() && !s.sig.trim().is_empty())
+    }
 }
 
 /// Downloadable release artifact entry inside [`UpdateManifest`].
@@ -135,6 +153,51 @@ impl From<std::io::Error> for UpdateError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
     }
+}
+
+/// Validates that `sums_text` (standard `SHA256SUMS` format: `<hex>  <name>` or `<hex> *<name>`)
+/// contains an entry for `asset_name` matching `expected_sha256` (case-insensitive).
+pub fn verify_sha256sums_entry(
+    sums_text: &str,
+    asset_name: &str,
+    expected_sha256: &str,
+) -> Result<(), UpdateError> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.is_empty() {
+        return Err(UpdateError::MissingChecksum);
+    }
+
+    let target = asset_name.trim();
+    if target.is_empty() {
+        return Err(UpdateError::MissingChecksum);
+    }
+
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let clean_name = name.trim_start_matches('*');
+        if clean_name == target {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(UpdateError::ChecksumMismatch {
+                    expected,
+                    actual: hash.to_ascii_lowercase(),
+                });
+            }
+            let actual = hash.to_ascii_lowercase();
+            if actual == expected {
+                return Ok(());
+            }
+            return Err(UpdateError::ChecksumMismatch { expected, actual });
+        }
+    }
+
+    Err(UpdateError::MissingChecksum)
 }
 
 /// Selects the preferred portable zip asset from a release manifest.

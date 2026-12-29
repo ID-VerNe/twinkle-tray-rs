@@ -12,9 +12,9 @@ pub use brightness::{
     apply_linked_delta, apply_linked_delta_with_settings, apply_set_all, clamp_percent,
     clamp_software_brightness, get_calibrated_value, lerp_step, percent_to_raw,
     percent_to_sdr_nits, raw_to_percent, raw_to_percent_range, remap_from_hardware,
-    remap_to_hardware, resolve_remap, sdr_nits_to_percent, set_monitor_remap,
-    split_extended_minimum, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT, EXTENDED_MINIMUM_BREAKPOINT_MAX,
-    SOFTWARE_BRIGHTNESS_MIN,
+    remap_to_hardware, resolve_calibration_points, resolve_remap, sdr_nits_to_percent,
+    set_monitor_remap, split_extended_minimum, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+    EXTENDED_MINIMUM_BREAKPOINT_MAX, SOFTWARE_BRIGHTNESS_MIN,
 };
 pub use feature_values::{
     get_feature_maximum, get_feature_raw_range, scale_feature, unscale_feature,

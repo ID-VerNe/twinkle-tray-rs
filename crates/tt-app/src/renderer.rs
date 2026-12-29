@@ -123,6 +123,7 @@ pub struct PanelStrings {
     pub taskbar_pos_label: Cow<'static, str>,
     pub lat_label: Cow<'static, str>,
     pub lon_label: Cow<'static, str>,
+    pub rename_label: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -202,6 +203,7 @@ impl Default for PanelStrings {
             taskbar_pos_label: Cow::Borrowed("Taskbar"),
             lat_label: Cow::Borrowed("Lat"),
             lon_label: Cow::Borrowed("Lon"),
+            rename_label: Cow::Borrowed("Rename"),
         }
     }
 }
@@ -301,6 +303,7 @@ pub enum SettingsHit {
     // Monitors
     MonitorMoveUp(usize),
     MonitorMoveDown(usize),
+    MonitorRename(usize),
     MonitorCycleVcp(usize),
     MonitorMinMinus(usize),
     MonitorMinPlus(usize),
@@ -836,6 +839,7 @@ pub struct MonitorCardLayout {
     pub card: D2D_RECT_F,
     pub move_up: D2D_RECT_F,
     pub move_down: D2D_RECT_F,
+    pub rename_btn: D2D_RECT_F,
     pub vcp_btn: D2D_RECT_F,
     pub min_minus: D2D_RECT_F,
     pub min_val: D2D_RECT_F,
@@ -968,18 +972,18 @@ impl SettingsLayout {
             let seg_gap = 4.0;
             let left = content_right - (seg_w * 3.0 + seg_gap * 2.0);
             [
-                rect(left, y, left + seg_w, y + 28.0),
+                rect(left, y, left + seg_w, y + 24.0),
                 rect(
                     left + seg_w + seg_gap,
                     y,
                     left + seg_w * 2.0 + seg_gap,
-                    y + 28.0,
+                    y + 24.0,
                 ),
                 rect(
                     left + (seg_w + seg_gap) * 2.0,
                     y,
                     left + seg_w * 3.0 + seg_gap * 2.0,
-                    y + 28.0,
+                    y + 24.0,
                 ),
             ]
         };
@@ -989,12 +993,12 @@ impl SettingsLayout {
             let seg_gap = 4.0;
             let left = content_right - (seg_w * 2.0 + seg_gap);
             [
-                rect(left, y, left + seg_w, y + 28.0),
+                rect(left, y, left + seg_w, y + 24.0),
                 rect(
                     left + seg_w + seg_gap,
                     y,
                     left + seg_w * 2.0 + seg_gap,
-                    y + 28.0,
+                    y + 24.0,
                 ),
             ]
         };
@@ -1100,6 +1104,12 @@ impl SettingsLayout {
                 move_down.left - 2.0,
                 my + 30.0,
             );
+            let rename_btn = rect(
+                move_up.left - 62.0,
+                my + 10.0,
+                move_up.left - 6.0,
+                my + 30.0,
+            );
 
             let pill_h = 24.0;
             let row_y = my + 98.0;
@@ -1111,6 +1121,7 @@ impl SettingsLayout {
                 card,
                 move_up,
                 move_down,
+                rename_btn,
                 vcp_btn,
                 min_minus,
                 min_val,
@@ -1475,6 +1486,9 @@ impl SettingsLayout {
                     }
                     if hit_rect(c.move_down, x, y) {
                         return SettingsHit::MonitorMoveDown(i);
+                    }
+                    if hit_rect(c.rename_btn, x, y) {
+                        return SettingsHit::MonitorRename(i);
                     }
                     if hit_rect(c.vcp_btn, x, y) {
                         return SettingsHit::MonitorCycleVcp(i);
@@ -3409,10 +3423,19 @@ unsafe fn draw_tab_monitors(
             &rect(
                 card_l.card.left + 14.0,
                 card_l.card.top + 8.0,
-                card_l.move_up.left - 8.0,
+                card_l.rename_btn.left - 8.0,
                 card_l.card.top + 32.0,
             ),
             text_brush,
+        );
+        draw_segment_button(
+            rt,
+            res,
+            palette,
+            card_l.rename_btn,
+            &s.rename_label,
+            false,
+            state.hovered == SettingsHit::MonitorRename(i),
         );
         draw_segment_button(
             rt,

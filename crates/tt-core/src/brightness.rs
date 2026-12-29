@@ -208,6 +208,26 @@ pub fn set_monitor_remap(settings: &mut AppSettings, monitor_key: &str, min: u8,
     }
 }
 
+/// Resolves configured calibration curve control points for a monitor.
+///
+/// Lookup order: `monitor.id`, then `monitor.key`, then `monitor.name`.
+/// Returns `None` if no entry exists or if the configured slice is empty.
+pub fn resolve_calibration_points<'a>(
+    settings: &'a AppSettings,
+    monitor: &MonitorInfo,
+) -> Option<&'a [(f64, f64)]> {
+    let pts = settings
+        .calibration_points
+        .get(&monitor.id)
+        .or_else(|| settings.calibration_points.get(&monitor.key))
+        .or_else(|| settings.calibration_points.get(&monitor.name))?;
+    if pts.is_empty() {
+        None
+    } else {
+        Some(pts.as_slice())
+    }
+}
+
 /// Maps a UI brightness percentage (`0..=100`) to a hardware percentage within `[min, max]`.
 pub fn remap_to_hardware(ui_percent: u8, min: u8, max: u8) -> u8 {
     let min_c = min.min(100) as f64;
