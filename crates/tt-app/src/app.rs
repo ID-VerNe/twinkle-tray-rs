@@ -483,7 +483,13 @@ fn parse_exact_24h_time(input: &str) -> Result<String, &'static str> {
     let Some((h_str, m_str)) = trimmed.split_once(':') else {
         return Err("Use 24-hour HH:MM format (e.g. 07:30 or 21:15).");
     };
-    if h_str.is_empty() || h_str.len() > 2 || m_str.len() != 2 {
+    if h_str.is_empty()
+        || h_str.len() > 2
+        || m_str.is_empty()
+        || m_str.len() > 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err("Use 24-hour HH:MM format (e.g. 07:30 or 21:15).");
     }
     let hour = h_str
@@ -8587,11 +8593,12 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             }
         }
         SettingsHit::TimeRuleMonitorMinus(i, mi) => {
-            if let Some(key) = s.monitors.get(mi).map(|m| m.key.clone()) {
+            if let Some((key, id)) = s.monitors.get(mi).map(|m| (m.key.clone(), m.id.clone())) {
                 if let Some(r) = s.settings.adjustment_times.get_mut(i) {
                     let cur = r
                         .individual_monitors
                         .get(&key)
+                        .or_else(|| r.individual_monitors.get(&id))
                         .copied()
                         .unwrap_or(r.brightness);
                     let next = cur.saturating_sub(5);
@@ -8602,11 +8609,12 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             }
         }
         SettingsHit::TimeRuleMonitorPlus(i, mi) => {
-            if let Some(key) = s.monitors.get(mi).map(|m| m.key.clone()) {
+            if let Some((key, id)) = s.monitors.get(mi).map(|m| (m.key.clone(), m.id.clone())) {
                 if let Some(r) = s.settings.adjustment_times.get_mut(i) {
                     let cur = r
                         .individual_monitors
                         .get(&key)
+                        .or_else(|| r.individual_monitors.get(&id))
                         .copied()
                         .unwrap_or(r.brightness);
                     let next = (cur + 5).min(100);
@@ -11923,7 +11931,7 @@ mod tests {
         assert_eq!(
             settings.adjustment_times[0]
                 .individual_monitors
-                .get(&monitors[0].id),
+                .get(&monitors[0].key),
             Some(&35)
         );
 

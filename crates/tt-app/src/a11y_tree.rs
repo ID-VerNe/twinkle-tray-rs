@@ -729,10 +729,12 @@ fn stepper_spec_for_minus(
             let brightness = monitors
                 .get(mi)
                 .and_then(|m| {
-                    settings
-                        .adjustment_times
-                        .get(i)
-                        .and_then(|r| r.individual_monitors.get(&m.key).copied())
+                    settings.adjustment_times.get(i).and_then(|r| {
+                        r.individual_monitors
+                            .get(&m.key)
+                            .or_else(|| r.individual_monitors.get(&m.id))
+                            .copied()
+                    })
                 })
                 .unwrap_or(default_b);
             Some(StepperSpec {

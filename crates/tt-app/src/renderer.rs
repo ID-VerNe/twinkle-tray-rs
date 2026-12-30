@@ -5098,8 +5098,14 @@ impl SettingsLayout {
             SettingsTab::TimeAdjustments => {
                 for (i, row) in self.time_rows.iter().enumerate() {
                     items.push((SettingsHit::TimeRuleTimeMinus(i), row.time_minus));
-                    items.push((SettingsHit::TimeRuleEditTime(i), row.time_val));
                     items.push((SettingsHit::TimeRuleTimePlus(i), row.time_plus));
+                    if settings
+                        .adjustment_times
+                        .get(i)
+                        .is_none_or(|r| r.sun_event.is_none())
+                    {
+                        items.push((SettingsHit::TimeRuleEditTime(i), row.time_val));
+                    }
                     items.push((SettingsHit::TimeRuleBrightMinus(i), row.bright_minus));
                     items.push((SettingsHit::TimeRuleBrightPlus(i), row.bright_plus));
                     items.push((SettingsHit::TimeRuleCycleSun(i), row.sun_btn));
@@ -5113,10 +5119,10 @@ impl SettingsLayout {
                 }
                 items.push((SettingsHit::TimeRuleAdd, self.time_add_btn));
                 items.push((SettingsHit::SunCalcLatMinus, self.lat_minus));
-                items.push((SettingsHit::SunCalcEditCoords, self.lat_val));
                 items.push((SettingsHit::SunCalcLatPlus, self.lat_plus));
                 items.push((SettingsHit::SunCalcLonMinus, self.lon_minus));
                 items.push((SettingsHit::SunCalcLonPlus, self.lon_plus));
+                items.push((SettingsHit::SunCalcEditCoords, self.lat_val));
                 items.push((SettingsHit::TimeSpeedCycle, self.time_speed_btn));
                 items.push((SettingsHit::TimeToggleAnimate, self.time_animate_toggle));
                 items.push((SettingsHit::TimePriorityCycle, self.time_priority_btn));
@@ -5183,10 +5189,10 @@ impl SettingsLayout {
                     }
                     if hotkey_action_has_preset(action) {
                         items.push((SettingsHit::HotkeyPresetMinus(i), row.preset_minus));
+                        items.push((SettingsHit::HotkeyPresetPlus(i), row.preset_plus));
                         if action == "set_vcp" {
                             items.push((SettingsHit::HotkeyEditVcp(i), row.preset_val));
                         }
-                        items.push((SettingsHit::HotkeyPresetPlus(i), row.preset_plus));
                     }
                 }
                 items.push((SettingsHit::HotkeyAdd, self.hotkey_add_btn));
@@ -9354,7 +9360,11 @@ unsafe fn draw_tab_time(
                     &mrow.name_rect,
                     sec_brush,
                 );
-                let overridden = rule.individual_monitors.get(&mon.key).copied();
+                let overridden = rule
+                    .individual_monitors
+                    .get(&mon.key)
+                    .or_else(|| rule.individual_monitors.get(&mon.id))
+                    .copied();
                 let level = overridden.unwrap_or(rule.brightness);
                 let level_txt = format!("{level}%");
                 draw_stepper_control(
