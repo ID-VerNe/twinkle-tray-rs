@@ -24,7 +24,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
-    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
@@ -202,7 +202,7 @@ impl WindowsBackend {
             &target.info.id,
             || {
                 let hmonitors = enumerate_hmonitors();
-                let hmonitor = hmonitors
+                let (hmonitor, _, _) = hmonitors
                     .get(&target.gdi_name)
                     .copied()
                     .ok_or_else(|| BackendError::not_found(&target.info.id))?;
@@ -276,7 +276,7 @@ impl WindowsBackend {
         }
 
         let hmonitors = enumerate_hmonitors();
-        let paths = query_active_display_paths();
+        let (paths, modes) = query_active_display_paths();
         let lcd_brightness = query_lcd_brightness();
 
         struct PendingDdcProbe {
@@ -331,6 +331,11 @@ impl WindowsBackend {
                 }
             });
 
+            let (position_x, position_y) = source_position_for_path(&path, &modes)
+                .or_else(|| hmonitors.get(&gdi_name).map(|&(_, x, y)| (x, y)))
+                .map(|(x, y)| (Some(x), Some(y)))
+                .unwrap_or((None, None));
+
             let mut info = MonitorInfo {
                 id,
                 key,
@@ -352,6 +357,8 @@ impl WindowsBackend {
                 sdr_white_level_nits,
                 is_internal,
                 disabled: false,
+                position_x,
+                position_y,
                 ..Default::default()
             };
 
@@ -393,7 +400,7 @@ impl WindowsBackend {
                     if is_hdr {
                         info.monitor_type = MonitorType::Hdr;
                     }
-                } else if let Some(&hmonitor) = hmonitors.get(&gdi_name) {
+                } else if let Some(&(hmonitor, _, _)) = hmonitors.get(&gdi_name) {
                     let (cached_static, cached_live) = self.state_cache.snapshot(&info.id);
                     pending_probes.push(PendingDdcProbe {
                         index: target_idx,
@@ -1271,14 +1278,14 @@ struct TargetDeviceInfo {
     output_technology: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
 }
 
-fn query_active_display_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
+fn query_active_display_paths() -> (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>) {
     let mut path_count = 0u32;
     let mut mode_count = 0u32;
     let status = unsafe {
         GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
     };
     if status.0 != 0 || path_count == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
@@ -1294,10 +1301,29 @@ fn query_active_display_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
         )
     };
     if status.0 != 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     paths.truncate(path_count as usize);
-    paths
+    modes.truncate(mode_count as usize);
+    (paths, modes)
+}
+
+const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = 0xFFFF_FFFF;
+
+fn source_position_for_path(
+    path: &DISPLAYCONFIG_PATH_INFO,
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> Option<(i32, i32)> {
+    let mode_idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+    if mode_idx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
+        return None;
+    }
+    let mode = modes.get(mode_idx as usize)?;
+    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+        return None;
+    }
+    let pos = unsafe { mode.Anonymous.sourceMode.position };
+    Some((pos.x, pos.y))
 }
 
 fn get_source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
@@ -1474,21 +1500,22 @@ fn apply_gamma_ramp(gdi_name: &str, percent: u8) -> Result<(), BackendError> {
     }
 }
 
-fn enumerate_hmonitors() -> HashMap<String, HMONITOR> {
-    let mut map: HashMap<String, HMONITOR> = HashMap::new();
+fn enumerate_hmonitors() -> HashMap<String, (HMONITOR, i32, i32)> {
+    let mut map: HashMap<String, (HMONITOR, i32, i32)> = HashMap::new();
     unsafe extern "system" fn callback(
         hmonitor: HMONITOR,
         _hdc: HDC,
         _rect: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let map = &mut *(data.0 as *mut HashMap<String, HMONITOR>);
+        let map = &mut *(data.0 as *mut HashMap<String, (HMONITOR, i32, i32)>);
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         if GetMonitorInfoW(hmonitor, &mut info.monitorInfo).as_bool() {
             let name = utf16_slice_to_string(&info.szDevice);
             if !name.is_empty() {
-                map.insert(name, hmonitor);
+                let rc = info.monitorInfo.rcMonitor;
+                map.insert(name, (hmonitor, rc.left, rc.top));
             }
         }
         BOOL(1)

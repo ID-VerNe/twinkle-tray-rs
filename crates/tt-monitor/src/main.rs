@@ -24,20 +24,27 @@ enum CliMode {
 struct CliOptions {
     mode: CliMode,
     mock: bool,
+    json_only: bool,
 }
 
 fn parse_args() -> CliOptions {
     let mut mode = CliMode::Worker;
     let mut mock = false;
+    let mut json_only = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--probe" => mode = CliMode::Probe,
             "--worker" => mode = CliMode::Worker,
             "--mock" => mock = true,
+            "--json" => json_only = true,
             _ => {}
         }
     }
-    CliOptions { mode, mock }
+    CliOptions {
+        mode,
+        mock,
+        json_only,
+    }
 }
 
 /// Inspects `sentinel` on startup; if a previous run crashed during DDC/CI I/O,
@@ -249,12 +256,15 @@ fn handle_request(backend: &dyn MonitorBackend, req: Request) -> (Response, bool
     }
 }
 
-fn run_probe(backend: &dyn MonitorBackend) -> io::Result<()> {
+fn run_probe(backend: &dyn MonitorBackend, json_only: bool) -> io::Result<()> {
     let monitors = backend.enumerate(true);
     let json = serde_json::to_string_pretty(&monitors)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{json}")?;
+    if json_only {
+        return stdout.flush();
+    }
     writeln!(stdout, "--- Summary ({} monitor(s)) ---", monitors.len())?;
     for (idx, m) in monitors.iter().enumerate() {
         let inputs_str = if m.inputs.is_empty() {
@@ -669,7 +679,7 @@ fn main() -> io::Result<()> {
     let opts = parse_args();
     let (backend, startup_events) = build_backend(opts.mock);
     match opts.mode {
-        CliMode::Probe => run_probe(backend.as_ref()),
+        CliMode::Probe => run_probe(backend.as_ref(), opts.json_only),
         CliMode::Worker => run_worker(backend, startup_events),
     }
 }

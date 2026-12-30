@@ -38,7 +38,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::cli::{parse_args, CliArgs};
+use crate::cli::{parse_args_strict, CliArgs};
 use crate::PlatformError;
 
 /// Default named pipe path matching original Twinkle Tray IPC (`src/Utils.js`).
@@ -79,26 +79,18 @@ pub fn split_command_line(line: &str) -> Vec<String> {
     args
 }
 
-/// Parses a single UTF-8 line sent to the named pipe server.
-///
-/// Accepts:
-/// 1. Original Twinkle Tray JSON envelopes like `{"type":"list","data":false}`.
-/// 2. JSON-serialized `CliArgs`.
-/// 3. Raw CLI flags like `--Set=50 --All` or `--List`.
-pub fn parse_pipe_line(line: &str) -> Option<CliArgs> {
+/// Parses a single UTF-8 line sent to the named pipe server, returning a detailed
+/// error message if the command syntax is invalid.
+pub fn parse_pipe_line_strict(line: &str) -> Result<CliArgs, String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return None;
+        return Err("invalid command".to_string());
     }
 
     if trimmed.starts_with('{') {
         if let Ok(cli) = serde_json::from_str::<CliArgs>(trimmed) {
-            if cli.is_action_command()
-                || cli.monitor_num.is_some()
-                || cli.monitor_id.is_some()
-                || cli.all
-            {
-                return Some(cli);
+            if cli.is_action_command() || cli.has_monitor_target() || cli.show_on_start {
+                return Ok(cli);
             }
         }
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
@@ -110,40 +102,60 @@ pub fn parse_pipe_line(line: &str) -> Option<CliArgs> {
                     "panel" => cli.panel = true,
                     "settings" => cli.settings = true,
                     "usetime" => cli.use_time = true,
-                    _ => return None,
+                    "turnoffdisplays" => cli.turn_off_displays = true,
+                    _ => return Err("invalid command".to_string()),
                 }
-                return Some(cli);
+                return Ok(cli);
             }
         }
-        return None;
+        return Err("invalid command".to_string());
     }
 
     let tokens = split_command_line(trimmed);
     if tokens.is_empty() {
-        return None;
+        return Err("invalid command".to_string());
     }
-    Some(parse_args(tokens))
+    parse_args_strict(tokens)
+}
+
+/// Parses a single UTF-8 line sent to the named pipe server.
+///
+/// Accepts:
+/// 1. Original Twinkle Tray JSON envelopes like `{"type":"list","data":false}`.
+/// 2. JSON-serialized `CliArgs`.
+/// 3. Raw CLI flags like `--Set=50 --All` or `--List`.
+pub fn parse_pipe_line(line: &str) -> Option<CliArgs> {
+    parse_pipe_line_strict(line).ok()
 }
 
 /// Shared IPC dispatch helper used by both the named pipe and UDP server loops.
 ///
-/// Guards `parse_pipe_line` against panics, forwards valid commands to the UI
-/// channel, wakes the UI window if `wakeup_hwnd != 0`, and waits up to
-/// `REPLY_TIMEOUT` for a response. Returns `None` if the receiver has been
-/// dropped so callers can exit their accept loop cleanly.
+/// Guards `parse_pipe_line_strict` against panics, validates action commands,
+/// forwards valid commands to the UI channel, wakes the UI window if
+/// `wakeup_hwnd != 0`, and waits up to `REPLY_TIMEOUT` for a response.
+/// Returns `None` if the receiver has been dropped so callers can exit their
+/// accept loop cleanly.
 pub(crate) fn dispatch_ipc_line(
     raw: String,
     wakeup_hwnd: isize,
     wakeup_msg: u32,
     tx: &mpsc::Sender<PipeRequest>,
 ) -> Option<String> {
-    let parsed = catch_unwind(AssertUnwindSafe(|| parse_pipe_line(&raw)))
-        .ok()
-        .flatten();
-
-    let Some(args) = parsed else {
-        return Some(r#"{"error":"invalid command"}"#.to_string());
+    let parsed = match catch_unwind(AssertUnwindSafe(|| parse_pipe_line_strict(&raw))) {
+        Ok(res) => res,
+        Err(_) => Err("invalid command".to_string()),
     };
+
+    let args = match parsed {
+        Ok(args) => args,
+        Err(msg) => return Some(serde_json::json!({ "error": msg }).to_string()),
+    };
+
+    if args.is_action_command() || args.has_monitor_target() {
+        if let Err(msg) = args.validate_command() {
+            return Some(serde_json::json!({ "error": msg }).to_string());
+        }
+    }
 
     let (reply_tx, reply_rx) = mpsc::sync_channel::<String>(1);
     if tx
@@ -729,5 +741,26 @@ mod tests {
         let reply = dispatch_ipc_line("--List".to_string(), 0, 0, &tx);
         assert_eq!(reply.as_deref(), Some(r#"{"error":"timeout"}"#));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn dispatch_ipc_line_rejects_unknown_flags_and_missing_targets() {
+        let (tx, rx) = mpsc::channel::<PipeRequest>();
+
+        let unknown = dispatch_ipc_line("--unknown".to_string(), 0, 0, &tx).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&unknown).unwrap();
+        assert!(val.get("error").and_then(Value::as_str).is_some());
+        assert!(rx.try_recv().is_err());
+
+        let missing_target = dispatch_ipc_line("--Set=50".to_string(), 0, 0, &tx).unwrap();
+        assert_eq!(missing_target, r#"{"error":"Missing monitor argument."}"#);
+        assert!(rx.try_recv().is_err());
+
+        let missing_action = dispatch_ipc_line("--All".to_string(), 0, 0, &tx).unwrap();
+        assert_eq!(
+            missing_action,
+            r#"{"error":"Missing brightness argument."}"#
+        );
+        assert!(rx.try_recv().is_err());
     }
 }

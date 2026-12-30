@@ -445,6 +445,17 @@ pub struct PanelStrings {
     pub hide_closed_lid_label: Cow<'static, str>,
     pub use_mock_label: Cow<'static, str>,
     pub scroll_step_label: Cow<'static, str>,
+    pub taskbar_scroll_label: Cow<'static, str>,
+    pub taskbar_scroll_off_label: Cow<'static, str>,
+    pub taskbar_scroll_tray_label: Cow<'static, str>,
+    pub taskbar_scroll_full_label: Cow<'static, str>,
+    pub invert_scroll_label: Cow<'static, str>,
+    pub tray_middle_click_label: Cow<'static, str>,
+    pub tray_middle_none_label: Cow<'static, str>,
+    pub tray_middle_toggle_label: Cow<'static, str>,
+    pub tray_middle_sleep_label: Cow<'static, str>,
+    pub tray_middle_refresh_label: Cow<'static, str>,
+    pub sort_by_layout_label: Cow<'static, str>,
     // Features tab
     pub feat_contrast_title: Cow<'static, str>,
     pub feat_contrast_desc: Cow<'static, str>,
@@ -644,6 +655,17 @@ impl Default for PanelStrings {
             hide_closed_lid_label: Cow::Borrowed("Hide closed laptop lid"),
             use_mock_label: Cow::Borrowed("Use mock monitors"),
             scroll_step_label: Cow::Borrowed("Scroll step (%)"),
+            taskbar_scroll_label: Cow::Borrowed("Taskbar scroll"),
+            taskbar_scroll_off_label: Cow::Borrowed("Off"),
+            taskbar_scroll_tray_label: Cow::Borrowed("Tray icon"),
+            taskbar_scroll_full_label: Cow::Borrowed("Taskbar"),
+            invert_scroll_label: Cow::Borrowed("Invert scroll direction"),
+            tray_middle_click_label: Cow::Borrowed("Tray middle-click"),
+            tray_middle_none_label: Cow::Borrowed("None"),
+            tray_middle_toggle_label: Cow::Borrowed("Toggle panel"),
+            tray_middle_sleep_label: Cow::Borrowed("Sleep displays"),
+            tray_middle_refresh_label: Cow::Borrowed("Refresh"),
+            sort_by_layout_label: Cow::Borrowed("Sort by Windows display layout"),
             feat_contrast_title: Cow::Borrowed("Contrast"),
             feat_contrast_desc: Cow::Borrowed("Show expandable contrast slider for external displays"),
             feat_volume_title: Cow::Borrowed("Volume and Mute"),
@@ -871,6 +893,11 @@ pub enum SettingsHit {
     ToggleHideClosedLid,
     ToggleHardwareRendering,
     ToggleMock,
+    ToggleInvertScroll,
+    TaskbarScrollOff,
+    TaskbarScrollTrayOnly,
+    TaskbarScrollFull,
+    TrayMiddleClickCycle,
     ScrollMinus,
     ScrollPlus,
     OverlayTimeoutMinus,
@@ -887,8 +914,10 @@ pub enum SettingsHit {
     DismissSettingsWarning,
     GenerateReport,
     // Monitors
+    ToggleSortByWindowsLayout,
     MonitorsRetry,
     MonitorsTroubleshootingLink,
+    MonitorDragHandle(usize),
     MonitorMoveUp(usize),
     MonitorMoveDown(usize),
     MonitorRename(usize),
@@ -2135,7 +2164,8 @@ pub fn clamp_settings_focus(
                 return SettingsHit::ResetSettings;
             }
         }
-        SettingsHit::MonitorMoveUp(i)
+        SettingsHit::MonitorDragHandle(i)
+        | SettingsHit::MonitorMoveUp(i)
         | SettingsHit::MonitorMoveDown(i)
         | SettingsHit::MonitorRename(i)
         | SettingsHit::MonitorCycleVcp(i)
@@ -2228,6 +2258,7 @@ pub fn is_scrollable_settings_hit(tab: SettingsTab, hit: SettingsHit) -> bool {
 #[derive(Debug, Clone)]
 pub struct MonitorCardLayout {
     pub card: D2D_RECT_F,
+    pub drag_handle: D2D_RECT_F,
     pub name_rect: D2D_RECT_F,
     pub badge_rect: D2D_RECT_F,
     pub info_rect: D2D_RECT_F,
@@ -2352,6 +2383,9 @@ pub struct SettingsLayout {
     pub toggle_hide_lid: D2D_RECT_F,
     pub toggle_hardware_rendering: D2D_RECT_F,
     pub toggle_mock: D2D_RECT_F,
+    pub toggle_invert_scroll: D2D_RECT_F,
+    pub taskbar_scroll_btns: [D2D_RECT_F; 3],
+    pub tray_middle_click_btn: D2D_RECT_F,
     pub scroll_step_label_rect: D2D_RECT_F,
     pub scroll_minus: D2D_RECT_F,
     pub scroll_plus: D2D_RECT_F,
@@ -2367,6 +2401,7 @@ pub struct SettingsLayout {
     pub reset_cancel_btn: Option<D2D_RECT_F>,
     pub generate_report_btn: Option<D2D_RECT_F>,
     // Monitors
+    pub toggle_sort_by_layout: D2D_RECT_F,
     pub monitors_empty_reason: Option<EmptyDisplayReason>,
     pub monitors_empty_card: Option<D2D_RECT_F>,
     pub monitors_retry_rect: Option<D2D_RECT_F>,
@@ -2851,6 +2886,14 @@ impl SettingsLayout {
             .round()
             .min((content_w - 80.0).max(80.0));
         let mut taskbar_pos_btn = rect(content_right - taskbar_w, gy, content_right, gy + seg_h);
+        gy += seg_step;
+        let mut taskbar_scroll_btns = make_segs3(gy);
+        gy += seg_step;
+        let middle_w = (128.0 * (1.0 + (ts - 1.0) * 0.2))
+            .round()
+            .min((content_w - 80.0).max(80.0));
+        let mut tray_middle_click_btn =
+            rect(content_right - middle_w, gy, content_right, gy + seg_h);
         gy += seg_step + 4.0;
 
         let mut toggle_auto_launch = rect(toggle_left, gy, content_right, gy + toggle_h);
@@ -2866,6 +2909,8 @@ impl SettingsLayout {
         let mut toggle_hardware_rendering = rect(toggle_left, gy, content_right, gy + toggle_h);
         gy += tog_step;
         let mut toggle_mock = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut toggle_invert_scroll = rect(toggle_left, gy, content_right, gy + toggle_h);
         gy += tog_step + 6.0;
 
         let step_h = MIN_TARGET_SIZE_DIP;
@@ -2929,6 +2974,8 @@ impl SettingsLayout {
             _ => 0.0,
         };
         let mut my = 4.0_f32;
+        let mut toggle_sort_by_layout = rect(toggle_left, my, content_right, my + toggle_h);
+        my += tog_step + 6.0;
         let mut monitors_empty_card = None;
         let mut monitors_retry_rect = None;
         let mut monitors_troubleshoot_rect = None;
@@ -2972,6 +3019,8 @@ impl SettingsLayout {
             let inner_w = (inner_r - inner_l).max(80.0);
             let card_top = my;
             let hdr_y = card_top + 8.0;
+            let drag_handle = rect(inner_l, hdr_y, inner_l + 18.0, hdr_y + MIN_TARGET_SIZE_DIP);
+            let name_start_x = drag_handle.right + 4.0;
             let badge_w = (96.0 * (1.0 + (ts - 1.0) * 0.15))
                 .round()
                 .min(inner_w * 0.45);
@@ -2979,7 +3028,7 @@ impl SettingsLayout {
             let actions_total_w =
                 rename_w + 6.0 + MIN_TARGET_SIZE_DIP + 4.0 + MIN_TARGET_SIZE_DIP + 10.0 + badge_w;
             let (name_rect, rename_btn, move_up, move_down, badge_rect, after_hdr_y) =
-                if inner_w - actions_total_w >= 80.0 {
+                if (inner_r - name_start_x) - actions_total_w >= 80.0 {
                     let badge_r = rect(
                         inner_r - badge_w,
                         hdr_y + 3.0,
@@ -3005,9 +3054,9 @@ impl SettingsLayout {
                         hdr_y + MIN_TARGET_SIZE_DIP,
                     );
                     let nr = rect(
-                        inner_l + 2.0,
+                        name_start_x,
                         hdr_y,
-                        (rn.left - 8.0).max(inner_l + 40.0),
+                        (rn.left - 8.0).max(name_start_x + 40.0),
                         hdr_y + (24.0 * row_scale).round(),
                     );
                     (
@@ -3020,7 +3069,7 @@ impl SettingsLayout {
                     )
                 } else {
                     let name_h = (24.0 * row_scale).round();
-                    let nr = rect(inner_l + 2.0, hdr_y, inner_r - 2.0, hdr_y + name_h);
+                    let nr = rect(name_start_x, hdr_y, inner_r - 2.0, hdr_y + name_h);
                     let mut hflow = FlowRow::new(inner_l, inner_r, nr.bottom + 4.0, 6.0, 6.0);
                     let rn = hflow.place(rename_w.min(inner_w), MIN_TARGET_SIZE_DIP);
                     let mu = hflow.place(MIN_TARGET_SIZE_DIP, MIN_TARGET_SIZE_DIP);
@@ -3075,6 +3124,7 @@ impl SettingsLayout {
             let card = rect(content_left, card_top, content_right, card_bot);
             monitor_cards.push(MonitorCardLayout {
                 card,
+                drag_handle,
                 name_rect,
                 badge_rect,
                 info_rect,
@@ -3592,6 +3642,10 @@ impl SettingsLayout {
             shift_rect_y(r, gen_dy);
         }
         shift_rect_y(&mut taskbar_pos_btn, gen_dy);
+        for r in &mut taskbar_scroll_btns {
+            shift_rect_y(r, gen_dy);
+        }
+        shift_rect_y(&mut tray_middle_click_btn, gen_dy);
         shift_rect_y(&mut toggle_auto_launch, gen_dy);
         shift_rect_y(&mut toggle_linked, gen_dy);
         shift_rect_y(&mut toggle_percentage, gen_dy);
@@ -3599,6 +3653,7 @@ impl SettingsLayout {
         shift_rect_y(&mut toggle_hide_lid, gen_dy);
         shift_rect_y(&mut toggle_hardware_rendering, gen_dy);
         shift_rect_y(&mut toggle_mock, gen_dy);
+        shift_rect_y(&mut toggle_invert_scroll, gen_dy);
         shift_rect_y(&mut scroll_step_label_rect, gen_dy);
         shift_rect_y(&mut scroll_minus, gen_dy);
         shift_rect_y(&mut scroll_plus, gen_dy);
@@ -3613,6 +3668,7 @@ impl SettingsLayout {
             } else {
                 0.0
             };
+        shift_rect_y(&mut toggle_sort_by_layout, mon_dy);
         if let Some(r) = &mut monitors_empty_card {
             shift_rect_y(r, mon_dy);
         }
@@ -3624,6 +3680,7 @@ impl SettingsLayout {
         }
         for c in &mut monitor_cards {
             shift_rect_y(&mut c.card, mon_dy);
+            shift_rect_y(&mut c.drag_handle, mon_dy);
             shift_rect_y(&mut c.name_rect, mon_dy);
             shift_rect_y(&mut c.badge_rect, mon_dy);
             shift_rect_y(&mut c.info_rect, mon_dy);
@@ -3840,6 +3897,11 @@ impl SettingsLayout {
             toggle_hide_lid = m(toggle_hide_lid);
             toggle_hardware_rendering = m(toggle_hardware_rendering);
             toggle_mock = m(toggle_mock);
+            toggle_invert_scroll = m(toggle_invert_scroll);
+            for r in &mut taskbar_scroll_btns {
+                *r = m(*r);
+            }
+            tray_middle_click_btn = m(tray_middle_click_btn);
             scroll_step_label_rect = m(scroll_step_label_rect);
             scroll_minus = m(scroll_minus);
             scroll_plus = m(scroll_plus);
@@ -3858,8 +3920,10 @@ impl SettingsLayout {
             reset_confirm_btn = reset_confirm_btn.map(m);
             reset_cancel_btn = reset_cancel_btn.map(m);
             generate_report_btn = generate_report_btn.map(m);
+            toggle_sort_by_layout = m(toggle_sort_by_layout);
             for c in &mut monitor_cards {
                 c.card = m(c.card);
+                c.drag_handle = m(c.drag_handle);
                 c.name_rect = m(c.name_rect);
                 c.badge_rect = m(c.badge_rect);
                 c.info_rect = m(c.info_rect);
@@ -3990,6 +4054,9 @@ impl SettingsLayout {
             toggle_hide_lid,
             toggle_hardware_rendering,
             toggle_mock,
+            toggle_invert_scroll,
+            taskbar_scroll_btns,
+            tray_middle_click_btn,
             scroll_step_label_rect,
             scroll_minus,
             scroll_plus,
@@ -4004,6 +4071,7 @@ impl SettingsLayout {
             reset_confirm_btn,
             reset_cancel_btn,
             generate_report_btn,
+            toggle_sort_by_layout,
             monitors_empty_reason,
             monitors_empty_card,
             monitors_retry_rect,
@@ -4155,6 +4223,21 @@ impl SettingsLayout {
                 if hit_rect(self.toggle_mock, x, y) {
                     return SettingsHit::ToggleMock;
                 }
+                if hit_rect(self.toggle_invert_scroll, x, y) {
+                    return SettingsHit::ToggleInvertScroll;
+                }
+                if hit_rect(self.taskbar_scroll_btns[0], x, y) {
+                    return SettingsHit::TaskbarScrollOff;
+                }
+                if hit_rect(self.taskbar_scroll_btns[1], x, y) {
+                    return SettingsHit::TaskbarScrollTrayOnly;
+                }
+                if hit_rect(self.taskbar_scroll_btns[2], x, y) {
+                    return SettingsHit::TaskbarScrollFull;
+                }
+                if hit_rect(self.tray_middle_click_btn, x, y) {
+                    return SettingsHit::TrayMiddleClickCycle;
+                }
                 if hit_rect(self.scroll_minus, x, y) {
                     return SettingsHit::ScrollMinus;
                 }
@@ -4187,6 +4270,9 @@ impl SettingsLayout {
                 if !hit_rect(self.viewport, x, y) {
                     return SettingsHit::None;
                 }
+                if hit_rect(self.toggle_sort_by_layout, x, y) {
+                    return SettingsHit::ToggleSortByWindowsLayout;
+                }
                 if let Some(r) = self.monitors_retry_rect {
                     if hit_rect(r, x, y) {
                         return SettingsHit::MonitorsRetry;
@@ -4198,6 +4284,9 @@ impl SettingsLayout {
                     }
                 }
                 for (i, c) in self.monitor_cards.iter().enumerate() {
+                    if hit_rect(c.drag_handle, x, y) {
+                        return SettingsHit::MonitorDragHandle(i);
+                    }
                     if hit_rect(c.move_up, x, y) {
                         return SettingsHit::MonitorMoveUp(i);
                     }
@@ -4411,6 +4500,27 @@ impl SettingsLayout {
         SettingsHit::None
     }
 
+    /// Returns the index of the monitor card containing `(x, y)` in DIPs, if inside the viewport.
+    pub fn monitor_card_index_at(&self, x: f32, y: f32) -> Option<usize> {
+        if self.active_tab != SettingsTab::Monitors || !hit_rect(self.viewport, x, y) {
+            return None;
+        }
+        self.monitor_cards
+            .iter()
+            .position(|c| hit_rect(c.card, x, y))
+    }
+
+    /// Returns the insertion slot (`0..=monitor_cards.len()`) for a monitor drag pointer at `y` DIPs.
+    pub fn monitor_drag_insert_slot(&self, y: f32) -> usize {
+        for (i, card) in self.monitor_cards.iter().enumerate() {
+            let mid_y = (card.card.top + card.card.bottom) * 0.5;
+            if y < mid_y {
+                return i;
+            }
+        }
+        self.monitor_cards.len()
+    }
+
     /// Returns ordered interactive targets and their DIP rectangles in visual reading order for
     /// keyboard focus traversal and UI Automation tree construction.
     pub fn focus_order(&self, settings: &AppSettings) -> Vec<(SettingsHit, D2D_RECT_F)> {
@@ -4440,6 +4550,16 @@ impl SettingsLayout {
                 items.push((SettingsHit::SleepActionWindows, self.sleep_action_btns[0]));
                 items.push((SettingsHit::SleepActionDdc, self.sleep_action_btns[1]));
                 items.push((SettingsHit::TaskbarPosCycle, self.taskbar_pos_btn));
+                items.push((SettingsHit::TaskbarScrollOff, self.taskbar_scroll_btns[0]));
+                items.push((
+                    SettingsHit::TaskbarScrollTrayOnly,
+                    self.taskbar_scroll_btns[1],
+                ));
+                items.push((SettingsHit::TaskbarScrollFull, self.taskbar_scroll_btns[2]));
+                items.push((
+                    SettingsHit::TrayMiddleClickCycle,
+                    self.tray_middle_click_btn,
+                ));
                 items.push((SettingsHit::ToggleAutoLaunch, self.toggle_auto_launch));
                 items.push((SettingsHit::ToggleLinked, self.toggle_linked));
                 items.push((SettingsHit::TogglePercentage, self.toggle_percentage));
@@ -4450,6 +4570,7 @@ impl SettingsLayout {
                     self.toggle_hardware_rendering,
                 ));
                 items.push((SettingsHit::ToggleMock, self.toggle_mock));
+                items.push((SettingsHit::ToggleInvertScroll, self.toggle_invert_scroll));
                 items.push((SettingsHit::ScrollMinus, self.scroll_minus));
                 items.push((SettingsHit::ScrollPlus, self.scroll_plus));
                 items.push((SettingsHit::OverlayTimeoutMinus, self.overlay_timeout_minus));
@@ -4468,6 +4589,10 @@ impl SettingsLayout {
                 }
             }
             SettingsTab::Monitors => {
+                items.push((
+                    SettingsHit::ToggleSortByWindowsLayout,
+                    self.toggle_sort_by_layout,
+                ));
                 if let Some(r) = self.monitors_retry_rect {
                     items.push((SettingsHit::MonitorsRetry, r));
                 }
@@ -5144,6 +5269,8 @@ pub struct SettingsRenderState<'a> {
     pub capturing_hotkey: Option<usize>,
     pub pending_hotkey_draft: Option<&'a HotkeyBinding>,
     pub hotkey_statuses: &'a [HotkeyRegStatus],
+    pub dragging_monitor: Option<usize>,
+    pub drag_insert_index: Option<usize>,
     pub strings: &'a PanelStrings,
 }
 
@@ -7695,6 +7822,70 @@ unsafe fn draw_tab_general(
         state.hovered == SettingsHit::TaskbarPosCycle,
     );
 
+    draw_text(
+        rt,
+        res,
+        &s.taskbar_scroll_label,
+        &res.fmt_body,
+        &segs_label_rect(&layout.taskbar_scroll_btns),
+        text_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        layout.taskbar_scroll_btns[0],
+        &s.taskbar_scroll_off_label,
+        state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::Off,
+        state.hovered == SettingsHit::TaskbarScrollOff,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        layout.taskbar_scroll_btns[1],
+        &s.taskbar_scroll_tray_label,
+        state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::TrayIconOnly,
+        state.hovered == SettingsHit::TaskbarScrollTrayOnly,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        layout.taskbar_scroll_btns[2],
+        &s.taskbar_scroll_full_label,
+        state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::FullTaskbar,
+        state.hovered == SettingsHit::TaskbarScrollFull,
+    );
+
+    draw_text(
+        rt,
+        res,
+        &s.tray_middle_click_label,
+        &res.fmt_body,
+        &row_label_rect(cl, cr, layout.tray_middle_click_btn, is_rtl, 0.0),
+        text_brush,
+    );
+    let mid_label = match state.settings.tray_middle_click_action {
+        tt_core::TrayMiddleClickAction::None => s.tray_middle_none_label.as_ref(),
+        tt_core::TrayMiddleClickAction::TogglePanel => s.tray_middle_toggle_label.as_ref(),
+        tt_core::TrayMiddleClickAction::SleepDisplays => s.tray_middle_sleep_label.as_ref(),
+        tt_core::TrayMiddleClickAction::RefreshMonitors => s.tray_middle_refresh_label.as_ref(),
+    };
+    draw_segment_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        layout.tray_middle_click_btn,
+        mid_label,
+        state.settings.tray_middle_click_action != tt_core::TrayMiddleClickAction::None,
+        state.hovered == SettingsHit::TrayMiddleClickCycle,
+    );
+
     let toggles = [
         (
             s.auto_launch_label.as_ref(),
@@ -7737,6 +7928,12 @@ unsafe fn draw_tab_general(
             layout.toggle_mock,
             state.settings.use_mock_monitors,
             SettingsHit::ToggleMock,
+        ),
+        (
+            s.invert_scroll_label.as_ref(),
+            layout.toggle_invert_scroll,
+            state.settings.invert_scroll,
+            SettingsHit::ToggleInvertScroll,
         ),
     ];
     for (label, tr, on, hit) in toggles {
@@ -7974,6 +8171,30 @@ unsafe fn draw_tab_monitors(
         }
     }
 
+    let is_rtl = layout.is_rtl;
+    let cl = layout.content_left;
+    let cr = layout.content_right;
+    if layout.toggle_sort_by_layout.bottom >= layout.viewport.top
+        && layout.toggle_sort_by_layout.top <= layout.viewport.bottom
+    {
+        draw_text(
+            rt,
+            res,
+            &s.sort_by_layout_label,
+            &res.fmt_body,
+            &row_label_rect(cl, cr, layout.toggle_sort_by_layout, is_rtl, 3.0),
+            text_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.toggle_sort_by_layout,
+            state.settings.sort_by_windows_layout,
+            state.hovered == SettingsHit::ToggleSortByWindowsLayout,
+        );
+    }
+
     if state.monitors.is_empty() {
         rt.PopAxisAlignedClip();
         return;
@@ -7987,6 +8208,51 @@ unsafe fn draw_tab_monitors(
             continue;
         }
         draw_card_bg(rt, brushes, palette, card_l.card);
+        if state.dragging_monitor == Some(i) {
+            if let Some(stroke) = brushes.get(rt, palette.accent_fill) {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: card_l.card,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    &stroke,
+                    1.5,
+                    None,
+                );
+            }
+        }
+
+        // 6-dot drag grip handle
+        let grip_color = if state.dragging_monitor == Some(i)
+            || state.hovered == SettingsHit::MonitorDragHandle(i)
+        {
+            palette.accent_fill
+        } else {
+            palette.text_secondary
+        };
+        if let Some(gb) = brushes.get(rt, grip_color) {
+            let cx = (card_l.drag_handle.left + card_l.drag_handle.right) * 0.5;
+            let cy = (card_l.drag_handle.top + card_l.drag_handle.bottom) * 0.5;
+            for row in [-4.5_f32, 0.0, 4.5] {
+                for col in [-2.5_f32, 2.5] {
+                    let dot = rect(
+                        cx + col - 1.2,
+                        cy + row - 1.2,
+                        cx + col + 1.2,
+                        cy + row + 1.2,
+                    );
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: dot,
+                            radiusX: 1.2,
+                            radiusY: 1.2,
+                        },
+                        &gb,
+                    );
+                }
+            }
+        }
 
         let name = monitor_display_name(m, state.settings);
         let badge = monitor_badge_text(m, state.settings);
@@ -8225,6 +8491,47 @@ unsafe fn draw_tab_monitors(
             extend_min,
             state.hovered == SettingsHit::MonitorToggleExtendMin(i),
         );
+    }
+
+    if state.dragging_monitor.is_some() {
+        if let Some(slot) = state.drag_insert_index {
+            let indicator_y = if layout.monitor_cards.is_empty() {
+                None
+            } else if slot == 0 {
+                Some(layout.monitor_cards[0].card.top - 5.0)
+            } else if slot >= layout.monitor_cards.len() {
+                Some(
+                    layout.monitor_cards[layout.monitor_cards.len() - 1]
+                        .card
+                        .bottom
+                        + 5.0,
+                )
+            } else {
+                let prev_bot = layout.monitor_cards[slot - 1].card.bottom;
+                let next_top = layout.monitor_cards[slot].card.top;
+                Some((prev_bot + next_top) * 0.5)
+            };
+            if let Some(iy) = indicator_y {
+                if iy >= layout.viewport.top && iy <= layout.viewport.bottom {
+                    if let Some(accent) = brushes.get(rt, palette.accent_fill) {
+                        let line_rect = rect(
+                            layout.content_left,
+                            iy - 1.5,
+                            layout.content_right,
+                            iy + 1.5,
+                        );
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: line_rect,
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            },
+                            &accent,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     rt.PopAxisAlignedClip();
@@ -12311,5 +12618,54 @@ mod tests {
         assert!(ltr[0].center_x < ltr[2].center_x);
         assert!(rtl[0].center_x > rtl[2].center_x);
         assert!((ltr[0].center_x + rtl[0].center_x - w2).abs() < 0.01);
+    }
+
+    #[test]
+    fn monitor_drag_hit_test_and_insert_slot_account_for_scroll() {
+        let unscrolled = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Monitors,
+            3,
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        assert_eq!(unscrolled.monitor_cards.len(), 3);
+        let c0 = &unscrolled.monitor_cards[0];
+        let c2 = &unscrolled.monitor_cards[2];
+        assert_eq!(
+            unscrolled.hit_test(
+                (c0.drag_handle.left + c0.drag_handle.right) * 0.5,
+                (c0.drag_handle.top + c0.drag_handle.bottom) * 0.5,
+            ),
+            SettingsHit::MonitorDragHandle(0)
+        );
+        assert_eq!(
+            unscrolled.monitor_card_index_at(c0.card.left + 4.0, c0.card.top + 4.0),
+            Some(0)
+        );
+        assert_eq!(unscrolled.monitor_drag_insert_slot(c0.card.top - 2.0), 0);
+        assert_eq!(unscrolled.monitor_drag_insert_slot(c2.card.bottom + 4.0), 3);
+
+        let scroll = 40.0_f32.min(unscrolled.max_scroll);
+        if scroll > 0.0 {
+            let scrolled = SettingsLayout::compute(
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+                SettingsTab::Monitors,
+                3,
+                0,
+                0,
+                &[],
+                scroll,
+                false,
+                false,
+            );
+            assert!((scrolled.monitor_cards[0].card.top - (c0.card.top - scroll)).abs() < 0.5);
+        }
     }
 }

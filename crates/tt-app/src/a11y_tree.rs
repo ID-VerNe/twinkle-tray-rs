@@ -7,7 +7,7 @@ use accesskit::{
 };
 use tt_core::{
     resolve_remap, AppSettings, AutomationPriority, BackdropMode, MonitorInfo, OverlayStyle,
-    ScheduleTransitionSpeed, ThemeMode,
+    ScheduleTransitionSpeed, TaskbarScrollMode, ThemeMode, TrayMiddleClickAction,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -495,6 +495,15 @@ fn cycling_button_value(
                 Some("left") => s.taskbar_left_label.as_ref(),
                 Some("right") => s.taskbar_right_label.as_ref(),
                 _ => s.taskbar_auto_label.as_ref(),
+            };
+            Some(v.to_string())
+        }
+        SettingsHit::TrayMiddleClickCycle => {
+            let v = match settings.tray_middle_click_action {
+                TrayMiddleClickAction::None => s.tray_middle_none_label.as_ref(),
+                TrayMiddleClickAction::TogglePanel => s.tray_middle_toggle_label.as_ref(),
+                TrayMiddleClickAction::SleepDisplays => s.tray_middle_sleep_label.as_ref(),
+                TrayMiddleClickAction::RefreshMonitors => s.tray_middle_refresh_label.as_ref(),
             };
             Some(v.to_string())
         }
@@ -1607,6 +1616,36 @@ fn describe_settings_hit(
             None,
         ),
         SettingsHit::TaskbarPosCycle => (Role::Button, s.taskbar_pos_label.to_string(), None, None),
+        SettingsHit::TaskbarScrollOff => (
+            Role::Button,
+            format!("{}: {}", s.taskbar_scroll_label, s.taskbar_scroll_off_label),
+            Some(settings.taskbar_scroll_mode == TaskbarScrollMode::Off),
+            None,
+        ),
+        SettingsHit::TaskbarScrollTrayOnly => (
+            Role::Button,
+            format!(
+                "{}: {}",
+                s.taskbar_scroll_label, s.taskbar_scroll_tray_label
+            ),
+            Some(settings.taskbar_scroll_mode == TaskbarScrollMode::TrayIconOnly),
+            None,
+        ),
+        SettingsHit::TaskbarScrollFull => (
+            Role::Button,
+            format!(
+                "{}: {}",
+                s.taskbar_scroll_label, s.taskbar_scroll_full_label
+            ),
+            Some(settings.taskbar_scroll_mode == TaskbarScrollMode::FullTaskbar),
+            None,
+        ),
+        SettingsHit::TrayMiddleClickCycle => (
+            Role::Button,
+            s.tray_middle_click_label.to_string(),
+            None,
+            None,
+        ),
         SettingsHit::ToggleAutoLaunch => (
             Role::Switch,
             s.auto_launch_label.to_string(),
@@ -1649,6 +1688,21 @@ fn describe_settings_hit(
             Some(settings.use_mock_monitors),
             None,
         ),
+        SettingsHit::ToggleInvertScroll => (
+            Role::Switch,
+            s.invert_scroll_label.to_string(),
+            Some(settings.invert_scroll),
+            None,
+        ),
+        SettingsHit::ToggleSortByWindowsLayout => (
+            Role::Switch,
+            s.sort_by_layout_label.to_string(),
+            Some(settings.sort_by_windows_layout),
+            None,
+        ),
+        SettingsHit::MonitorDragHandle(i) => {
+            (Role::Button, format!("Reorder {}", mon_name(i)), None, None)
+        }
         SettingsHit::ScrollMinus => (
             Role::Button,
             format!("{} {}", s.decrease_label, s.scroll_step_label),
@@ -2913,5 +2967,97 @@ mod tests {
                 role
             );
         }
+    }
+
+    #[test]
+    fn settings_a11y_tree_exposes_wave2_scroll_middle_click_and_spatial_sort_controls() {
+        let settings = AppSettings::default();
+        let strings = PanelStrings::default();
+        let monitors = MonitorInfo::mock_monitors();
+
+        let general_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::General,
+            monitors.len(),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (general_update, _) = build_settings_tree_update(
+            &general_layout,
+            &settings,
+            &monitors,
+            SettingsHit::TaskbarScrollTrayOnly,
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        let tray_btn = find_node(
+            &general_update,
+            settings_hit_node_id(SettingsHit::TaskbarScrollTrayOnly),
+        );
+        assert_eq!(tray_btn.role(), Role::Button);
+        assert_eq!(tray_btn.toggled(), Some(Toggled::True));
+
+        let invert_sw = find_node(
+            &general_update,
+            settings_hit_node_id(SettingsHit::ToggleInvertScroll),
+        );
+        assert_eq!(invert_sw.role(), Role::Switch);
+        assert_eq!(invert_sw.toggled(), Some(Toggled::False));
+
+        let middle_btn = find_node(
+            &general_update,
+            settings_hit_node_id(SettingsHit::TrayMiddleClickCycle),
+        );
+        assert_eq!(middle_btn.role(), Role::Button);
+
+        let monitors_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Monitors,
+            monitors.len(),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (monitors_update, _) = build_settings_tree_update(
+            &monitors_layout,
+            &settings,
+            &monitors,
+            SettingsHit::ToggleSortByWindowsLayout,
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        let sort_sw = find_node(
+            &monitors_update,
+            settings_hit_node_id(SettingsHit::ToggleSortByWindowsLayout),
+        );
+        assert_eq!(sort_sw.role(), Role::Switch);
+        assert_eq!(sort_sw.toggled(), Some(Toggled::True));
+        assert_eq!(
+            find_node(
+                &monitors_update,
+                settings_hit_node_id(SettingsHit::MonitorMoveUp(0)),
+            )
+            .role(),
+            Role::Button
+        );
+        assert_eq!(
+            find_node(
+                &monitors_update,
+                settings_hit_node_id(SettingsHit::MonitorMoveDown(0)),
+            )
+            .role(),
+            Role::Button
+        );
     }
 }
