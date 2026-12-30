@@ -7278,7 +7278,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     if let Some(from) = s.monitor_drag_source.take() {
                         let _ = ReleaseCapture();
                         let slot = s.monitor_drag_target.take().unwrap_or(from);
-                        let moved = drag_slot_to_target_index(from, slot, s.monitors.len())
+                        let moved = drag_slot_to_target_index(s.monitors.len(), from, slot)
                             .is_some_and(|target| {
                                 move_monitor_to_index(&mut s.monitors, from, target)
                             });

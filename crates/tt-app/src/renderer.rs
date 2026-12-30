@@ -11819,7 +11819,7 @@ mod tests {
     #[test]
     fn settings_general_tab_hardware_rendering_toggle_hit_tests_without_overlap() {
         for has_warning in [false, true] {
-            let layout = SettingsLayout::compute(
+            let initial = SettingsLayout::compute(
                 SETTINGS_WIDTH_DIP,
                 SETTINGS_HEIGHT_DIP,
                 SettingsTab::General,
@@ -11831,7 +11831,26 @@ mod tests {
                 false,
                 has_warning,
             );
+            let scroll_y = (initial.toggle_hardware_rendering.bottom - initial.viewport.bottom
+                + 16.0)
+                .max(0.0);
+            let layout = SettingsLayout::compute(
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+                SettingsTab::General,
+                2,
+                0,
+                0,
+                &[],
+                scroll_y,
+                false,
+                has_warning,
+            );
             let r = layout.toggle_hardware_rendering;
+            assert!(
+                r.top >= layout.viewport.top && r.bottom <= layout.viewport.bottom,
+                "hardware toggle should be inside scrollable viewport (has_warning={has_warning})"
+            );
             let cx = (r.left + r.right) * 0.5;
             let cy = (r.top + r.bottom) * 0.5;
             assert_eq!(
