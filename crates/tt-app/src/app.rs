@@ -9,7 +9,11 @@ use std::time::{Duration, Instant};
 use accesskit::{Action, ActionData, NodeId};
 use accesskit_windows::{Adapter as A11yAdapter, QueuedEvents as A11yQueuedEvents};
 use tt_automation::light_sensor::{get_brightness_from_lux_bounds, LightSensorWorker, SensorKind};
-use tt_automation::power::{decode_power_broadcast, LidState, PowerEvent, PowerNotificationGuard};
+use tt_automation::power::{
+    decode_device_change, decode_power_broadcast, decode_session_change, DeviceNotificationGuard,
+    LidState, LifecycleEvent, LifecycleState, PowerEvent, PowerNotificationGuard,
+    SessionNotificationGuard,
+};
 use tt_automation::scheduler::{
     arbitrate_automation_target, compute_transition_step, AdjustmentEvent, AdjustmentSpeed,
     ArbitrationMode, LerpResult, LocalTimeSnapshot, ScheduledAction, SchedulerConfig, TickOptions,
@@ -86,13 +90,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_GETOBJECT, WM_HOTKEY,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POWERBROADCAST, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_LAYOUTRTL,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_GETOBJECT,
+    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_POWERBROADCAST, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 use crate::a11y_tree::{
@@ -239,7 +244,8 @@ const TIMER_OVERLAY_HIDE: usize = 1;
 const TIMER_MEMORY_REFRESH: usize = 2;
 const TIMER_AUTOMATION: usize = 3;
 const TIMER_TRANSITION: usize = 4;
-const WAKE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(15);
+const TIMER_WAKE_RETRY: usize = 5;
+const WAKE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(25);
 
 const HOTKEY_UP_ID: i32 = 1;
 const HOTKEY_DOWN_ID: i32 = 2;
@@ -291,6 +297,7 @@ enum DeferredAction {
     ShowTrayMenu { panel_visible: bool },
     SyncAutomationTimer,
     SyncTransitionTimer,
+    SyncWakeRetryTimer(Option<u32>),
     SyncMemoryTimer,
     SuspendHotkeys,
     ReregisterHotkeys,
@@ -432,6 +439,9 @@ struct AppState {
     udp_server: Option<UdpCommandServer>,
     udp_rx: Option<Receiver<PipeRequest>>,
     _power_guard: Option<PowerNotificationGuard>,
+    _session_guard: Option<SessionNotificationGuard>,
+    _device_guard: Option<DeviceNotificationGuard>,
+    lifecycle: LifecycleState,
     lid_closed: bool,
     panel_banner: Option<PanelBanner>,
     report_status: Option<String>,
@@ -547,6 +557,58 @@ fn sanitize_user_error(code: &str, message: &str) -> String {
     }
 }
 
+fn format_quarantine_banner_message(
+    q_ids: &[String],
+    monitors: &[MonitorInfo],
+    custom_names: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut names: Vec<String> = Vec::with_capacity(q_ids.len());
+    for id in q_ids {
+        let resolved = monitors
+            .iter()
+            .find(|m| &m.id == id || &m.key == id)
+            .map(|m| {
+                custom_names
+                    .get(&m.key)
+                    .or_else(|| custom_names.get(&m.id))
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(m.name.trim())
+                    .to_string()
+            })
+            .or_else(|| {
+                custom_names
+                    .get(id)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "External Display".to_string());
+        if !names.contains(&resolved) {
+            names.push(resolved);
+        }
+    }
+    match names.len() {
+        0 => {
+            "DDC/CI was paused for an unstable display. Re-enable DDC/CI to try again.".to_string()
+        }
+        1 => format!(
+            "DDC/CI was paused for {} after a driver exit. Re-enable DDC/CI to try again.",
+            names[0]
+        ),
+        2 => format!(
+            "DDC/CI was paused for {} and {} after a driver exit. Re-enable DDC/CI to try again.",
+            names[0], names[1]
+        ),
+        n => format!(
+            "DDC/CI was paused for {}, {} and {} more display(s). Re-enable DDC/CI to try again.",
+            names[0],
+            names[1],
+            n - 2
+        ),
+    }
+}
+
 impl AppState {
     fn is_dark(&self) -> bool {
         resolve_is_dark(self.settings.theme)
@@ -563,8 +625,46 @@ impl AppState {
     }
 
     fn has_active_automation(&self) -> bool {
-        self.settings.light_sensor.enabled
-            || self.settings.adjustment_times.iter().any(|r| r.enabled)
+        !self
+            .lifecycle
+            .is_automation_paused(self.settings.disable_on_lock_screen)
+            && (self.settings.light_sensor.enabled
+                || self.settings.adjustment_times.iter().any(|r| r.enabled))
+    }
+
+    fn handle_lifecycle_event(&mut self, event: LifecycleEvent) -> Vec<DeferredAction> {
+        let directives = self.lifecycle.handle_event(
+            event,
+            self.settings.disable_on_lock_screen,
+            self.settings.check_time_at_startup_after_sleep,
+        );
+        let mut acts = Vec::new();
+        if directives.cancel_transitions && self.cancel_all_transitions() {
+            acts.push(DeferredAction::SyncTransitionTimer);
+        }
+        if directives.cancel_wake_retries {
+            acts.push(DeferredAction::SyncWakeRetryTimer(None));
+        } else if let Some(delay_ms) = directives.schedule_wake_retry_ms {
+            acts.push(DeferredAction::SyncWakeRetryTimer(Some(delay_ms)));
+        }
+        if directives.sync_automation_timer {
+            acts.push(DeferredAction::SyncAutomationTimer);
+        }
+        if directives.arm_wake_catchup {
+            self.pending_wake_catchup = Some(Instant::now());
+        }
+        if directives.trigger_refresh {
+            self.refresh_or_reconnect(false);
+        }
+        acts
+    }
+
+    fn handle_wake_retry_timer(&mut self) -> Vec<DeferredAction> {
+        let (should_refresh, next_delay_ms) = self.lifecycle.on_wake_retry_timer();
+        if should_refresh {
+            self.refresh_or_reconnect(false);
+        }
+        vec![DeferredAction::SyncWakeRetryTimer(next_delay_ms)]
     }
 
     fn ensure_res(&mut self) -> Option<&RenderResources> {
@@ -1308,12 +1408,12 @@ impl AppState {
                             severity: BannerSeverity::Error,
                             message: sanitize_user_error("worker_disconnected", ""),
                             show_retry: true,
-                            quarantined_monitor_id: None,
+                            quarantined_monitor_ids: Vec::new(),
                         });
                         need_resize = true;
                     } else if s == WorkerStatus::Live {
                         if let Some(ref b) = self.panel_banner {
-                            if b.quarantined_monitor_id.is_none()
+                            if b.quarantined_monitor_ids.is_empty()
                                 && b.severity == BannerSeverity::Error
                             {
                                 self.panel_banner = None;
@@ -1465,14 +1565,20 @@ impl AppState {
                     );
                     let q_ids =
                         DdcQuarantine::new(self.storage_paths.quarantine_file()).monitor_ids();
-                    let quarantined_monitor_id = monitor_id
-                        .filter(|id| q_ids.contains(id))
-                        .or_else(|| q_ids.into_iter().next());
+                    let banner_msg = if !q_ids.is_empty() {
+                        format_quarantine_banner_message(
+                            &q_ids,
+                            &self.monitors,
+                            &self.settings.custom_names,
+                        )
+                    } else {
+                        sanitize_user_error(&code, &message)
+                    };
                     self.panel_banner = Some(PanelBanner {
                         severity: BannerSeverity::Error,
-                        message: sanitize_user_error(&code, &message),
+                        message: banner_msg,
                         show_retry: true,
-                        quarantined_monitor_id,
+                        quarantined_monitor_ids: q_ids,
                     });
                     need_panel_repaint = true;
                     need_resize = true;
@@ -1481,11 +1587,20 @@ impl AppState {
                     default_logger().warn("tt-app", &format!("worker warning: {message}"));
                     let q_ids =
                         DdcQuarantine::new(self.storage_paths.quarantine_file()).monitor_ids();
+                    let banner_msg = if !q_ids.is_empty() {
+                        format_quarantine_banner_message(
+                            &q_ids,
+                            &self.monitors,
+                            &self.settings.custom_names,
+                        )
+                    } else {
+                        sanitize_user_error("worker_warning", &message)
+                    };
                     self.panel_banner = Some(PanelBanner {
                         severity: BannerSeverity::Warning,
-                        message: sanitize_user_error("worker_warning", &message),
+                        message: banner_msg,
                         show_retry: true,
-                        quarantined_monitor_id: q_ids.into_iter().next(),
+                        quarantined_monitor_ids: q_ids,
                     });
                     need_panel_repaint = true;
                     need_resize = true;
@@ -1949,15 +2064,19 @@ impl AppState {
                 self.refresh_or_reconnect(true);
             }
             PanelHit::BannerReenableDdc => {
-                let q_id = self
+                let q_ids = self
                     .panel_banner
                     .as_ref()
-                    .and_then(|b| b.quarantined_monitor_id.clone());
-                if let Some(id) = q_id {
+                    .map(|b| b.quarantined_monitor_ids.clone())
+                    .unwrap_or_default();
+                if !q_ids.is_empty() {
                     if let Some(ipc) = self.ipc.as_ref() {
                         let _ = ipc.restart_if_disconnected();
-                        ipc.clear_quarantine(id);
+                        for id in q_ids {
+                            ipc.clear_quarantine(id);
+                        }
                     }
+                    self.refresh_or_reconnect(true);
                 }
                 self.panel_banner = None;
                 self.clamp_panel_focus_state();
@@ -2865,6 +2984,12 @@ impl AppState {
         };
         let lux_changed = self.current_lux != lux;
         self.current_lux = lux;
+        if self
+            .lifecycle
+            .is_automation_paused(self.settings.disable_on_lock_screen)
+        {
+            return Vec::new();
+        }
         let sensor_target = self.sensor_target_from_lux(self.current_lux);
         let mut acts = self.apply_automation_arbitration(sensor_target);
         if lux_changed && self.settings_tab == SettingsTab::LightSensor {
@@ -2874,6 +2999,12 @@ impl AppState {
     }
 
     fn run_automation_tick(&mut self) -> Vec<DeferredAction> {
+        if self
+            .lifecycle
+            .is_automation_paused(self.settings.disable_on_lock_screen)
+        {
+            return Vec::new();
+        }
         if self
             .pending_wake_catchup
             .is_some_and(|since| since.elapsed() > WAKE_CATCHUP_TIMEOUT)
@@ -3933,6 +4064,18 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     }
                 }
             }
+            DeferredAction::SyncWakeRetryTimer(delay_ms) => {
+                let hwnd = state.try_borrow().ok().map(|s| s.panel_hwnd);
+                if let Some(hwnd) = hwnd {
+                    unsafe {
+                        if let Some(ms) = delay_ms {
+                            let _ = SetTimer(hwnd, TIMER_WAKE_RETRY, ms, None);
+                        } else {
+                            let _ = KillTimer(hwnd, TIMER_WAKE_RETRY);
+                        }
+                    }
+                }
+            }
             DeferredAction::SyncMemoryTimer => {
                 let params = state
                     .try_borrow()
@@ -4197,6 +4340,9 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             udp_server: None,
             udp_rx: None,
             _power_guard: None,
+            _session_guard: None,
+            _device_guard: None,
+            lifecycle: LifecycleState::new(),
             lid_closed: false,
             panel_banner: None,
             report_status: None,
@@ -4380,6 +4526,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 }
             }
             s._power_guard = PowerNotificationGuard::register(panel_hwnd).ok();
+            s._session_guard = SessionNotificationGuard::register(panel_hwnd).ok();
+            s._device_guard = DeviceNotificationGuard::register_monitor_interface(panel_hwnd).ok();
         }
 
         TASKBAR_RECT_CACHE.refresh();
@@ -4421,6 +4569,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             }
             s.udp_rx = None;
             s._power_guard = None;
+            s._session_guard = None;
+            s._device_guard = None;
             if let Some(mut sensor) = s.light_sensor_worker.take() {
                 sensor.shutdown();
             }
@@ -5079,11 +5229,25 @@ unsafe extern "system" fn panel_wnd_proc(
                         .map(|mut s| s.step_active_transitions())
                         .unwrap_or_default();
                     execute_actions(state, acts);
+                } else if wparam.0 == TIMER_WAKE_RETRY {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.handle_wake_retry_timer())
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
                 }
                 LRESULT(0)
             }
             WM_HOTKEY => {
                 let id = wparam.0 as i32;
+                let suppressed = state.try_borrow().ok().is_some_and(|s| {
+                    s.lifecycle
+                        .is_hotkey_suppressed(s.settings.disable_on_lock_screen)
+                });
+                if suppressed {
+                    return LRESULT(0);
+                }
                 let matched = state
                     .try_borrow()
                     .ok()
@@ -5150,22 +5314,39 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             WM_DISPLAYCHANGE => {
                 TASKBAR_RECT_CACHE.refresh();
-                if let Ok(s) = state.try_borrow() {
-                    s.refresh_or_reconnect(false);
+                let acts = state
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::DisplayChange))
+                    .unwrap_or_default();
+                execute_actions(state, acts);
+                LRESULT(0)
+            }
+            WM_DEVICECHANGE => {
+                if let Some(dev_ev) = decode_device_change(wparam.0, lparam.0) {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::Device(dev_ev)))
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                }
+                LRESULT(1)
+            }
+            WM_WTSSESSION_CHANGE => {
+                if let Some(sess_ev) = decode_session_change(wparam.0) {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::Session(sess_ev)))
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
                 }
                 LRESULT(0)
             }
             WM_POWERBROADCAST => {
                 if let Some(ev) = decode_power_broadcast(wparam.0, lparam.0) {
                     match ev {
-                        PowerEvent::ResumeAutomatic | PowerEvent::ResumeSuspend => {
-                            if let Ok(mut s) = state.try_borrow_mut() {
-                                s.refresh_or_reconnect(false);
-                                if s.settings.check_time_at_startup_after_sleep {
-                                    s.pending_wake_catchup = Some(Instant::now());
-                                }
-                            }
-                        }
                         PowerEvent::LidStateChanged(lid_state) => {
                             let acts = state
                                 .try_borrow_mut()
@@ -5187,7 +5368,14 @@ unsafe extern "system" fn panel_wnd_proc(
                                 .unwrap_or_default();
                             execute_actions(state, acts);
                         }
-                        _ => {}
+                        other => {
+                            let acts = state
+                                .try_borrow_mut()
+                                .ok()
+                                .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::Power(other)))
+                                .unwrap_or_default();
+                            execute_actions(state, acts);
+                        }
                     }
                 }
                 LRESULT(1)
@@ -7515,5 +7703,41 @@ mod tests {
         assert!(!s.empty_open_settings_label.is_empty());
         assert!(!s.troubleshooting_link_label.is_empty());
         assert!(!s.about_show_intro_label.is_empty());
+    }
+
+    #[test]
+    fn quarantine_banner_message_resolves_friendly_names_for_multiple_displays() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        monitors[0].id = r"DISPLAY\DELA1C2\4&1a2b3c4d&0&UID1".to_string();
+        monitors[0].key = "DELA1C2_UID1".to_string();
+        monitors[0].name = "Dell U2723QE".to_string();
+        monitors[1].id = r"DISPLAY\GSM5B7F\4&1a2b3c4d&0&UID2".to_string();
+        monitors[1].key = "GSM5B7F_UID2".to_string();
+        monitors[1].name = "LG UltraFine".to_string();
+
+        let mut custom_names = std::collections::BTreeMap::new();
+        custom_names.insert("DELA1C2_UID1".to_string(), "Studio Left".to_string());
+
+        let single =
+            format_quarantine_banner_message(&[monitors[0].id.clone()], &monitors, &custom_names);
+        assert!(single.contains("Studio Left"));
+        assert!(!single.contains("DELA1C2"));
+
+        let multi = format_quarantine_banner_message(
+            &[monitors[0].id.clone(), monitors[1].id.clone()],
+            &monitors,
+            &custom_names,
+        );
+        assert!(multi.contains("Studio Left"));
+        assert!(multi.contains("LG UltraFine"));
+        assert!(!multi.contains("GSM5B7F"));
+
+        let unknown = format_quarantine_banner_message(
+            &[r"DISPLAY\UNKNOWN\999".to_string()],
+            &monitors,
+            &custom_names,
+        );
+        assert!(unknown.contains("External Display"));
+        assert!(!unknown.contains("UNKNOWN"));
     }
 }
