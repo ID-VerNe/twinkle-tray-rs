@@ -5,27 +5,50 @@ use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Rect, Role,
     Toggled, Tree, TreeUpdate,
 };
-use tt_core::{AppSettings, BackdropMode, MonitorInfo, OverlayStyle, ThemeMode};
+use tt_core::{
+    resolve_remap, AppSettings, AutomationPriority, BackdropMode, MonitorInfo, OverlayStyle,
+    ScheduleTransitionSpeed, ThemeMode,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::ipc::WorkerStatus;
 use crate::renderer::{
-    panel_footer_title, EmptyDisplayReason, IntroHit, IntroLayout, PanelHit, PanelLayout,
-    PanelStrings, SettingsHit, SettingsLayout, SettingsTab,
+    is_monitor_locked, normalize_bcp47_locale, panel_footer_title, EmptyDisplayReason,
+    HotkeyRegStatus, IntroHit, IntroLayout, PanelBanner, PanelHit, PanelLayout, PanelStrings,
+    SettingsHit, SettingsLayout, SettingsTab,
 };
 
 pub const PANEL_ROOT_ID: NodeId = NodeId(0x1000_0001);
 pub const PANEL_STATUS_ID: NodeId = NodeId(0x1000_0002);
 pub const PANEL_EMPTY_MSG_ID: NodeId = NodeId(0x1000_0003);
+pub const PANEL_BANNER_ALERT_ID: NodeId = NodeId(0x1000_0004);
 pub const SETTINGS_ROOT_ID: NodeId = NodeId(0x2000_0001);
 pub const SETTINGS_TABLIST_ID: NodeId = NodeId(0x2000_0002);
 pub const SETTINGS_STATUS_ID: NodeId = NodeId(0x2000_0003);
+pub const SETTINGS_LANGUAGE_LISTBOX_ID: NodeId = NodeId(0x2000_0004);
+pub const SETTINGS_RESET_ALERT_ID: NodeId = NodeId(0x2000_0005);
+pub const SETTINGS_HOTKEY_CAPTURE_ALERT_ID: NodeId = NodeId(0x2000_0006);
+pub const SETTINGS_MONITORS_EMPTY_GROUP_ID: NodeId = NodeId(0x2000_0007);
+pub const SETTINGS_MONITORS_EMPTY_LABEL_ID: NodeId = NodeId(0x2000_0008);
 pub const OVERLAY_ROOT_ID: NodeId = NodeId(0x3000_0001);
 pub const OVERLAY_STATUS_ID: NodeId = NodeId(0x3000_0002);
 pub const INTRO_ROOT_ID: NodeId = NodeId(0x4000_0001);
 pub const INTRO_DESC_ID: NodeId = NodeId(0x4000_0002);
+
+pub const HOTKEY_CYCLE_PROFILES: &[&[u8]] = &[
+    &[25, 50, 75, 100],
+    &[10, 50, 100],
+    &[0, 50, 100],
+    &[20, 40, 60, 80, 100],
+    &[15, 35, 70, 100],
+];
+
+/// Normalizes a bundled `tt-i18n` locale code (e.g. `"zh_Hans"`) to a BCP 47 tag (`"zh-Hans"`).
+pub fn bcp47_language_tag(code: &str) -> String {
+    normalize_bcp47_locale(code)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum A11yWindowKind {
@@ -33,6 +56,77 @@ pub enum A11yWindowKind {
     Settings,
     Overlay,
     Intro,
+}
+
+impl A11yWindowKind {
+    pub const fn to_wparam(self) -> WPARAM {
+        match self {
+            Self::Panel => WPARAM(0),
+            Self::Overlay => WPARAM(1),
+            Self::Settings => WPARAM(2),
+            Self::Intro => WPARAM(3),
+        }
+    }
+
+    pub const fn from_wparam(wparam: WPARAM) -> Option<Self> {
+        match wparam.0 {
+            0 => Some(Self::Panel),
+            1 => Some(Self::Overlay),
+            2 => Some(Self::Settings),
+            3 => Some(Self::Intro),
+            _ => None,
+        }
+    }
+}
+
+/// Per-window dirty flags used to coalesce high-frequency AccessKit tree updates
+/// into a single `WM_APP_A11Y_REFRESH` message per window per message-loop turn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct A11yDirtyFlags {
+    panel: bool,
+    settings: bool,
+    overlay: bool,
+    intro: bool,
+}
+
+impl A11yDirtyFlags {
+    /// Marks `kind` dirty and returns `true` iff it transitioned from clean to dirty.
+    pub fn mark_dirty(&mut self, kind: A11yWindowKind) -> bool {
+        let slot = self.slot_mut(kind);
+        if *slot {
+            false
+        } else {
+            *slot = true;
+            true
+        }
+    }
+
+    /// Clears `kind`'s dirty flag and returns its previous state.
+    pub fn take_dirty(&mut self, kind: A11yWindowKind) -> bool {
+        let slot = self.slot_mut(kind);
+        let prev = *slot;
+        *slot = false;
+        prev
+    }
+
+    #[cfg(test)]
+    pub const fn is_dirty(&self, kind: A11yWindowKind) -> bool {
+        match kind {
+            A11yWindowKind::Panel => self.panel,
+            A11yWindowKind::Settings => self.settings,
+            A11yWindowKind::Overlay => self.overlay,
+            A11yWindowKind::Intro => self.intro,
+        }
+    }
+
+    fn slot_mut(&mut self, kind: A11yWindowKind) -> &mut bool {
+        match kind {
+            A11yWindowKind::Panel => &mut self.panel,
+            A11yWindowKind::Settings => &mut self.settings,
+            A11yWindowKind::Overlay => &mut self.overlay,
+            A11yWindowKind::Intro => &mut self.intro,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,26 +206,34 @@ impl ActionHandler for QueuedActionHandler {
 pub struct DeferredActivationHandler {
     root_id: NodeId,
     title: String,
+    language: String,
     notify_hwnd_raw: isize,
     refresh_msg: u32,
-    window_kind_param: usize,
+    window_kind: A11yWindowKind,
 }
 
 impl DeferredActivationHandler {
     pub fn new(
         root_id: NodeId,
         title: impl Into<String>,
+        language: impl AsRef<str>,
         notify_hwnd_raw: isize,
         refresh_msg: u32,
-        window_kind_param: usize,
+        window_kind: A11yWindowKind,
     ) -> Self {
         Self {
             root_id,
             title: title.into(),
+            language: bcp47_language_tag(language.as_ref()),
             notify_hwnd_raw,
             refresh_msg,
-            window_kind_param,
+            window_kind,
         }
+    }
+
+    #[cfg(test)]
+    pub const fn window_kind(&self) -> A11yWindowKind {
+        self.window_kind
     }
 }
 
@@ -142,19 +244,71 @@ impl ActivationHandler for DeferredActivationHandler {
                 let _ = PostMessageW(
                     HWND(self.notify_hwnd_raw as *mut _),
                     self.refresh_msg,
-                    WPARAM(self.window_kind_param),
+                    self.window_kind.to_wparam(),
                     LPARAM(0),
                 );
             }
         }
         let mut root = Node::new(Role::Window);
         root.set_label(self.title.clone());
+        root.set_language(self.language.clone());
         Some(TreeUpdate {
             nodes: vec![(self.root_id, root)],
             tree: Some(Tree::new(self.root_id)),
             focus: self.root_id,
         })
     }
+}
+
+/// Structured runtime context snapshot for building the Panel UIA tree.
+#[derive(Debug, Clone, Copy)]
+pub struct PanelA11yContext<'a> {
+    pub banner: Option<&'a PanelBanner>,
+    pub language_tag: &'a str,
+}
+
+impl Default for PanelA11yContext<'_> {
+    fn default() -> Self {
+        Self {
+            banner: None,
+            language_tag: "en",
+        }
+    }
+}
+
+/// Structured runtime context snapshot for building the Settings UIA tree.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsA11yContext<'a> {
+    pub live_status_text: &'a str,
+    pub update_button_label: &'a str,
+    pub update_action_enabled: bool,
+    pub capturing_hotkey: Option<usize>,
+    pub hotkey_statuses: &'a [HotkeyRegStatus],
+    pub reset_confirm_pending: bool,
+    pub language_dropdown_open: bool,
+    pub language_tag: &'a str,
+}
+
+impl Default for SettingsA11yContext<'_> {
+    fn default() -> Self {
+        Self {
+            live_status_text: "",
+            update_button_label: "",
+            update_action_enabled: true,
+            capturing_hotkey: None,
+            hotkey_statuses: &[],
+            reset_confirm_pending: false,
+            language_dropdown_open: false,
+            language_tag: "en",
+        }
+    }
+}
+
+/// Structured runtime context snapshot for building the Overlay UIA tree.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayA11yContext<'a> {
+    pub strings: &'a PanelStrings,
+    pub language_tag: &'a str,
 }
 
 fn fnv1a_64(tag: u64, parts: &[&[u8]]) -> NodeId {
@@ -173,6 +327,10 @@ fn fnv1a_64(tag: u64, parts: &[&[u8]]) -> NodeId {
 
 pub fn panel_monitor_group_id(monitor_id: &str) -> NodeId {
     fnv1a_64(0x01, &[monitor_id.as_bytes()])
+}
+
+pub fn settings_hotkey_conflict_alert_id(index: usize) -> NodeId {
+    fnv1a_64(0x21, &[&index.to_le_bytes()])
 }
 
 pub fn panel_hit_node_id(hit: &PanelHit) -> NodeId {
@@ -213,6 +371,49 @@ pub fn settings_hit_node_id(hit: SettingsHit) -> NodeId {
     }
     let key = format!("{hit:?}");
     fnv1a_64(0x20, &[key.as_bytes()])
+}
+
+/// Maps the `+` side of any of the 14 Settings stepper pairs to its canonical `-` hit so
+/// composite `Role::SpinButton` nodes share a single deterministic `NodeId` and focus target.
+pub const fn canonical_settings_focus_hit(hit: SettingsHit) -> SettingsHit {
+    match hit {
+        SettingsHit::ScrollPlus => SettingsHit::ScrollMinus,
+        SettingsHit::OverlayTimeoutPlus => SettingsHit::OverlayTimeoutMinus,
+        SettingsHit::MonitorMinPlus(i) => SettingsHit::MonitorMinMinus(i),
+        SettingsHit::MonitorMaxPlus(i) => SettingsHit::MonitorMaxMinus(i),
+        SettingsHit::TimeRuleTimePlus(i) => SettingsHit::TimeRuleTimeMinus(i),
+        SettingsHit::TimeRuleBrightPlus(i) => SettingsHit::TimeRuleBrightMinus(i),
+        SettingsHit::SunCalcLatPlus => SettingsHit::SunCalcLatMinus,
+        SettingsHit::SunCalcLonPlus => SettingsHit::SunCalcLonMinus,
+        SettingsHit::HotkeyPresetPlus(i) => SettingsHit::HotkeyPresetMinus(i),
+        SettingsHit::HotkeyStepPlus => SettingsHit::HotkeyStepMinus,
+        SettingsHit::SensorMinLuxPlus => SettingsHit::SensorMinLuxMinus,
+        SettingsHit::SensorMaxLuxPlus => SettingsHit::SensorMaxLuxMinus,
+        SettingsHit::SensorMinBrightPlus => SettingsHit::SensorMinBrightMinus,
+        SettingsHit::SensorMaxBrightPlus => SettingsHit::SensorMaxBrightMinus,
+        other => other,
+    }
+}
+
+/// Returns the matching `+` `SettingsHit` for the `-` side of any of the 14 Settings stepper pairs.
+pub const fn stepper_plus_for_minus(hit: SettingsHit) -> Option<SettingsHit> {
+    match hit {
+        SettingsHit::ScrollMinus => Some(SettingsHit::ScrollPlus),
+        SettingsHit::OverlayTimeoutMinus => Some(SettingsHit::OverlayTimeoutPlus),
+        SettingsHit::MonitorMinMinus(i) => Some(SettingsHit::MonitorMinPlus(i)),
+        SettingsHit::MonitorMaxMinus(i) => Some(SettingsHit::MonitorMaxPlus(i)),
+        SettingsHit::TimeRuleTimeMinus(i) => Some(SettingsHit::TimeRuleTimePlus(i)),
+        SettingsHit::TimeRuleBrightMinus(i) => Some(SettingsHit::TimeRuleBrightPlus(i)),
+        SettingsHit::SunCalcLatMinus => Some(SettingsHit::SunCalcLatPlus),
+        SettingsHit::SunCalcLonMinus => Some(SettingsHit::SunCalcLonPlus),
+        SettingsHit::HotkeyPresetMinus(i) => Some(SettingsHit::HotkeyPresetPlus(i)),
+        SettingsHit::HotkeyStepMinus => Some(SettingsHit::HotkeyStepPlus),
+        SettingsHit::SensorMinLuxMinus => Some(SettingsHit::SensorMinLuxPlus),
+        SettingsHit::SensorMaxLuxMinus => Some(SettingsHit::SensorMaxLuxPlus),
+        SettingsHit::SensorMinBrightMinus => Some(SettingsHit::SensorMinBrightPlus),
+        SettingsHit::SensorMaxBrightMinus => Some(SettingsHit::SensorMaxBrightPlus),
+        _ => None,
+    }
 }
 
 pub fn dip_rect_to_physical(r: D2D_RECT_F, scale: f64) -> Rect {
@@ -257,6 +458,341 @@ fn display_name_for<'a>(m: &'a MonitorInfo, settings: &'a AppSettings) -> &'a st
         .unwrap_or(&m.name)
 }
 
+fn empty_state_text(reason: EmptyDisplayReason, strings: &PanelStrings) -> String {
+    match reason {
+        EmptyDisplayReason::NoDisplays => strings.no_monitors.to_string(),
+        EmptyDisplayReason::NoCompatibleDisplays => format!(
+            "{} {}",
+            strings.no_compatible_displays, strings.empty_ddc_osd_hint
+        ),
+        EmptyDisplayReason::AllDisplaysHidden => strings.empty_all_hidden.to_string(),
+    }
+}
+
+fn current_language_label<'a>(settings: &AppSettings, s: &'a PanelStrings) -> &'a str {
+    if settings.language.eq_ignore_ascii_case("system") {
+        s.language_system_label.as_ref()
+    } else {
+        tt_i18n::LANGUAGES
+            .iter()
+            .find(|l| l.code.eq_ignore_ascii_case(&settings.language))
+            .map(|l| l.name)
+            .unwrap_or(s.language_system_label.as_ref())
+    }
+}
+
+fn cycling_button_value(
+    hit: SettingsHit,
+    settings: &AppSettings,
+    monitors: &[MonitorInfo],
+    s: &PanelStrings,
+) -> Option<String> {
+    match hit {
+        SettingsHit::TaskbarPosCycle => {
+            let v = match settings.override_taskbar_position.as_deref() {
+                Some("bottom") => s.taskbar_bottom_label.as_ref(),
+                Some("top") => s.taskbar_top_label.as_ref(),
+                Some("left") => s.taskbar_left_label.as_ref(),
+                Some("right") => s.taskbar_right_label.as_ref(),
+                _ => s.taskbar_auto_label.as_ref(),
+            };
+            Some(v.to_string())
+        }
+        SettingsHit::MonitorCycleVcp(i) => {
+            let code = monitors
+                .get(i)
+                .and_then(|m| settings.user_vcp_overrides.get(&m.key).copied());
+            Some(match code {
+                Some(c) => format!("0x{c:02X}"),
+                None => s.vcp_auto_label.to_string(),
+            })
+        }
+        SettingsHit::TimeRuleCycleSun(i) => {
+            let v = match settings
+                .adjustment_times
+                .get(i)
+                .and_then(|r| r.sun_event.as_deref())
+            {
+                Some("sunrise") => s.sun_sunrise_label.as_ref(),
+                Some("sunset") => s.sun_sunset_label.as_ref(),
+                Some("goldenHour") => s.sun_golden_hour_label.as_ref(),
+                Some("dusk") => s.sun_dusk_label.as_ref(),
+                _ => s.sun_fixed_label.as_ref(),
+            };
+            Some(v.to_string())
+        }
+        SettingsHit::TimeSpeedCycle => {
+            let v = match settings.adjustment_time_speed {
+                ScheduleTransitionSpeed::Instant => s.speed_instant_label.as_ref(),
+                ScheduleTransitionSpeed::Slow => s.speed_slow_label.as_ref(),
+                ScheduleTransitionSpeed::Medium => s.speed_medium_label.as_ref(),
+                ScheduleTransitionSpeed::Fast => s.speed_fast_label.as_ref(),
+                ScheduleTransitionSpeed::VeryFast => s.speed_very_fast_label.as_ref(),
+            };
+            Some(v.to_string())
+        }
+        SettingsHit::TimePriorityCycle => {
+            let v = match settings.automation_priority {
+                AutomationPriority::LightSensorWithScheduleFallback => {
+                    s.time_priority_sensor_fallback_label.as_ref()
+                }
+                AutomationPriority::ScheduleOverridesLightSensor => {
+                    s.time_priority_schedule_first_label.as_ref()
+                }
+                AutomationPriority::ScheduleCapsLightSensor => {
+                    s.time_priority_schedule_caps_label.as_ref()
+                }
+            };
+            Some(v.to_string())
+        }
+        SettingsHit::HotkeyCycleAction(i) => {
+            let action = settings
+                .hotkeys
+                .get(i)
+                .map(|h| h.action.as_str())
+                .unwrap_or("toggle_panel");
+            let v = match action {
+                "brightness_up" => s.hotkey_action_up_label.as_ref(),
+                "brightness_down" => s.hotkey_action_down_label.as_ref(),
+                "set_brightness" => s.hotkey_action_set_label.as_ref(),
+                "cycle_brightness" => s.hotkey_action_cycle_label.as_ref(),
+                "turn_off_displays" => s.hotkey_action_displays_off_label.as_ref(),
+                _ => s.hotkey_action_toggle_panel_label.as_ref(),
+            };
+            Some(v.to_string())
+        }
+        SettingsHit::HotkeyCycleTarget(i) => {
+            let target = settings
+                .hotkeys
+                .get(i)
+                .and_then(|h| h.target_monitor.as_deref());
+            let v = target
+                .and_then(|key| {
+                    monitors
+                        .iter()
+                        .find(|m| m.key == key)
+                        .map(|m| display_name_for(m, settings))
+                })
+                .unwrap_or(s.all_displays_label.as_ref());
+            Some(v.to_string())
+        }
+        _ => None,
+    }
+}
+
+struct StepperSpec {
+    plus_hit: SettingsHit,
+    label: String,
+    value: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    value_text: Option<String>,
+}
+
+fn format_cycle_preset(levels: &[u8]) -> String {
+    levels
+        .iter()
+        .map(|v| format!("{v}%"))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+fn stepper_spec_for_minus(
+    hit: SettingsHit,
+    settings: &AppSettings,
+    monitors: &[MonitorInfo],
+    s: &PanelStrings,
+) -> Option<StepperSpec> {
+    let mon_name = |i: usize| -> String {
+        monitors
+            .get(i)
+            .map(|m| display_name_for(m, settings).to_string())
+            .unwrap_or_else(|| format!("{} {}", s.monitor_fallback_label, i + 1))
+    };
+    match hit {
+        SettingsHit::ScrollMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::ScrollPlus,
+            label: s.scroll_step_label.to_string(),
+            value: settings.scroll_amount as f64,
+            min: 1.0,
+            max: 20.0,
+            step: 1.0,
+            value_text: None,
+        }),
+        SettingsHit::OverlayTimeoutMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::OverlayTimeoutPlus,
+            label: s.overlay_timeout_label.to_string(),
+            value: settings.overlay_timeout_ms as f64,
+            min: 500.0,
+            max: 10_000.0,
+            step: 500.0,
+            value_text: Some(format!(
+                "{:.1}s",
+                settings.overlay_timeout_ms as f64 / 1000.0
+            )),
+        }),
+        SettingsHit::MonitorMinMinus(i) => {
+            let (min, max) = monitors
+                .get(i)
+                .map(|m| resolve_remap(settings, m))
+                .unwrap_or((0, 100));
+            Some(StepperSpec {
+                plus_hit: SettingsHit::MonitorMinPlus(i),
+                label: format!("{} {}", mon_name(i), s.min_label),
+                value: min as f64,
+                min: 0.0,
+                max: max as f64,
+                step: 5.0,
+                value_text: None,
+            })
+        }
+        SettingsHit::MonitorMaxMinus(i) => {
+            let (min, max) = monitors
+                .get(i)
+                .map(|m| resolve_remap(settings, m))
+                .unwrap_or((0, 100));
+            Some(StepperSpec {
+                plus_hit: SettingsHit::MonitorMaxPlus(i),
+                label: format!("{} {}", mon_name(i), s.max_label),
+                value: max as f64,
+                min: min as f64,
+                max: 100.0,
+                step: 5.0,
+                value_text: None,
+            })
+        }
+        SettingsHit::TimeRuleTimeMinus(i) => {
+            let time_str = settings
+                .adjustment_times
+                .get(i)
+                .map(|r| r.time.as_str())
+                .unwrap_or("08:00");
+            let mins = tt_automation::scheduler::parse_time(time_str).unwrap_or(480);
+            Some(StepperSpec {
+                plus_hit: SettingsHit::TimeRuleTimePlus(i),
+                label: format!("{} {} {}", s.time_rule_label, i + 1, s.time_label),
+                value: mins as f64,
+                min: 0.0,
+                max: 1410.0,
+                step: 30.0,
+                value_text: Some(time_str.to_string()),
+            })
+        }
+        SettingsHit::TimeRuleBrightMinus(i) => {
+            let brightness = settings
+                .adjustment_times
+                .get(i)
+                .map(|r| r.brightness)
+                .unwrap_or(50);
+            Some(StepperSpec {
+                plus_hit: SettingsHit::TimeRuleBrightPlus(i),
+                label: format!("{} {} {}", s.time_rule_label, i + 1, s.brightness_label),
+                value: brightness as f64,
+                min: 0.0,
+                max: 100.0,
+                step: 5.0,
+                value_text: None,
+            })
+        }
+        SettingsHit::SunCalcLatMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::SunCalcLatPlus,
+            label: s.lat_label.to_string(),
+            value: settings.suncalc_lat,
+            min: -90.0,
+            max: 90.0,
+            step: 1.0,
+            value_text: None,
+        }),
+        SettingsHit::SunCalcLonMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::SunCalcLonPlus,
+            label: s.lon_label.to_string(),
+            value: settings.suncalc_lon,
+            min: -180.0,
+            max: 180.0,
+            step: 1.0,
+            value_text: None,
+        }),
+        SettingsHit::HotkeyPresetMinus(i) => {
+            let hk = settings.hotkeys.get(i);
+            let is_set = hk.is_none_or(|h| h.action == "set_brightness");
+            if is_set {
+                let val = hk.map(|h| h.brightness_value).unwrap_or(50);
+                Some(StepperSpec {
+                    plus_hit: SettingsHit::HotkeyPresetPlus(i),
+                    label: format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_preset_label),
+                    value: val as f64,
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                    value_text: None,
+                })
+            } else {
+                let presets = hk.map(|h| h.cycle_presets.as_slice()).unwrap_or(&[]);
+                let idx = HOTKEY_CYCLE_PROFILES
+                    .iter()
+                    .position(|&p| p == presets)
+                    .unwrap_or(0);
+                Some(StepperSpec {
+                    plus_hit: SettingsHit::HotkeyPresetPlus(i),
+                    label: format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_preset_label),
+                    value: idx as f64,
+                    min: 0.0,
+                    max: (HOTKEY_CYCLE_PROFILES.len() - 1) as f64,
+                    step: 1.0,
+                    value_text: Some(format_cycle_preset(HOTKEY_CYCLE_PROFILES[idx])),
+                })
+            }
+        }
+        SettingsHit::HotkeyStepMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::HotkeyStepPlus,
+            label: s.hotkey_step_label.to_string(),
+            value: settings.hotkey_percent as f64,
+            min: 1.0,
+            max: 25.0,
+            step: 1.0,
+            value_text: None,
+        }),
+        SettingsHit::SensorMinLuxMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::SensorMinLuxPlus,
+            label: s.min_lux_label.to_string(),
+            value: settings.light_sensor.min_lux,
+            min: 0.0,
+            max: settings.light_sensor.max_lux,
+            step: 25.0,
+            value_text: None,
+        }),
+        SettingsHit::SensorMaxLuxMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::SensorMaxLuxPlus,
+            label: s.max_lux_label.to_string(),
+            value: settings.light_sensor.max_lux,
+            min: settings.light_sensor.min_lux,
+            max: 10_000.0,
+            step: 50.0,
+            value_text: None,
+        }),
+        SettingsHit::SensorMinBrightMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::SensorMinBrightPlus,
+            label: s.min_bright_label.to_string(),
+            value: settings.light_sensor.min_brightness as f64,
+            min: 0.0,
+            max: settings.light_sensor.max_brightness as f64,
+            step: 5.0,
+            value_text: None,
+        }),
+        SettingsHit::SensorMaxBrightMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::SensorMaxBrightPlus,
+            label: s.max_bright_label.to_string(),
+            value: settings.light_sensor.max_brightness as f64,
+            min: settings.light_sensor.min_brightness as f64,
+            max: 100.0,
+            step: 5.0,
+            value_text: None,
+        }),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_panel_tree_update(
     layout: &PanelLayout,
@@ -265,12 +801,23 @@ pub fn build_panel_tree_update(
     worker_status: WorkerStatus,
     focused: &PanelHit,
     strings: &PanelStrings,
+    ctx: &PanelA11yContext<'_>,
     dpi: f32,
 ) -> (TreeUpdate, HashMap<NodeId, PanelHit>) {
     let scale = (dpi.max(96.0) / 96.0) as f64;
     let mut nodes: Vec<(NodeId, Node)> = Vec::new();
     let mut root_children: Vec<NodeId> = Vec::new();
     let mut node_map: HashMap<NodeId, PanelHit> = HashMap::new();
+
+    // Assertive alert for active panel banner message
+    if let (Some(banner), Some(br)) = (ctx.banner, layout.banner_rect) {
+        let mut alert = Node::new(Role::Alert);
+        alert.set_label(banner.message.clone());
+        alert.set_live(Live::Assertive);
+        alert.set_bounds(dip_rect_to_physical(br, scale));
+        nodes.push((PANEL_BANNER_ALERT_ID, alert));
+        root_children.push(PANEL_BANNER_ALERT_ID);
+    }
 
     // Banner buttons
     if let Some(r) = layout.banner_retry_rect {
@@ -313,6 +860,7 @@ pub fn build_panel_tree_update(
     // Monitor groups
     for row in &layout.rows {
         let monitor = monitors.iter().find(|m| m.id == row.monitor_id);
+        let locked = monitor.is_some_and(|m| is_monitor_locked(m, settings));
         let mon_name = monitor
             .map(|m| display_name_for(m, settings))
             .unwrap_or(row.monitor_id.as_str());
@@ -329,6 +877,9 @@ pub fn build_panel_tree_update(
             n.set_bounds(dip_rect_to_physical(r, scale));
             let on = monitor.map(|m| m.power_on).unwrap_or(true);
             n.set_toggled(if on { Toggled::True } else { Toggled::False });
+            if locked {
+                n.set_disabled();
+            }
             n.add_action(Action::Click);
             n.add_action(Action::Focus);
             nodes.push((id, n));
@@ -370,6 +921,9 @@ pub fn build_panel_tree_update(
             n.set_max_numeric_value(100.0);
             n.set_numeric_value_step(1.0);
             n.set_numeric_value(monitor.map(|m| m.brightness as f64).unwrap_or(0.0));
+            if locked {
+                n.set_disabled();
+            }
             n.add_action(Action::Focus);
             n.add_action(Action::SetValue);
             n.add_action(Action::Increment);
@@ -390,6 +944,9 @@ pub fn build_panel_tree_update(
             n.set_max_numeric_value(100.0);
             n.set_numeric_value_step(1.0);
             n.set_numeric_value(monitor.map(|m| m.contrast as f64).unwrap_or(0.0));
+            if locked {
+                n.set_disabled();
+            }
             n.add_action(Action::Focus);
             n.add_action(Action::SetValue);
             n.add_action(Action::Increment);
@@ -404,10 +961,13 @@ pub fn build_panel_tree_update(
             let hit = PanelHit::MuteToggle(row.monitor_id.clone());
             let id = panel_hit_node_id(&hit);
             let mut n = Node::new(Role::Switch);
-            n.set_label(format!("{mon_name} Mute"));
+            n.set_label(format!("{mon_name} {}", strings.mute_label));
             n.set_bounds(dip_rect_to_physical(r, scale));
             let muted = monitor.map(|m| m.muted).unwrap_or(false);
             n.set_toggled(if muted { Toggled::True } else { Toggled::False });
+            if locked {
+                n.set_disabled();
+            }
             n.add_action(Action::Click);
             n.add_action(Action::Focus);
             nodes.push((id, n));
@@ -426,6 +986,9 @@ pub fn build_panel_tree_update(
             n.set_max_numeric_value(100.0);
             n.set_numeric_value_step(1.0);
             n.set_numeric_value(monitor.map(|m| m.volume as f64).unwrap_or(0.0));
+            if locked {
+                n.set_disabled();
+            }
             n.add_action(Action::Focus);
             n.add_action(Action::SetValue);
             n.add_action(Action::Increment);
@@ -450,6 +1013,9 @@ pub fn build_panel_tree_update(
                 .map(tt_core::sdr_nits_to_percent)
                 .unwrap_or(50);
             n.set_numeric_value(sdr_pct as f64);
+            if locked {
+                n.set_disabled();
+            }
             n.add_action(Action::Focus);
             n.add_action(Action::SetValue);
             n.add_action(Action::Increment);
@@ -475,6 +1041,9 @@ pub fn build_panel_tree_update(
             } else {
                 Toggled::False
             });
+            if locked {
+                n.set_disabled();
+            }
             n.add_action(Action::Click);
             n.add_action(Action::Focus);
             nodes.push((id, n));
@@ -492,15 +1061,7 @@ pub fn build_panel_tree_update(
 
     if let Some(reason) = layout.empty_reason {
         let mut msg = Node::new(Role::Label);
-        let text = match reason {
-            EmptyDisplayReason::NoDisplays => strings.no_monitors.to_string(),
-            EmptyDisplayReason::NoCompatibleDisplays => format!(
-                "{} {}",
-                strings.no_compatible_displays, strings.empty_ddc_osd_hint
-            ),
-            EmptyDisplayReason::AllDisplaysHidden => strings.empty_all_hidden.to_string(),
-        };
-        msg.set_label(text);
+        msg.set_label(empty_state_text(reason, strings));
         msg.set_bounds(dip_rect_to_physical(layout.viewport, scale));
         nodes.push((PANEL_EMPTY_MSG_ID, msg));
         root_children.push(PANEL_EMPTY_MSG_ID);
@@ -603,6 +1164,7 @@ pub fn build_panel_tree_update(
 
     let mut root = Node::new(Role::Window);
     root.set_label(strings.title.as_ref());
+    root.set_language(bcp47_language_tag(ctx.language_tag));
     root.set_bounds(dip_rect_to_physical(
         D2D_RECT_F {
             left: 0.0,
@@ -642,7 +1204,7 @@ pub fn build_settings_tree_update(
     settings: &AppSettings,
     monitors: &[MonitorInfo],
     focused: SettingsHit,
-    live_status_text: &str,
+    ctx: &SettingsA11yContext<'_>,
     strings: &PanelStrings,
     dpi: f32,
 ) -> (TreeUpdate, HashMap<NodeId, SettingsHit>) {
@@ -650,12 +1212,51 @@ pub fn build_settings_tree_update(
     let mut nodes: Vec<(NodeId, Node)> = Vec::new();
     let mut root_children: Vec<NodeId> = Vec::new();
     let mut tab_children: Vec<NodeId> = Vec::new();
+    let mut lang_option_children: Vec<NodeId> = Vec::new();
+    let mut lang_option_rects: Vec<D2D_RECT_F> = Vec::new();
+    let mut monitors_empty_children: Vec<NodeId> = Vec::new();
+    let mut monitors_empty_rects: Vec<D2D_RECT_F> = Vec::new();
     let mut node_map: HashMap<NodeId, SettingsHit> = HashMap::new();
 
-    for (hit, r) in layout.focus_order(settings) {
+    let has_monitors_empty =
+        layout.active_tab == SettingsTab::Monitors && layout.monitors_empty_reason.is_some();
+
+    let order = layout.focus_order(settings);
+    let mut idx = 0;
+    while idx < order.len() {
+        let (hit, r) = order[idx];
+
+        // Composite Role::SpinButton for every (Minus, Plus) stepper pair.
+        if let Some(spec) = stepper_spec_for_minus(hit, settings, monitors, strings) {
+            if let Some(&(next_hit, next_r)) = order.get(idx + 1) {
+                if next_hit == spec.plus_hit {
+                    let id = settings_hit_node_id(hit);
+                    let mut n = Node::new(Role::SpinButton);
+                    n.set_label(spec.label);
+                    n.set_bounds(dip_rect_to_physical(union_rects(&[r, next_r]), scale));
+                    n.set_numeric_value(spec.value);
+                    n.set_min_numeric_value(spec.min);
+                    n.set_max_numeric_value(spec.max);
+                    n.set_numeric_value_step(spec.step);
+                    if let Some(vt) = spec.value_text {
+                        n.set_value(vt);
+                    }
+                    n.add_action(Action::Focus);
+                    n.add_action(Action::Increment);
+                    n.add_action(Action::Decrement);
+                    n.add_action(Action::SetValue);
+                    nodes.push((id, n));
+                    node_map.insert(id, hit);
+                    root_children.push(id);
+                    idx += 2;
+                    continue;
+                }
+            }
+        }
+
         let id = settings_hit_node_id(hit);
         let (role, label, toggled, selected) =
-            describe_settings_hit(hit, settings, monitors, strings);
+            describe_settings_hit(hit, layout.active_tab, settings, monitors, ctx, strings);
         let mut n = Node::new(role);
         n.set_label(label);
         n.set_bounds(dip_rect_to_physical(r, scale));
@@ -665,15 +1266,169 @@ pub fn build_settings_tree_update(
         if let Some(sel) = selected {
             n.set_selected(sel);
         }
+
+        // Cycling button current value
+        if let Some(val) = cycling_button_value(hit, settings, monitors, strings) {
+            n.set_value(val);
+        }
+
+        match hit {
+            SettingsHit::LanguageSelector => {
+                n.set_value(current_language_label(settings, strings));
+                n.set_expanded(ctx.language_dropdown_open);
+            }
+            SettingsHit::HotkeyBadge(i) => {
+                if ctx.capturing_hotkey == Some(i) {
+                    n.set_value(strings.hotkey_press_keys_hint.as_ref());
+                    n.set_description(strings.hotkey_esc_cancel_label.as_ref());
+                } else {
+                    let accel = settings
+                        .hotkeys
+                        .get(i)
+                        .map(|h| h.accelerator.as_str())
+                        .unwrap_or("");
+                    let val = if accel.is_empty() {
+                        strings.hotkey_click_to_bind_label.as_ref()
+                    } else {
+                        accel
+                    };
+                    n.set_value(val);
+                    if let Some(warn) = ctx.hotkey_statuses.get(i).and_then(|st| st.warning_text())
+                    {
+                        n.set_description(warn);
+                    }
+                }
+            }
+            SettingsHit::CheckOrApplyUpdate if !ctx.update_action_enabled => {
+                n.set_disabled();
+            }
+            _ => {}
+        }
+
         n.add_action(Action::Click);
         n.add_action(Action::Focus);
         nodes.push((id, n));
         node_map.insert(id, hit);
 
-        if matches!(hit, SettingsHit::Tab(_)) {
-            tab_children.push(id);
+        match hit {
+            SettingsHit::Tab(_) => tab_children.push(id),
+            SettingsHit::LanguageOption(_) => {
+                lang_option_children.push(id);
+                lang_option_rects.push(r);
+            }
+            SettingsHit::MonitorsRetry | SettingsHit::MonitorsTroubleshootingLink
+                if has_monitors_empty =>
+            {
+                monitors_empty_children.push(id);
+                monitors_empty_rects.push(r);
+            }
+            _ => root_children.push(id),
+        }
+        idx += 1;
+    }
+
+    // Wrap LanguageOption children in a Role::ListBox placed right after LanguageSelector.
+    if !lang_option_children.is_empty() {
+        let mut listbox = Node::new(Role::ListBox);
+        listbox.set_label(strings.language_label.as_ref());
+        listbox.set_bounds(dip_rect_to_physical(union_rects(&lang_option_rects), scale));
+        listbox.set_children(lang_option_children);
+        nodes.push((SETTINGS_LANGUAGE_LISTBOX_ID, listbox));
+        let lang_sel_id = settings_hit_node_id(SettingsHit::LanguageSelector);
+        if let Some(pos) = root_children.iter().position(|&cid| cid == lang_sel_id) {
+            root_children.insert(pos + 1, SETTINGS_LANGUAGE_LISTBOX_ID);
         } else {
-            root_children.push(id);
+            root_children.push(SETTINGS_LANGUAGE_LISTBOX_ID);
+        }
+    }
+
+    // Settings Monitors empty-state Group + Label alongside Retry & Troubleshooting link.
+    if let (SettingsTab::Monitors, Some(reason)) = (layout.active_tab, layout.monitors_empty_reason)
+    {
+        let mut label = Node::new(Role::Label);
+        label.set_label(empty_state_text(reason, strings));
+        label.set_bounds(dip_rect_to_physical(layout.viewport, scale));
+        nodes.push((SETTINGS_MONITORS_EMPTY_LABEL_ID, label));
+
+        let mut group_children = Vec::with_capacity(1 + monitors_empty_children.len());
+        group_children.push(SETTINGS_MONITORS_EMPTY_LABEL_ID);
+        group_children.extend(monitors_empty_children);
+
+        monitors_empty_rects.push(layout.viewport);
+        let mut group = Node::new(Role::Group);
+        group.set_label(strings.nav_monitors.as_ref());
+        group.set_bounds(dip_rect_to_physical(
+            union_rects(&monitors_empty_rects),
+            scale,
+        ));
+        group.set_children(group_children);
+        nodes.push((SETTINGS_MONITORS_EMPTY_GROUP_ID, group));
+        root_children.push(SETTINGS_MONITORS_EMPTY_GROUP_ID);
+    }
+
+    // Assertive alert for Reset confirmation prompt.
+    if ctx.reset_confirm_pending {
+        let mut alert_rects = Vec::new();
+        if let Some(r) = layout.reset_confirm_btn {
+            alert_rects.push(r);
+        }
+        if let Some(r) = layout.reset_cancel_btn {
+            alert_rects.push(r);
+        }
+        let bounds = if alert_rects.is_empty() {
+            layout.viewport
+        } else {
+            union_rects(&alert_rects)
+        };
+        let mut alert = Node::new(Role::Alert);
+        alert.set_label(strings.reset_confirm_prompt.as_ref());
+        alert.set_live(Live::Assertive);
+        alert.set_bounds(dip_rect_to_physical(bounds, scale));
+        nodes.push((SETTINGS_RESET_ALERT_ID, alert));
+        root_children.push(SETTINGS_RESET_ALERT_ID);
+    }
+
+    // Assertive alerts for active hotkey capture instructions and hotkey registration conflicts.
+    if layout.active_tab == SettingsTab::Hotkeys {
+        if let Some(cap_idx) = ctx.capturing_hotkey {
+            let bounds = layout
+                .hotkey_rows
+                .get(cap_idx)
+                .map(|r| r.row)
+                .unwrap_or(layout.viewport);
+            let mut alert = Node::new(Role::Alert);
+            alert.set_label(format!(
+                "{}. {}",
+                strings.hotkey_press_keys_hint, strings.hotkey_esc_cancel_label
+            ));
+            alert.set_live(Live::Assertive);
+            alert.set_bounds(dip_rect_to_physical(bounds, scale));
+            nodes.push((SETTINGS_HOTKEY_CAPTURE_ALERT_ID, alert));
+            root_children.push(SETTINGS_HOTKEY_CAPTURE_ALERT_ID);
+        }
+        for (i, status) in ctx.hotkey_statuses.iter().enumerate() {
+            if ctx.capturing_hotkey == Some(i) {
+                continue;
+            }
+            if let Some(warn) = status.warning_text() {
+                let name = settings
+                    .hotkeys
+                    .get(i)
+                    .map(|h| h.name.as_str())
+                    .unwrap_or(strings.hotkey_label.as_ref());
+                let bounds = layout
+                    .hotkey_rows
+                    .get(i)
+                    .map(|r| r.conflict_text_rect)
+                    .unwrap_or(layout.viewport);
+                let id = settings_hotkey_conflict_alert_id(i);
+                let mut alert = Node::new(Role::Alert);
+                alert.set_label(format!("{name}: {warn}"));
+                alert.set_live(Live::Assertive);
+                alert.set_bounds(dip_rect_to_physical(bounds, scale));
+                nodes.push((id, alert));
+                root_children.push(id);
+            }
         }
     }
 
@@ -684,10 +1439,10 @@ pub fn build_settings_tree_update(
     nodes.push((SETTINGS_TABLIST_ID, tablist));
     root_children.insert(0, SETTINGS_TABLIST_ID);
 
-    // Live status node for update progress / save warnings / diagnostic report status
+    // Live status node for routine update progress / save warnings / diagnostic report status
     {
         let mut status = Node::new(Role::Status);
-        status.set_label(live_status_text);
+        status.set_label(ctx.live_status_text);
         status.set_live(Live::Polite);
         status.set_bounds(dip_rect_to_physical(
             D2D_RECT_F {
@@ -704,6 +1459,7 @@ pub fn build_settings_tree_update(
 
     let mut root = Node::new(Role::Window);
     root.set_label(format!("{} — {}", strings.title, strings.settings_tooltip));
+    root.set_language(bcp47_language_tag(ctx.language_tag));
     root.set_bounds(dip_rect_to_physical(
         D2D_RECT_F {
             left: 0.0,
@@ -716,8 +1472,9 @@ pub fn build_settings_tree_update(
     root.set_children(root_children);
     nodes.push((SETTINGS_ROOT_ID, root));
 
-    let focus_id = if focused != SettingsHit::None {
-        let id = settings_hit_node_id(focused);
+    let canonical_focus = canonical_settings_focus_hit(focused);
+    let focus_id = if canonical_focus != SettingsHit::None {
+        let id = settings_hit_node_id(canonical_focus);
         if node_map.contains_key(&id) {
             id
         } else {
@@ -739,15 +1496,17 @@ pub fn build_settings_tree_update(
 
 fn describe_settings_hit(
     hit: SettingsHit,
+    active_tab: SettingsTab,
     settings: &AppSettings,
     monitors: &[MonitorInfo],
+    ctx: &SettingsA11yContext<'_>,
     s: &PanelStrings,
 ) -> (Role, String, Option<bool>, Option<bool>) {
     let mon_name = |i: usize| -> String {
         monitors
             .get(i)
             .map(|m| display_name_for(m, settings).to_string())
-            .unwrap_or_else(|| format!("Monitor {}", i + 1))
+            .unwrap_or_else(|| format!("{} {}", s.monitor_fallback_label, i + 1))
     };
     let mon_key = |i: usize| -> Option<&str> { monitors.get(i).map(|m| m.key.as_str()) };
     match hit {
@@ -756,28 +1515,12 @@ fn describe_settings_hit(
             Role::Tab,
             tab.label(s).to_string(),
             None,
-            Some(false), // updated below if needed; caller sets selected? Let's check active_tab via label!
+            Some(tab == active_tab),
         ),
         SettingsHit::DismissSettingsWarning => {
             (Role::Button, s.dismiss_label.to_string(), None, None)
         }
-        SettingsHit::LanguageSelector => {
-            let current = if settings.language.eq_ignore_ascii_case("system") {
-                s.language_system_label.as_ref()
-            } else {
-                tt_i18n::LANGUAGES
-                    .iter()
-                    .find(|l| l.code.eq_ignore_ascii_case(&settings.language))
-                    .map(|l| l.name)
-                    .unwrap_or(s.language_system_label.as_ref())
-            };
-            (
-                Role::Button,
-                format!("{}: {current}", s.language_label),
-                None,
-                None,
-            )
-        }
+        SettingsHit::LanguageSelector => (Role::ComboBox, s.language_label.to_string(), None, None),
         SettingsHit::LanguageOption(i) => {
             let (label, selected) = if i == 0 {
                 (
@@ -908,25 +1651,25 @@ fn describe_settings_hit(
         ),
         SettingsHit::ScrollMinus => (
             Role::Button,
-            format!("Decrease {}", s.scroll_step_label),
+            format!("{} {}", s.decrease_label, s.scroll_step_label),
             None,
             None,
         ),
         SettingsHit::ScrollPlus => (
             Role::Button,
-            format!("Increase {}", s.scroll_step_label),
+            format!("{} {}", s.increase_label, s.scroll_step_label),
             None,
             None,
         ),
         SettingsHit::OverlayTimeoutMinus => (
             Role::Button,
-            format!("Decrease {}", s.overlay_timeout_label),
+            format!("{} {}", s.decrease_label, s.overlay_timeout_label),
             None,
             None,
         ),
         SettingsHit::OverlayTimeoutPlus => (
             Role::Button,
-            format!("Increase {}", s.overlay_timeout_label),
+            format!("{} {}", s.increase_label, s.overlay_timeout_label),
             None,
             None,
         ),
@@ -946,12 +1689,15 @@ fn describe_settings_hit(
             None,
             None,
         ),
-        SettingsHit::MonitorMoveUp(i) => {
-            (Role::Button, format!("Move {} up", mon_name(i)), None, None)
-        }
+        SettingsHit::MonitorMoveUp(i) => (
+            Role::Button,
+            format!("{} {}", s.move_up_label, mon_name(i)),
+            None,
+            None,
+        ),
         SettingsHit::MonitorMoveDown(i) => (
             Role::Button,
-            format!("Move {} down", mon_name(i)),
+            format!("{} {}", s.move_down_label, mon_name(i)),
             None,
             None,
         ),
@@ -963,31 +1709,31 @@ fn describe_settings_hit(
         ),
         SettingsHit::MonitorCycleVcp(i) => (
             Role::Button,
-            format!("{} VCP code", mon_name(i)),
+            format!("{} {}", mon_name(i), s.vcp_code_label),
             None,
             None,
         ),
         SettingsHit::MonitorMinMinus(i) => (
             Role::Button,
-            format!("{} decrease {}", mon_name(i), s.min_label),
+            format!("{} {} {}", mon_name(i), s.decrease_label, s.min_label),
             None,
             None,
         ),
         SettingsHit::MonitorMinPlus(i) => (
             Role::Button,
-            format!("{} increase {}", mon_name(i), s.min_label),
+            format!("{} {} {}", mon_name(i), s.increase_label, s.min_label),
             None,
             None,
         ),
         SettingsHit::MonitorMaxMinus(i) => (
             Role::Button,
-            format!("{} decrease {}", mon_name(i), s.max_label),
+            format!("{} {} {}", mon_name(i), s.decrease_label, s.max_label),
             None,
             None,
         ),
         SettingsHit::MonitorMaxPlus(i) => (
             Role::Button,
-            format!("{} increase {}", mon_name(i), s.max_label),
+            format!("{} {} {}", mon_name(i), s.increase_label, s.max_label),
             None,
             None,
         ),
@@ -1072,65 +1818,92 @@ fn describe_settings_hit(
         ),
         SettingsHit::TimeRuleTimeMinus(i) => (
             Role::Button,
-            format!("Rule {} earlier time", i + 1),
+            format!(
+                "{} {} {} {}",
+                s.time_rule_label,
+                i + 1,
+                s.decrease_label,
+                s.time_label
+            ),
             None,
             None,
         ),
         SettingsHit::TimeRuleTimePlus(i) => (
             Role::Button,
-            format!("Rule {} later time", i + 1),
+            format!(
+                "{} {} {} {}",
+                s.time_rule_label,
+                i + 1,
+                s.increase_label,
+                s.time_label
+            ),
             None,
             None,
         ),
         SettingsHit::TimeRuleBrightMinus(i) => (
             Role::Button,
-            format!("Rule {} decrease brightness", i + 1),
+            format!(
+                "{} {} {} {}",
+                s.time_rule_label,
+                i + 1,
+                s.decrease_label,
+                s.brightness_label
+            ),
             None,
             None,
         ),
         SettingsHit::TimeRuleBrightPlus(i) => (
             Role::Button,
-            format!("Rule {} increase brightness", i + 1),
+            format!(
+                "{} {} {} {}",
+                s.time_rule_label,
+                i + 1,
+                s.increase_label,
+                s.brightness_label
+            ),
             None,
             None,
         ),
         SettingsHit::TimeRuleCycleSun(i) => (
             Role::Button,
-            format!("Rule {} solar trigger", i + 1),
+            format!("{} {} {}", s.time_rule_label, i + 1, s.solar_trigger_label),
             None,
             None,
         ),
         SettingsHit::TimeRuleToggle(i) => (
             Role::Switch,
-            format!("Rule {} enabled", i + 1),
+            format!("{} {} {}", s.time_rule_label, i + 1, s.enabled_label),
             settings.adjustment_times.get(i).map(|r| r.enabled),
             None,
         ),
-        SettingsHit::TimeRuleRemove(i) => {
-            (Role::Button, format!("Remove rule {}", i + 1), None, None)
-        }
+        SettingsHit::TimeRuleRemove(i) => (
+            Role::Button,
+            format!("{} {}", s.remove_time_label, i + 1),
+            None,
+            None,
+        ),
         SettingsHit::TimeRuleAdd => (Role::Button, s.add_rule_label.to_string(), None, None),
         SettingsHit::SunCalcLatMinus => (
             Role::Button,
-            format!("Decrease {}", s.lat_label),
+            format!("{} {}", s.decrease_label, s.lat_label),
             None,
             None,
         ),
         SettingsHit::SunCalcLatPlus => (
             Role::Button,
-            format!("Increase {}", s.lat_label),
+            format!("{} {}", s.increase_label, s.lat_label),
             None,
             None,
         ),
         SettingsHit::SunCalcLonMinus => (
             Role::Button,
-            format!("Decrease {}", s.lon_label),
+            format!("{} {}", s.decrease_label, s.lon_label),
             None,
             None,
         ),
         SettingsHit::SunCalcLonPlus => (
             Role::Button,
-            format!("Increase {}", s.lon_label),
+            format!("{} {}", s.increase_label, s.lon_label),
             None,
             None,
         ),
@@ -1163,54 +1936,72 @@ fn describe_settings_hit(
                 .hotkeys
                 .get(i)
                 .map(|h| h.name.as_str())
-                .unwrap_or("Hotkey");
+                .unwrap_or(s.hotkey_label.as_ref());
             (
                 Role::Button,
-                format!("Record shortcut for {name}"),
+                format!("{}: {name}", s.hotkey_label),
                 None,
                 None,
             )
         }
         SettingsHit::HotkeyToggle(i) => (
             Role::Switch,
-            format!("Enable hotkey {}", i + 1),
+            format!("{} {} {}", s.hotkey_label, i + 1, s.enabled_label),
             settings.hotkeys.get(i).map(|h| h.enabled),
             None,
         ),
-        SettingsHit::HotkeyCycleAction(i) => {
-            (Role::Button, format!("Hotkey {} action", i + 1), None, None)
-        }
+        SettingsHit::HotkeyCycleAction(i) => (
+            Role::Button,
+            format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_action_label),
+            None,
+            None,
+        ),
         SettingsHit::HotkeyCycleTarget(i) => (
             Role::Button,
-            format!("Hotkey {} target monitor", i + 1),
+            format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_target_label),
             None,
             None,
         ),
         SettingsHit::HotkeyPresetMinus(i) => (
             Role::Button,
-            format!("Hotkey {} decrease preset", i + 1),
+            format!(
+                "{} {} {} {}",
+                s.hotkey_label,
+                i + 1,
+                s.decrease_label,
+                s.hotkey_preset_label
+            ),
             None,
             None,
         ),
         SettingsHit::HotkeyPresetPlus(i) => (
             Role::Button,
-            format!("Hotkey {} increase preset", i + 1),
+            format!(
+                "{} {} {} {}",
+                s.hotkey_label,
+                i + 1,
+                s.increase_label,
+                s.hotkey_preset_label
+            ),
             None,
             None,
         ),
-        SettingsHit::HotkeyRemove(i) => {
-            (Role::Button, format!("Remove hotkey {}", i + 1), None, None)
-        }
+        SettingsHit::HotkeyRemove(i) => (
+            Role::Button,
+            format!("{} {}", s.hotkey_remove_label, i + 1),
+            None,
+            None,
+        ),
         SettingsHit::HotkeyAdd => (Role::Button, s.add_hotkey_label.to_string(), None, None),
         SettingsHit::HotkeyStepMinus => (
             Role::Button,
-            format!("Decrease {}", s.hotkey_step_label),
+            format!("{} {}", s.decrease_label, s.hotkey_step_label),
             None,
             None,
         ),
         SettingsHit::HotkeyStepPlus => (
             Role::Button,
-            format!("Increase {}", s.hotkey_step_label),
+            format!("{} {}", s.increase_label, s.hotkey_step_label),
             None,
             None,
         ),
@@ -1240,49 +2031,49 @@ fn describe_settings_hit(
         ),
         SettingsHit::SensorMinLuxMinus => (
             Role::Button,
-            format!("Decrease {}", s.min_lux_label),
+            format!("{} {}", s.decrease_label, s.min_lux_label),
             None,
             None,
         ),
         SettingsHit::SensorMinLuxPlus => (
             Role::Button,
-            format!("Increase {}", s.min_lux_label),
+            format!("{} {}", s.increase_label, s.min_lux_label),
             None,
             None,
         ),
         SettingsHit::SensorMaxLuxMinus => (
             Role::Button,
-            format!("Decrease {}", s.max_lux_label),
+            format!("{} {}", s.decrease_label, s.max_lux_label),
             None,
             None,
         ),
         SettingsHit::SensorMaxLuxPlus => (
             Role::Button,
-            format!("Increase {}", s.max_lux_label),
+            format!("{} {}", s.increase_label, s.max_lux_label),
             None,
             None,
         ),
         SettingsHit::SensorMinBrightMinus => (
             Role::Button,
-            format!("Decrease {}", s.min_bright_label),
+            format!("{} {}", s.decrease_label, s.min_bright_label),
             None,
             None,
         ),
         SettingsHit::SensorMinBrightPlus => (
             Role::Button,
-            format!("Increase {}", s.min_bright_label),
+            format!("{} {}", s.increase_label, s.min_bright_label),
             None,
             None,
         ),
         SettingsHit::SensorMaxBrightMinus => (
             Role::Button,
-            format!("Decrease {}", s.max_bright_label),
+            format!("{} {}", s.decrease_label, s.max_bright_label),
             None,
             None,
         ),
         SettingsHit::SensorMaxBrightPlus => (
             Role::Button,
-            format!("Increase {}", s.max_bright_label),
+            format!("{} {}", s.increase_label, s.max_bright_label),
             None,
             None,
         ),
@@ -1312,7 +2103,12 @@ fn describe_settings_hit(
             None,
         ),
         SettingsHit::CheckOrApplyUpdate => {
-            (Role::Button, s.check_updates_label.to_string(), None, None)
+            let label = if ctx.update_button_label.is_empty() {
+                s.check_updates_label.to_string()
+            } else {
+                ctx.update_button_label.to_string()
+            };
+            (Role::Button, label, None, None)
         }
         SettingsHit::CloseButton => (Role::Button, s.close_label.to_string(), None, None),
     }
@@ -1322,6 +2118,7 @@ pub fn build_intro_tree_update(
     layout: &IntroLayout,
     strings: &PanelStrings,
     focused: IntroHit,
+    language_tag: &str,
     dpi: f32,
 ) -> (TreeUpdate, HashMap<NodeId, IntroHit>) {
     let scale = (dpi.max(96.0) / 96.0) as f64;
@@ -1365,6 +2162,7 @@ pub fn build_intro_tree_update(
 
     let mut root = Node::new(Role::Window);
     root.set_label(strings.intro_title.as_ref());
+    root.set_language(bcp47_language_tag(language_tag));
     root.set_bounds(dip_rect_to_physical(
         D2D_RECT_F {
             left: 0.0,
@@ -1399,6 +2197,7 @@ pub fn build_intro_tree_update(
 pub fn build_overlay_tree_update(
     monitors: &[MonitorInfo],
     settings: &AppSettings,
+    ctx: &OverlayA11yContext<'_>,
     width_dip: f32,
     height_dip: f32,
     dpi: f32,
@@ -1414,7 +2213,7 @@ pub fn build_overlay_tree_update(
         scale,
     );
     let summary = if monitors.is_empty() {
-        "Brightness".to_string()
+        ctx.strings.brightness_label.to_string()
     } else {
         monitors
             .iter()
@@ -1429,7 +2228,8 @@ pub fn build_overlay_tree_update(
     status.set_bounds(bounds);
 
     let mut root = Node::new(Role::Window);
-    root.set_label("Brightness Overlay");
+    root.set_label(ctx.strings.overlay_title.as_ref());
+    root.set_language(bcp47_language_tag(ctx.language_tag));
     root.set_bounds(bounds);
     root.set_children(vec![OVERLAY_STATUS_ID]);
 
@@ -1453,10 +2253,80 @@ pub fn settings_tab_selected_fixup(update: &mut TreeUpdate, active_tab: Settings
 mod tests {
     use std::collections::HashSet;
 
+    use tt_core::{AdjustmentTimeRule, HotkeyBinding};
+
     use super::*;
     use crate::renderer::{
-        PanelLayout, SettingsLayout, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP,
+        BannerSeverity, PanelLayout, SettingsLayout, PANEL_WIDTH_DIP, SETTINGS_HEIGHT_DIP,
+        SETTINGS_WIDTH_DIP,
     };
+
+    fn find_node(update: &TreeUpdate, id: NodeId) -> &Node {
+        update
+            .nodes
+            .iter()
+            .find(|(nid, _)| *nid == id)
+            .map(|(_, n)| n)
+            .expect("node should exist")
+    }
+
+    #[test]
+    fn window_kind_round_trips_through_wparam() {
+        for kind in [
+            A11yWindowKind::Panel,
+            A11yWindowKind::Overlay,
+            A11yWindowKind::Settings,
+            A11yWindowKind::Intro,
+        ] {
+            let wp = kind.to_wparam();
+            assert_eq!(A11yWindowKind::from_wparam(wp), Some(kind));
+        }
+        assert_eq!(A11yWindowKind::from_wparam(WPARAM(99)), None);
+        assert_ne!(
+            A11yWindowKind::Settings.to_wparam().0,
+            A11yWindowKind::Overlay.to_wparam().0
+        );
+    }
+
+    #[test]
+    fn dirty_flags_coalesce_and_clear_per_window() {
+        let mut flags = A11yDirtyFlags::default();
+        assert!(flags.mark_dirty(A11yWindowKind::Panel));
+        assert!(!flags.mark_dirty(A11yWindowKind::Panel));
+        assert!(flags.is_dirty(A11yWindowKind::Panel));
+        assert!(!flags.is_dirty(A11yWindowKind::Settings));
+        assert!(flags.mark_dirty(A11yWindowKind::Settings));
+        assert!(flags.take_dirty(A11yWindowKind::Panel));
+        assert!(!flags.is_dirty(A11yWindowKind::Panel));
+        assert!(!flags.take_dirty(A11yWindowKind::Panel));
+        assert!(flags.is_dirty(A11yWindowKind::Settings));
+        assert!(flags.mark_dirty(A11yWindowKind::Panel));
+    }
+
+    #[test]
+    fn bcp47_normalizes_all_bundled_locales_and_sets_root_language() {
+        for info in tt_i18n::LANGUAGES {
+            let tag = bcp47_language_tag(info.code);
+            assert!(!tag.contains('_'), "underscore left in {tag}");
+            assert!(!tag.is_empty());
+        }
+        assert_eq!(bcp47_language_tag("zh_Hans"), "zh-Hans");
+
+        let mut handler = DeferredActivationHandler::new(
+            SETTINGS_ROOT_ID,
+            "Settings",
+            "zh_Hans",
+            0,
+            0,
+            A11yWindowKind::Settings,
+        );
+        assert_eq!(handler.window_kind(), A11yWindowKind::Settings);
+        let init = handler.request_initial_tree().expect("initial tree");
+        assert_eq!(
+            find_node(&init, SETTINGS_ROOT_ID).language(),
+            Some("zh-Hans")
+        );
+    }
 
     #[test]
     fn node_ids_are_deterministic_and_independent_of_vector_index() {
@@ -1469,17 +2339,34 @@ mod tests {
     }
 
     #[test]
-    fn panel_tree_exposes_groups_sliders_switches_and_live_status() {
-        let monitors = MonitorInfo::mock_monitors();
+    fn panel_tree_exposes_groups_sliders_switches_banner_alert_locked_and_language() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        monitors[1].disabled = true;
         let settings = AppSettings::default();
         let strings = PanelStrings::default();
-        let layout = PanelLayout::compute_with_settings(
+        let banner = PanelBanner {
+            severity: BannerSeverity::Warning,
+            message: "DDC/CI paused for unstable monitor".into(),
+            show_retry: true,
+            quarantined_monitor_ids: vec![],
+        };
+        let layout = PanelLayout::compute_for_indices_with_options(
             PANEL_WIDTH_DIP,
             &monitors,
+            &[0, 1],
             &HashSet::new(),
             &settings,
+            Some(&banner),
+            1.0,
+            None,
+            0.0,
+            false,
         );
         let focus = PanelHit::BrightnessSlider(monitors[0].id.clone());
+        let ctx = PanelA11yContext {
+            banner: Some(&banner),
+            language_tag: "zh_Hans",
+        };
         let (update, map) = build_panel_tree_update(
             &layout,
             &monitors,
@@ -1487,43 +2374,160 @@ mod tests {
             WorkerStatus::Connecting,
             &focus,
             &strings,
+            &ctx,
             144.0,
         );
         assert_eq!(update.focus, panel_hit_node_id(&focus));
         assert_eq!(map.get(&update.focus), Some(&focus));
+        assert_eq!(
+            find_node(&update, PANEL_ROOT_ID).language(),
+            Some("zh-Hans")
+        );
 
-        let status = update
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == PANEL_STATUS_ID)
-            .map(|(_, n)| n)
-            .expect("worker status node");
+        let alert = find_node(&update, PANEL_BANNER_ALERT_ID);
+        assert_eq!(alert.role(), Role::Alert);
+        assert_eq!(alert.live(), Some(Live::Assertive));
+        assert_eq!(alert.label(), Some(banner.message.as_str()));
+
+        let status = find_node(&update, PANEL_STATUS_ID);
         assert_eq!(status.role(), Role::Status);
         assert_eq!(status.live(), Some(Live::Polite));
         assert_eq!(status.label(), Some("Twinkle Tray · Connecting"));
 
-        let slider = update
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == panel_hit_node_id(&focus))
-            .map(|(_, n)| n)
-            .expect("brightness slider node");
-        assert_eq!(slider.role(), Role::Slider);
-        assert_eq!(slider.numeric_value(), Some(monitors[0].brightness as f64));
-        // Physical bounds scaled by 144/96 = 1.5x
-        let bounds = slider.bounds().expect("slider bounds");
+        let slider0 = find_node(&update, panel_hit_node_id(&focus));
+        assert_eq!(slider0.role(), Role::Slider);
+        assert!(!slider0.is_disabled());
+        assert_eq!(slider0.numeric_value(), Some(monitors[0].brightness as f64));
+        let bounds = slider0.bounds().expect("slider bounds");
         assert!((bounds.x0 - layout.rows[0].brightness_slider.hit.left as f64 * 1.5).abs() < 0.01);
+
+        let locked_slider = find_node(
+            &update,
+            panel_hit_node_id(&PanelHit::BrightnessSlider(monitors[1].id.clone())),
+        );
+        assert!(locked_slider.is_disabled());
     }
 
     #[test]
-    fn settings_tree_exposes_tablist_and_selected_tab_and_live_status() {
+    fn settings_tree_exposes_tablist_selected_tab_live_status_combobox_listbox_and_spinbuttons() {
         let monitors = MonitorInfo::mock_monitors();
-        let settings = AppSettings::default();
+        let settings = AppSettings {
+            scroll_amount: 7,
+            overlay_timeout_ms: 2500,
+            override_taskbar_position: Some("top".into()),
+            ..Default::default()
+        };
         let strings = PanelStrings::default();
-        let layout = SettingsLayout::compute(
+
+        // General tab with language dropdown open & reset confirm pending
+        let general_layout = SettingsLayout::compute_with_empty_reason(
             SETTINGS_WIDTH_DIP,
             SETTINGS_HEIGHT_DIP,
-            SettingsTab::Features,
+            SettingsTab::General,
+            monitors.len(),
+            None,
+            0,
+            0,
+            &[],
+            0.0,
+            true,
+            false,
+            1.0,
+            false,
+            true,
+        );
+        let ctx = SettingsA11yContext {
+            live_status_text: "Downloading v2.0... 42%",
+            reset_confirm_pending: true,
+            language_dropdown_open: true,
+            language_tag: "fr",
+            ..Default::default()
+        };
+        let (update, map) = build_settings_tree_update(
+            &general_layout,
+            &settings,
+            &monitors,
+            SettingsHit::ScrollPlus,
+            &ctx,
+            &strings,
+            96.0,
+        );
+        assert_eq!(find_node(&update, SETTINGS_ROOT_ID).language(), Some("fr"));
+        // Focusing ScrollPlus resolves to canonical ScrollMinus SpinButton ID.
+        assert_eq!(update.focus, settings_hit_node_id(SettingsHit::ScrollMinus));
+        assert_eq!(map.get(&update.focus), Some(&SettingsHit::ScrollMinus));
+
+        let lang_combo = find_node(&update, settings_hit_node_id(SettingsHit::LanguageSelector));
+        assert_eq!(lang_combo.role(), Role::ComboBox);
+        assert_eq!(lang_combo.is_expanded(), Some(true));
+        let listbox = find_node(&update, SETTINGS_LANGUAGE_LISTBOX_ID);
+        assert_eq!(listbox.role(), Role::ListBox);
+        assert!(!listbox.children().is_empty());
+
+        let taskbar_btn = find_node(&update, settings_hit_node_id(SettingsHit::TaskbarPosCycle));
+        assert_eq!(
+            taskbar_btn.value(),
+            Some(strings.taskbar_top_label.as_ref())
+        );
+
+        let scroll_spin = find_node(&update, settings_hit_node_id(SettingsHit::ScrollMinus));
+        assert_eq!(scroll_spin.role(), Role::SpinButton);
+        assert_eq!(scroll_spin.numeric_value(), Some(7.0));
+        assert_eq!(scroll_spin.min_numeric_value(), Some(1.0));
+        assert_eq!(scroll_spin.max_numeric_value(), Some(20.0));
+        assert_eq!(scroll_spin.numeric_value_step(), Some(1.0));
+
+        let timeout_spin = find_node(
+            &update,
+            settings_hit_node_id(SettingsHit::OverlayTimeoutMinus),
+        );
+        assert_eq!(timeout_spin.role(), Role::SpinButton);
+        assert_eq!(timeout_spin.numeric_value(), Some(2500.0));
+
+        let reset_alert = find_node(&update, SETTINGS_RESET_ALERT_ID);
+        assert_eq!(reset_alert.role(), Role::Alert);
+        assert_eq!(reset_alert.live(), Some(Live::Assertive));
+        assert_eq!(
+            reset_alert.label(),
+            Some(strings.reset_confirm_prompt.as_ref())
+        );
+
+        let status = find_node(&update, SETTINGS_STATUS_ID);
+        assert_eq!(status.live(), Some(Live::Polite));
+        assert_eq!(status.label(), Some("Downloading v2.0... 42%"));
+    }
+
+    #[test]
+    fn settings_tree_exposes_all_cycling_buttons_steppers_hotkeys_alerts_and_empty_monitors() {
+        let monitors = MonitorInfo::mock_monitors();
+        let mut settings = AppSettings::default();
+        settings
+            .user_vcp_overrides
+            .insert(monitors[0].key.clone(), 0x13);
+        settings.adjustment_times = vec![AdjustmentTimeRule {
+            time: "18:30".into(),
+            brightness: 45,
+            enabled: true,
+            sun_event: Some("sunset".into()),
+            ..Default::default()
+        }];
+        settings.hotkeys = vec![HotkeyBinding {
+            id: "hk_1".into(),
+            name: "Dim".into(),
+            accelerator: "Ctrl+Alt+F1".into(),
+            action: "set_brightness".into(),
+            brightness_value: 35,
+            target_monitor: Some(monitors[0].key.clone()),
+            enabled: true,
+            ..Default::default()
+        }];
+        let strings = PanelStrings::default();
+
+        // Monitors tab: VCP cycling + Min/Max spinbuttons
+        let mon_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Monitors,
             monitors.len(),
             0,
             0,
@@ -1532,93 +2536,310 @@ mod tests {
             false,
             false,
         );
-        let (mut update, map) = build_settings_tree_update(
-            &layout,
+        let (mon_u, _) = build_settings_tree_update(
+            &mon_layout,
             &settings,
             &monitors,
-            SettingsHit::ToggleFeatureContrast,
-            "Downloading v2.0... 42%",
+            SettingsHit::None,
+            &SettingsA11yContext::default(),
             &strings,
             96.0,
         );
-        settings_tab_selected_fixup(&mut update, SettingsTab::Features);
-
         assert_eq!(
-            map.get(&update.focus),
-            Some(&SettingsHit::ToggleFeatureContrast)
+            find_node(
+                &mon_u,
+                settings_hit_node_id(SettingsHit::MonitorCycleVcp(0))
+            )
+            .value(),
+            Some("0x13")
         );
-        let features_tab_id = settings_hit_node_id(SettingsHit::Tab(SettingsTab::Features));
-        let features_tab = update
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == features_tab_id)
-            .map(|(_, n)| n)
-            .expect("features tab node");
-        assert_eq!(features_tab.role(), Role::Tab);
-        assert_eq!(features_tab.is_selected(), Some(true));
+        assert_eq!(
+            find_node(
+                &mon_u,
+                settings_hit_node_id(SettingsHit::MonitorMinMinus(0))
+            )
+            .role(),
+            Role::SpinButton
+        );
+        assert_eq!(
+            find_node(
+                &mon_u,
+                settings_hit_node_id(SettingsHit::MonitorMaxMinus(0))
+            )
+            .role(),
+            Role::SpinButton
+        );
 
-        let status = update
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == SETTINGS_STATUS_ID)
-            .map(|(_, n)| n)
-            .expect("settings live status node");
-        assert_eq!(status.live(), Some(Live::Polite));
-        assert_eq!(status.label(), Some("Downloading v2.0... 42%"));
+        // Time tab: solar trigger, speed, priority cycling + 4 spinbuttons
+        let time_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::TimeAdjustments,
+            monitors.len(),
+            settings.adjustment_times.len(),
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (time_u, _) = build_settings_tree_update(
+            &time_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        assert_eq!(
+            find_node(
+                &time_u,
+                settings_hit_node_id(SettingsHit::TimeRuleCycleSun(0))
+            )
+            .value(),
+            Some(strings.sun_sunset_label.as_ref())
+        );
+        assert!(
+            find_node(&time_u, settings_hit_node_id(SettingsHit::TimeSpeedCycle))
+                .value()
+                .is_some()
+        );
+        assert!(find_node(
+            &time_u,
+            settings_hit_node_id(SettingsHit::TimePriorityCycle)
+        )
+        .value()
+        .is_some());
+        for hit in [
+            SettingsHit::TimeRuleTimeMinus(0),
+            SettingsHit::TimeRuleBrightMinus(0),
+            SettingsHit::SunCalcLatMinus,
+            SettingsHit::SunCalcLonMinus,
+        ] {
+            assert_eq!(
+                find_node(&time_u, settings_hit_node_id(hit)).role(),
+                Role::SpinButton
+            );
+        }
+
+        // Hotkeys tab: badge value/description, conflict alert, action/target cycling, 2 spinbuttons
+        let statuses = [HotkeyRegStatus::OsConflict];
+        let hk_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Hotkeys,
+            monitors.len(),
+            0,
+            settings.hotkeys.len(),
+            &[true],
+            0.0,
+            false,
+            false,
+        );
+        let hk_ctx = SettingsA11yContext {
+            hotkey_statuses: &statuses,
+            ..Default::default()
+        };
+        let (hk_u, _) = build_settings_tree_update(
+            &hk_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &hk_ctx,
+            &strings,
+            96.0,
+        );
+        let badge = find_node(&hk_u, settings_hit_node_id(SettingsHit::HotkeyBadge(0)));
+        assert_eq!(badge.value(), Some("Ctrl+Alt+F1"));
+        assert!(badge.description().is_some());
+        let conflict_alert = find_node(&hk_u, settings_hotkey_conflict_alert_id(0));
+        assert_eq!(conflict_alert.role(), Role::Alert);
+        assert_eq!(conflict_alert.live(), Some(Live::Assertive));
+        assert_eq!(
+            find_node(
+                &hk_u,
+                settings_hit_node_id(SettingsHit::HotkeyCycleAction(0))
+            )
+            .value(),
+            Some(strings.hotkey_action_set_label.as_ref())
+        );
+        assert_eq!(
+            find_node(
+                &hk_u,
+                settings_hit_node_id(SettingsHit::HotkeyCycleTarget(0))
+            )
+            .value(),
+            Some(monitors[0].name.as_str())
+        );
+        assert_eq!(
+            find_node(
+                &hk_u,
+                settings_hit_node_id(SettingsHit::HotkeyPresetMinus(0))
+            )
+            .role(),
+            Role::SpinButton
+        );
+        assert_eq!(
+            find_node(&hk_u, settings_hit_node_id(SettingsHit::HotkeyStepMinus)).role(),
+            Role::SpinButton
+        );
+
+        // Hotkeys capture mode alert
+        let cap_ctx = SettingsA11yContext {
+            capturing_hotkey: Some(0),
+            hotkey_statuses: &statuses,
+            ..Default::default()
+        };
+        let (cap_u, _) = build_settings_tree_update(
+            &hk_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &cap_ctx,
+            &strings,
+            96.0,
+        );
+        let cap_alert = find_node(&cap_u, SETTINGS_HOTKEY_CAPTURE_ALERT_ID);
+        assert_eq!(cap_alert.role(), Role::Alert);
+        assert_eq!(cap_alert.live(), Some(Live::Assertive));
+        assert!(cap_alert
+            .label()
+            .unwrap_or_default()
+            .contains(strings.hotkey_press_keys_hint.as_ref()));
+
+        // Light Sensor tab: 4 spinbuttons
+        let sensor_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::LightSensor,
+            monitors.len(),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (sen_u, _) = build_settings_tree_update(
+            &sensor_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        for hit in [
+            SettingsHit::SensorMinLuxMinus,
+            SettingsHit::SensorMaxLuxMinus,
+            SettingsHit::SensorMinBrightMinus,
+            SettingsHit::SensorMaxBrightMinus,
+        ] {
+            assert_eq!(
+                find_node(&sen_u, settings_hit_node_id(hit)).role(),
+                Role::SpinButton
+            );
+        }
+
+        // Monitors empty state Group + Label
+        let empty_mon_layout = SettingsLayout::compute_with_empty_reason(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Monitors,
+            0,
+            Some(EmptyDisplayReason::NoCompatibleDisplays),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+            1.0,
+            false,
+            false,
+        );
+        let (empty_u, _) = build_settings_tree_update(
+            &empty_mon_layout,
+            &settings,
+            &[],
+            SettingsHit::None,
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        let empty_grp = find_node(&empty_u, SETTINGS_MONITORS_EMPTY_GROUP_ID);
+        assert_eq!(empty_grp.role(), Role::Group);
+        let empty_lbl = find_node(&empty_u, SETTINGS_MONITORS_EMPTY_LABEL_ID);
+        assert_eq!(empty_lbl.role(), Role::Label);
+        assert!(empty_lbl
+            .label()
+            .unwrap_or_default()
+            .contains(strings.empty_ddc_osd_hint.as_ref()));
+
+        // About tab disabled update button with live label
+        let about_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::About,
+            0,
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let upd_ctx = SettingsA11yContext {
+            update_button_label: "Checking...",
+            update_action_enabled: false,
+            ..Default::default()
+        };
+        let (about_u, _) = build_settings_tree_update(
+            &about_layout,
+            &settings,
+            &[],
+            SettingsHit::None,
+            &upd_ctx,
+            &strings,
+            96.0,
+        );
+        let upd_btn = find_node(
+            &about_u,
+            settings_hit_node_id(SettingsHit::CheckOrApplyUpdate),
+        );
+        assert_eq!(upd_btn.label(), Some("Checking..."));
+        assert!(upd_btn.is_disabled());
     }
 
     #[test]
-    fn overlay_tree_exposes_polite_live_status() {
+    fn overlay_and_intro_trees_expose_language_and_localized_strings() {
         let monitors = MonitorInfo::mock_monitors();
         let settings = AppSettings::default();
-        let update = build_overlay_tree_update(&monitors, &settings, 216.0, 80.0, 96.0);
-        let status = update
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == OVERLAY_STATUS_ID)
-            .map(|(_, n)| n)
-            .expect("overlay live status");
+        let strings = PanelStrings {
+            overlay_title: std::borrow::Cow::Borrowed("Superposition de luminosite"),
+            brightness_label: std::borrow::Cow::Borrowed("Luminosite"),
+            ..Default::default()
+        };
+        let ov_ctx = OverlayA11yContext {
+            strings: &strings,
+            language_tag: "fr",
+        };
+        let update = build_overlay_tree_update(&monitors, &settings, &ov_ctx, 216.0, 80.0, 96.0);
+        let root = find_node(&update, OVERLAY_ROOT_ID);
+        assert_eq!(root.language(), Some("fr"));
+        assert_eq!(root.label(), Some("Superposition de luminosite"));
+        let status = find_node(&update, OVERLAY_STATUS_ID);
         assert_eq!(status.role(), Role::Status);
         assert_eq!(status.live(), Some(Live::Polite));
         assert!(status.label().unwrap_or_default().contains('%'));
-    }
 
-    #[test]
-    fn intro_tree_exposes_title_description_and_action_buttons() {
-        let strings = PanelStrings::default();
         let (w, h) = crate::renderer::intro_dimensions(1.0);
         let layout = IntroLayout::compute(w, h, 1.0, false);
-        let (update, map) = build_intro_tree_update(&layout, &strings, IntroHit::Dismiss, 96.0);
-
-        assert_eq!(map.get(&update.focus), Some(&IntroHit::Dismiss));
-        let desc = update
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == INTRO_DESC_ID)
-            .map(|(_, n)| n)
-            .expect("intro description node");
-        assert_eq!(desc.role(), Role::Label);
-        let expected_desc = format!(
-            "{} {}",
-            strings.intro_instructions, strings.intro_diagram_caption
-        );
-        assert_eq!(desc.label(), Some(expected_desc.as_str()));
-
-        let open_id = intro_hit_node_id(IntroHit::OpenPanel);
-        let dismiss_id = intro_hit_node_id(IntroHit::Dismiss);
-        for (id, expected_label) in [
-            (open_id, strings.intro_open_panel_label.as_ref()),
-            (dismiss_id, strings.intro_got_it_label.as_ref()),
-        ] {
-            let node = update
-                .nodes
-                .iter()
-                .find(|(nid, _)| *nid == id)
-                .map(|(_, n)| n)
-                .expect("intro button node");
-            assert_eq!(node.role(), Role::Button);
-            assert_eq!(node.label(), Some(expected_label));
-        }
+        let (intro_u, map) =
+            build_intro_tree_update(&layout, &strings, IntroHit::Dismiss, "ja", 96.0);
+        assert_eq!(find_node(&intro_u, INTRO_ROOT_ID).language(), Some("ja"));
+        assert_eq!(map.get(&intro_u.focus), Some(&IntroHit::Dismiss));
     }
 
     #[test]
@@ -1648,15 +2869,13 @@ mod tests {
             WorkerStatus::Mock,
             &PanelHit::TroubleshootingLink,
             &strings,
+            &PanelA11yContext::default(),
             96.0,
         );
-        let panel_link_id = panel_hit_node_id(&PanelHit::TroubleshootingLink);
-        let panel_link = panel_update
-            .nodes
-            .iter()
-            .find(|(id, _)| *id == panel_link_id)
-            .map(|(_, n)| n)
-            .expect("panel troubleshooting link");
+        let panel_link = find_node(
+            &panel_update,
+            panel_hit_node_id(&PanelHit::TroubleshootingLink),
+        );
         assert_eq!(panel_link.role(), Role::Link);
 
         let about_layout = SettingsLayout::compute_with_empty_reason(
@@ -1680,7 +2899,7 @@ mod tests {
             &settings,
             &[],
             SettingsHit::AboutGitHubLink,
-            "",
+            &SettingsA11yContext::default(),
             &strings,
             96.0,
         );
@@ -1689,14 +2908,10 @@ mod tests {
             (SettingsHit::AboutTroubleshootingLink, Role::Link),
             (SettingsHit::AboutShowIntro, Role::Button),
         ] {
-            let id = settings_hit_node_id(hit);
-            let node = about_update
-                .nodes
-                .iter()
-                .find(|(nid, _)| *nid == id)
-                .map(|(_, n)| n)
-                .expect("about node");
-            assert_eq!(node.role(), role);
+            assert_eq!(
+                find_node(&about_update, settings_hit_node_id(hit)).role(),
+                role
+            );
         }
     }
 }

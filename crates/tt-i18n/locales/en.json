@@ -432,5 +432,18 @@
     "TT_SENSOR_ERR_PERMISSION_DENIED": "Sensor access blocked by privacy settings",
     "TT_SENSOR_ERR_DISCONNECTED": "Ambient light sensor disconnected",
     "TT_SENSOR_ERR_INVALID_READING": "Sensor returned an invalid light reading",
-    "TT_SENSOR_ERR_READ_FAILED": "Unable to read ambient light sensor"
+    "TT_SENSOR_ERR_READ_FAILED": "Unable to read ambient light sensor",
+    "TT_MUTE_LABEL": "Mute",
+    "TT_MONITOR_LABEL": "Monitor",
+    "TT_MOVE_UP_LABEL": "Move up",
+    "TT_MOVE_DOWN_LABEL": "Move down",
+    "TT_TIME_RULE_LABEL": "Time rule",
+    "TT_TIME_LABEL": "Time",
+    "TT_SOLAR_TRIGGER_LABEL": "Solar trigger",
+    "TT_ENABLED_LABEL": "Enabled",
+    "TT_HOTKEY_LABEL": "Hotkey",
+    "TT_OVERLAY_TITLE": "Brightness Overlay",
+    "TT_DECREASE_LABEL": "Decrease",
+    "TT_INCREASE_LABEL": "Increase",
+    "TT_RESET_CONFIRM_PROMPT": "Reset all settings to defaults? Activate Confirm reset or Cancel."
 }

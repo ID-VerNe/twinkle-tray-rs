@@ -44,7 +44,9 @@ pub struct Palette {
     pub thumb_shadow: D2D1_COLOR_F,
     pub button_bg: D2D1_COLOR_F,
     pub button_hover: D2D1_COLOR_F,
+    pub button_hover_fg: D2D1_COLOR_F,
     pub button_active_bg: D2D1_COLOR_F,
+    pub button_active_fg: D2D1_COLOR_F,
     pub button_border: D2D1_COLOR_F,
     pub card_bg: D2D1_COLOR_F,
     pub sidebar_bg_solid: D2D1_COLOR_F,
@@ -55,12 +57,17 @@ pub struct Palette {
     pub accent_fill: D2D1_COLOR_F,
     pub accent_hover: D2D1_COLOR_F,
     pub accent_text: D2D1_COLOR_F,
+    pub link_hover_fg: D2D1_COLOR_F,
     pub accent_subtle_bg: D2D1_COLOR_F,
     pub on_accent_fg: D2D1_COLOR_F,
     pub status_ok: D2D1_COLOR_F,
     pub status_warn: D2D1_COLOR_F,
+    pub status_warn_border: D2D1_COLOR_F,
     pub status_err: D2D1_COLOR_F,
+    pub status_err_border: D2D1_COLOR_F,
     pub danger_hover_bg: D2D1_COLOR_F,
+    pub danger_hover_fg: D2D1_COLOR_F,
+    pub hotkey_ring_border: D2D1_COLOR_F,
     pub badge_bg: D2D1_COLOR_F,
     pub tooltip_bg: D2D1_COLOR_F,
     pub toggle_off_bg: D2D1_COLOR_F,
@@ -333,17 +340,18 @@ fn sys_color(index: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX) -> D2D1_COLO
     rgb(r, g, b)
 }
 
-/// Builds an opaque `Palette` mapped directly from Windows `GetSysColor` High Contrast tokens.
-pub fn build_high_contrast_palette() -> Palette {
-    let window = sys_color(COLOR_WINDOW);
-    let window_text = sys_color(COLOR_WINDOWTEXT);
-    let highlight = sys_color(COLOR_HIGHLIGHT);
-    let highlight_text = sys_color(COLOR_HIGHLIGHTTEXT);
-    let btn_face = sys_color(COLOR_BTNFACE);
-    let btn_text = sys_color(COLOR_BTNTEXT);
-    let gray_text = sys_color(COLOR_GRAYTEXT);
-    let hotlight = sys_color(COLOR_HOTLIGHT);
-
+/// Pure builder for a Windows High Contrast `Palette` from explicit system colors.
+#[allow(clippy::too_many_arguments)]
+pub fn build_high_contrast_palette_from_colors(
+    window: D2D1_COLOR_F,
+    window_text: D2D1_COLOR_F,
+    highlight: D2D1_COLOR_F,
+    highlight_text: D2D1_COLOR_F,
+    btn_face: D2D1_COLOR_F,
+    btn_text: D2D1_COLOR_F,
+    gray_text: D2D1_COLOR_F,
+    hotlight: D2D1_COLOR_F,
+) -> Palette {
     let is_dark = relative_luminance(window) < 0.5;
     let muted = if contrast_ratio(gray_text, window) >= 4.5 {
         gray_text
@@ -352,6 +360,19 @@ pub fn build_high_contrast_palette() -> Palette {
     };
     let link = if contrast_ratio(hotlight, window) >= 4.5 {
         hotlight
+    } else {
+        window_text
+    };
+    let link_hover_fg =
+        if contrast_ratio(link, window) >= 4.5 && contrast_ratio(link, btn_face) >= 4.5 {
+            link
+        } else if contrast_ratio(window_text, btn_face) >= 4.5 {
+            window_text
+        } else {
+            btn_text
+        };
+    let hotkey_ring_border = if contrast_ratio(highlight, window) >= 3.0 {
+        highlight
     } else {
         window_text
     };
@@ -373,7 +394,9 @@ pub fn build_high_contrast_palette() -> Palette {
         thumb_shadow: window,
         button_bg: btn_face,
         button_hover: highlight,
+        button_hover_fg: highlight_text,
         button_active_bg: highlight,
+        button_active_fg: highlight_text,
         button_border: btn_text,
         card_bg: window,
         sidebar_bg_solid: window,
@@ -384,18 +407,37 @@ pub fn build_high_contrast_palette() -> Palette {
         accent_fill: highlight,
         accent_hover: highlight,
         accent_text: link,
+        link_hover_fg,
         accent_subtle_bg: btn_face,
         on_accent_fg: highlight_text,
         status_ok: window_text,
         status_warn: link,
+        status_warn_border: link,
         status_err: link,
+        status_err_border: link,
         danger_hover_bg: highlight,
+        danger_hover_fg: highlight_text,
+        hotkey_ring_border,
         badge_bg: btn_face,
         tooltip_bg: window,
         toggle_off_bg: btn_face,
         toggle_off_border: btn_text,
         overlay_bg: window,
     }
+}
+
+/// Builds an opaque `Palette` mapped directly from Windows `GetSysColor` High Contrast tokens.
+pub fn build_high_contrast_palette() -> Palette {
+    build_high_contrast_palette_from_colors(
+        sys_color(COLOR_WINDOW),
+        sys_color(COLOR_WINDOWTEXT),
+        sys_color(COLOR_HIGHLIGHT),
+        sys_color(COLOR_HIGHLIGHTTEXT),
+        sys_color(COLOR_BTNFACE),
+        sys_color(COLOR_BTNTEXT),
+        sys_color(COLOR_GRAYTEXT),
+        sys_color(COLOR_HOTLIGHT),
+    )
 }
 
 pub fn compute_accent_variants(r: u8, g: u8, b: u8) -> AccentVariants {
@@ -442,9 +484,15 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
 
         let accent_fill = accent.light2;
         let accent_subtle_bg = with_alpha(accent_fill, 0.18);
+        let button_active_bg = with_alpha(accent_fill, 0.20);
+        let row_hover_bg = rgba(0xFF, 0xFF, 0xFF, 0.055);
         let subtle_on_win = composite_over(accent_subtle_bg, window_bg_solid);
         let subtle_on_card = composite_over(accent_subtle_bg, card_bg_opaque);
         let subtle_on_sb = composite_over(accent_subtle_bg, sidebar_bg_solid);
+        let active_on_win = composite_over(button_active_bg, window_bg_solid);
+        let active_on_card = composite_over(button_active_bg, card_bg_opaque);
+        let row_hover_on_win = composite_over(row_hover_bg, window_bg_solid);
+        let row_hover_on_card = composite_over(row_hover_bg, card_bg_opaque);
         let accent_text = solve_hsl_lightness_for_contrast(
             h,
             s_vivid,
@@ -457,6 +505,23 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
                 subtle_on_win,
                 subtle_on_card,
                 subtle_on_sb,
+                active_on_win,
+                active_on_card,
+            ],
+            4.5,
+            false,
+        );
+        let link_hover_fg = solve_hsl_lightness_for_contrast(
+            h,
+            s_vivid,
+            0.78,
+            true,
+            &[
+                window_bg_solid,
+                card_bg_opaque,
+                sidebar_bg_solid,
+                row_hover_on_win,
+                row_hover_on_card,
             ],
             4.5,
             false,
@@ -471,6 +536,8 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
             true,
         );
         let on_accent_fg = best_on_accent_fg(accent_fill);
+        let status_warn = rgb(0xFC, 0xE1, 0x00);
+        let status_err = rgb(0xFF, 0x99, 0xA4);
 
         Palette {
             is_dark: true,
@@ -489,23 +556,30 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
             thumb_shadow: rgba(0x00, 0x00, 0x00, 0.60),
             button_bg: rgba(0x8A, 0x8A, 0x8A, 0.17),
             button_hover: rgba(0xFF, 0xFF, 0xFF, 0.09),
-            button_active_bg: with_alpha(accent_fill, 0.20),
+            button_hover_fg: rgb(0xFF, 0xFF, 0xFF),
+            button_active_bg,
+            button_active_fg: accent_text,
             button_border: rgba(0xFF, 0xFF, 0xFF, 0.45),
             card_bg,
             sidebar_bg_solid,
             sidebar_bg_backdrop: rgba(0x00, 0x00, 0x00, 0.20),
-            row_hover_bg: rgba(0xFF, 0xFF, 0xFF, 0.055),
+            row_hover_bg,
             pill_bg: rgba(0xFF, 0xFF, 0xFF, 0.06),
             pill_border: rgba(0xFF, 0xFF, 0xFF, 0.45),
             accent_fill,
             accent_hover,
             accent_text,
+            link_hover_fg,
             accent_subtle_bg,
             on_accent_fg,
             status_ok: rgb(0x6C, 0xCB, 0x5F),
-            status_warn: rgb(0xFC, 0xE1, 0x00),
-            status_err: rgb(0xFF, 0x99, 0xA4),
+            status_warn,
+            status_warn_border: status_warn,
+            status_err,
+            status_err_border: status_err,
             danger_hover_bg: rgba(0xC4, 0x2B, 0x1C, 0.35),
+            danger_hover_fg: status_err,
+            hotkey_ring_border: accent_fill,
             badge_bg: rgba(0xFF, 0xFF, 0xFF, 0.09),
             tooltip_bg: rgba(0x2B, 0x2B, 0x2B, 0.96),
             toggle_off_bg: rgba(0xFF, 0xFF, 0xFF, 0.06),
@@ -520,9 +594,15 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
 
         let accent_fill = accent.dark1;
         let accent_subtle_bg = with_alpha(accent_fill, 0.14);
+        let button_active_bg = with_alpha(accent_fill, 0.15);
+        let row_hover_bg = rgba(0x00, 0x00, 0x00, 0.045);
         let subtle_on_win = composite_over(accent_subtle_bg, window_bg_solid);
         let subtle_on_card = composite_over(accent_subtle_bg, card_bg_opaque);
         let subtle_on_sb = composite_over(accent_subtle_bg, sidebar_bg_solid);
+        let active_on_win = composite_over(button_active_bg, window_bg_solid);
+        let active_on_card = composite_over(button_active_bg, card_bg_opaque);
+        let row_hover_on_win = composite_over(row_hover_bg, window_bg_solid);
+        let row_hover_on_card = composite_over(row_hover_bg, card_bg_opaque);
         let accent_text = solve_hsl_lightness_for_contrast(
             h,
             s_vivid,
@@ -535,6 +615,23 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
                 subtle_on_win,
                 subtle_on_card,
                 subtle_on_sb,
+                active_on_win,
+                active_on_card,
+            ],
+            4.5,
+            false,
+        );
+        let link_hover_fg = solve_hsl_lightness_for_contrast(
+            h,
+            s_vivid,
+            0.30,
+            false,
+            &[
+                window_bg_solid,
+                card_bg_opaque,
+                sidebar_bg_solid,
+                row_hover_on_win,
+                row_hover_on_card,
             ],
             4.5,
             false,
@@ -549,6 +646,9 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
             true,
         );
         let on_accent_fg = best_on_accent_fg(accent_fill);
+        let status_warn = rgb(0x8A, 0x4F, 0x00);
+        let status_err = rgb(0xC4, 0x2B, 0x1C);
+        let danger_hover_fg = rgb(0x9A, 0x1B, 0x10);
 
         Palette {
             is_dark: false,
@@ -567,23 +667,30 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
             thumb_shadow: rgba(0x00, 0x00, 0x00, 0.35),
             button_bg: rgba(0xFF, 0xFF, 0xFF, 0.77),
             button_hover: rgba(0x00, 0x00, 0x00, 0.06),
-            button_active_bg: with_alpha(accent_fill, 0.15),
+            button_hover_fg: rgb(0x1A, 0x1A, 0x1A),
+            button_active_bg,
+            button_active_fg: accent_text,
             button_border: rgba(0x00, 0x00, 0x00, 0.48),
             card_bg,
             sidebar_bg_solid,
             sidebar_bg_backdrop: rgba(0x00, 0x00, 0x00, 0.045),
-            row_hover_bg: rgba(0x00, 0x00, 0x00, 0.045),
+            row_hover_bg,
             pill_bg: rgba(0xFF, 0xFF, 0xFF, 0.72),
             pill_border: rgba(0x00, 0x00, 0x00, 0.48),
             accent_fill,
             accent_hover,
             accent_text,
+            link_hover_fg,
             accent_subtle_bg,
             on_accent_fg,
             status_ok: rgb(0x0F, 0x7B, 0x0F),
-            status_warn: rgb(0x8A, 0x4F, 0x00),
-            status_err: rgb(0xC4, 0x2B, 0x1C),
+            status_warn,
+            status_warn_border: status_warn,
+            status_err,
+            status_err_border: status_err,
             danger_hover_bg: rgba(0xC4, 0x2B, 0x1C, 0.16),
+            danger_hover_fg,
+            hotkey_ring_border: accent_fill,
             badge_bg: rgba(0x00, 0x00, 0x00, 0.06),
             tooltip_bg: rgba(0xFF, 0xFF, 0xFF, 0.96),
             toggle_off_bg: rgba(0x00, 0x00, 0x00, 0.04),
@@ -902,6 +1009,185 @@ mod tests {
                     "track_bg failed is_dark={is_dark}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn extended_interactive_tokens_meet_wcag_aa_across_accents_in_dark_and_light() {
+        let accents = [
+            (0x00, 0x78, 0xD7), // Windows Blue
+            (0x00, 0xCC, 0x6A), // Mint Green
+            (0xFF, 0xB9, 0x00), // Gold
+            (0xE7, 0x48, 0x56), // Red
+            (0x88, 0x17, 0x98), // Purple
+            (0xFF, 0xFF, 0x00), // Extreme Yellow
+            (0x10, 0x10, 0x10), // Extreme Dark
+            (0xF0, 0xF0, 0xF0), // Extreme Light
+        ];
+
+        for is_dark in [false, true] {
+            for accent in accents {
+                let p = build_palette(is_dark, accent);
+                let card_opaque = composite_over(p.card_bg, p.window_bg_solid);
+                let surfaces = [p.window_bg_solid, card_opaque, p.sidebar_bg_solid];
+
+                for bg in surfaces {
+                    let hover_bg = composite_over(p.button_hover, bg);
+                    let active_bg = composite_over(p.button_active_bg, bg);
+                    let danger_bg = composite_over(p.danger_hover_bg, bg);
+                    let row_hover = composite_over(p.row_hover_bg, bg);
+
+                    assert!(
+                        contrast_ratio(p.button_hover_fg, hover_bg) >= 4.5,
+                        "button_hover_fg failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                        contrast_ratio(p.button_hover_fg, hover_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.button_active_fg, active_bg) >= 4.5,
+                        "button_active_fg failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                        contrast_ratio(p.button_active_fg, active_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.danger_hover_fg, danger_bg) >= 4.5,
+                        "danger_hover_fg failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                        contrast_ratio(p.danger_hover_fg, danger_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.link_hover_fg, bg) >= 4.5,
+                        "link_hover_fg on surface failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                        contrast_ratio(p.link_hover_fg, bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.link_hover_fg, row_hover) >= 4.5,
+                        "link_hover_fg on row_hover failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                        contrast_ratio(p.link_hover_fg, row_hover)
+                    );
+                    assert!(
+                        contrast_ratio(p.status_warn_border, bg) >= 3.0,
+                        "status_warn_border failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                        contrast_ratio(p.status_warn_border, bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.status_err_border, bg) >= 3.0,
+                        "status_err_border failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                        contrast_ratio(p.status_err_border, bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.hotkey_ring_border, bg) >= 3.0,
+                        "hotkey_ring_border failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                        contrast_ratio(p.hotkey_ring_border, bg)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_four_windows_high_contrast_themes_meet_wcag_aa() {
+        // (name, window, window_text, highlight, highlight_text, btn_face, btn_text, gray_text, hotlight)
+        let themes = [
+            (
+                "High Contrast Black",
+                rgb(0x00, 0x00, 0x00),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x1A, 0xEB, 0xFF),
+                rgb(0x00, 0x00, 0x00),
+                rgb(0x00, 0x00, 0x00),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x3F, 0xF2, 0x3F),
+                rgb(0xFF, 0xFF, 0x00),
+            ),
+            (
+                "High Contrast White",
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x00, 0x00, 0x00),
+                rgb(0x37, 0x00, 0x6E),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x00, 0x00, 0x00),
+                rgb(0x60, 0x00, 0x00),
+                rgb(0x00, 0x00, 0x9F),
+            ),
+            (
+                "Win11 Aquatic",
+                rgb(0x20, 0x20, 0x20),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x8E, 0xE3, 0xF0),
+                rgb(0x26, 0x3B, 0x50),
+                rgb(0x20, 0x20, 0x20),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0xA6, 0xA6, 0xA6),
+                rgb(0x75, 0xE9, 0xFC),
+            ),
+            (
+                "Win11 Desert",
+                rgb(0xFF, 0xFA, 0xEF),
+                rgb(0x3D, 0x3D, 0x3D),
+                rgb(0x90, 0x39, 0x09),
+                rgb(0xFF, 0xF5, 0xE3),
+                rgb(0xFF, 0xFA, 0xEF),
+                rgb(0x20, 0x20, 0x20),
+                rgb(0x67, 0x67, 0x67),
+                rgb(0x1C, 0x5E, 0x75),
+            ),
+        ];
+
+        for (name, win, win_txt, hi, hi_txt, btn_f, btn_t, gray, hot) in themes {
+            let p = build_high_contrast_palette_from_colors(
+                win, win_txt, hi, hi_txt, btn_f, btn_t, gray, hot,
+            );
+            assert!(p.is_high_contrast, "{name}: must set is_high_contrast");
+            // Core text contrast >= 4.5:1
+            assert!(
+                contrast_ratio(p.text_primary, p.window_bg_solid) >= 4.5,
+                "{name}: text_primary"
+            );
+            assert!(
+                contrast_ratio(p.text_secondary, p.window_bg_solid) >= 4.5,
+                "{name}: text_secondary"
+            );
+            assert!(
+                contrast_ratio(p.text_muted, p.window_bg_solid) >= 4.5,
+                "{name}: text_muted"
+            );
+            assert!(
+                contrast_ratio(p.accent_text, p.window_bg_solid) >= 4.5,
+                "{name}: accent_text"
+            );
+            // Hover/active/danger highlight inversions >= 4.5:1
+            assert!(
+                contrast_ratio(p.button_hover_fg, p.button_hover) >= 4.5,
+                "{name}: button_hover_fg on button_hover"
+            );
+            assert!(
+                contrast_ratio(p.button_active_fg, p.button_active_bg) >= 4.5,
+                "{name}: button_active_fg on button_active_bg"
+            );
+            assert!(
+                contrast_ratio(p.danger_hover_fg, p.danger_hover_bg) >= 4.5,
+                "{name}: danger_hover_fg on danger_hover_bg"
+            );
+            assert!(
+                contrast_ratio(p.on_accent_fg, p.accent_fill) >= 4.5,
+                "{name}: on_accent_fg on accent_fill"
+            );
+            assert!(
+                contrast_ratio(p.link_hover_fg, p.row_hover_bg) >= 4.5,
+                "{name}: link_hover_fg on row_hover_bg"
+            );
+            // Non-text borders >= 3.0:1
+            assert!(
+                contrast_ratio(p.status_warn_border, p.window_bg_solid) >= 3.0,
+                "{name}: status_warn_border"
+            );
+            assert!(
+                contrast_ratio(p.status_err_border, p.window_bg_solid) >= 3.0,
+                "{name}: status_err_border"
+            );
+            assert!(
+                contrast_ratio(p.hotkey_ring_border, p.window_bg_solid) >= 3.0,
+                "{name}: hotkey_ring_border"
+            );
         }
     }
 }

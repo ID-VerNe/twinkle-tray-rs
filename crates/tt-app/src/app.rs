@@ -64,9 +64,10 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, MonitorFromWindow, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    MonitorFromPoint, MonitorFromWindow, ScreenToClient, ValidateRect, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -105,9 +106,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::a11y_tree::{
-    build_intro_tree_update, build_overlay_tree_update, build_panel_tree_update,
-    build_settings_tree_update, settings_tab_selected_fixup, A11yActionQueue, A11yWindowKind,
-    DeferredActivationHandler, INTRO_ROOT_ID, OVERLAY_ROOT_ID, PANEL_ROOT_ID, SETTINGS_ROOT_ID,
+    bcp47_language_tag, build_intro_tree_update, build_overlay_tree_update,
+    build_panel_tree_update, build_settings_tree_update, settings_tab_selected_fixup,
+    stepper_plus_for_minus, A11yActionQueue, A11yDirtyFlags, A11yWindowKind,
+    DeferredActivationHandler, OverlayA11yContext, PanelA11yContext, SettingsA11yContext,
+    HOTKEY_CYCLE_PROFILES, INTRO_ROOT_ID, OVERLAY_ROOT_ID, PANEL_ROOT_ID, SETTINGS_ROOT_ID,
 };
 
 use crate::ipc::{
@@ -125,8 +128,8 @@ use crate::renderer::{
     IntroHit, IntroLayout, IntroRenderState, PanelBanner, PanelHit, PanelLayout, PanelLayoutCache,
     PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsLayout,
     SettingsLayoutCache, SettingsRenderState, SettingsTab, SliderKind, UpdateViewState,
-    GITHUB_REPO_URL, MIN_SETTINGS_HEIGHT_DIP, MIN_SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP,
-    SETTINGS_WIDTH_DIP, TROUBLESHOOTING_GUIDE_URL,
+    GITHUB_REPO_URL, MIN_SETTINGS_HEIGHT_DIP, MIN_SETTINGS_WIDTH_DIP, MIN_TARGET_SIZE_DIP,
+    SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP, TROUBLESHOOTING_GUIDE_URL,
 };
 use crate::theme::{
     apply_dwm_styling, build_high_contrast_palette, build_palette, is_high_contrast_active,
@@ -363,6 +366,7 @@ fn should_show_intro_on_startup(settings: &AppSettings, opts: &LaunchOptions) ->
 enum DeferredAction {
     ShowPanel { activate: bool },
     ResizePanelIfVisible,
+    ResizeIntroIfVisible,
     HidePanel,
     ShowOverlay,
     HideOverlay,
@@ -574,6 +578,7 @@ struct AppState {
 
     settings_tab: SettingsTab,
     settings_scroll_y: f32,
+    settings_sidebar_scroll_y: f32,
     settings_hover: SettingsHit,
     settings_focus: SettingsHit,
     settings_tracking_mouse: bool,
@@ -589,6 +594,7 @@ struct AppState {
     a11y_settings_map: HashMap<NodeId, SettingsHit>,
     a11y_intro_map: HashMap<NodeId, IntroHit>,
     a11y_action_queue: Option<A11yActionQueue>,
+    a11y_dirty: A11yDirtyFlags,
     self_mem: MemoryStats,
     worker_mem: Option<MemoryStats>,
     current_lux: Option<f64>,
@@ -1006,6 +1012,21 @@ impl AppState {
         let scale_changed = (next_scale - self.text_scale).abs() > 0.001;
         if scale_changed {
             self.text_scale = next_scale;
+        }
+        let mut locale_changed = false;
+        if self.settings.language.eq_ignore_ascii_case("system") {
+            let next_catalog = Catalog::load_for_setting(&self.settings.language);
+            let next_rtl = next_catalog.is_rtl();
+            if next_catalog.code() != self.catalog.code() || next_rtl != self.is_rtl {
+                self.catalog = next_catalog;
+                self.is_rtl = next_rtl;
+                self.panel_strings = build_panel_strings(&self.catalog);
+                self.tray_labels = build_tray_labels(&self.catalog);
+                self.rename_dialog_strings = build_rename_dialog_strings(&self.catalog);
+                locale_changed = true;
+            }
+        }
+        if scale_changed || locale_changed {
             if let Some(res) = self.res.as_mut() {
                 let _ = res.rebuild_text_formats(self.text_scale, self.catalog.code(), self.is_rtl);
             }
@@ -1013,8 +1034,9 @@ impl AppState {
             self.settings_layout_cache.invalidate();
         }
         let mut acts = self.refresh_palette();
-        if scale_changed {
+        if scale_changed || locale_changed {
             acts.push(DeferredAction::ResizePanelIfVisible);
+            acts.push(DeferredAction::ResizeIntroIfVisible);
         }
         acts.push(DeferredAction::RenderPanel);
         acts.push(DeferredAction::RenderSettings);
@@ -1028,6 +1050,7 @@ impl AppState {
         self.save_settings();
         vec![
             DeferredAction::ResizePanelIfVisible,
+            DeferredAction::ResizeIntroIfVisible,
             DeferredAction::RenderPanel,
             DeferredAction::RenderSettings,
             DeferredAction::RenderIntro,
@@ -1297,22 +1320,24 @@ impl AppState {
             self.settings.hotkeys.len() + usize::from(self.pending_hotkey_draft().is_some());
         let monitors_empty_reason =
             classify_monitors_tab_empty_state(&self.monitors, &self.settings);
-        self.settings_layout_cache.get_or_compute_with_empty_reason(
-            w,
-            h,
-            self.settings_tab,
-            self.monitors.len(),
-            monitors_empty_reason,
-            self.settings.adjustment_times.len(),
-            hotkey_count,
-            &conflicts,
-            self.settings_scroll_y,
-            self.reset_confirm_pending,
-            has_warning,
-            self.text_scale,
-            self.is_rtl,
-            self.language_dropdown_open,
-        )
+        self.settings_layout_cache
+            .get_or_compute_with_sidebar_scroll(
+                w,
+                h,
+                self.settings_tab,
+                self.monitors.len(),
+                monitors_empty_reason,
+                self.settings.adjustment_times.len(),
+                hotkey_count,
+                &conflicts,
+                self.settings_scroll_y,
+                self.settings_sidebar_scroll_y,
+                self.reset_confirm_pending,
+                has_warning,
+                self.text_scale,
+                self.is_rtl,
+                self.language_dropdown_open,
+            )
     }
 
     fn save_settings(&mut self) {
@@ -1411,7 +1436,34 @@ impl AppState {
         }
     }
 
+    fn schedule_a11y_sync(&mut self, kind: A11yWindowKind) {
+        let target_hwnd = match kind {
+            A11yWindowKind::Panel => self.panel_hwnd,
+            A11yWindowKind::Settings => self.settings_hwnd,
+            A11yWindowKind::Overlay => self.overlay_hwnd,
+            A11yWindowKind::Intro => self.intro_hwnd,
+        };
+        if !should_sync_a11y(unsafe { IsWindowVisible(target_hwnd).as_bool() }) {
+            return;
+        }
+        if self.a11y_dirty.mark_dirty(kind) && (self.panel_hwnd.0 as isize) != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    self.panel_hwnd,
+                    WM_APP_A11Y_REFRESH,
+                    kind.to_wparam(),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     fn render_panel(&mut self) {
+        self.paint_panel();
+        self.schedule_a11y_sync(A11yWindowKind::Panel);
+    }
+
+    fn paint_panel(&mut self) {
         if !unsafe { IsWindowVisible(self.panel_hwnd).as_bool() } {
             return;
         }
@@ -1471,6 +1523,11 @@ impl AppState {
     }
 
     fn render_overlay(&mut self) {
+        self.paint_overlay();
+        self.schedule_a11y_sync(A11yWindowKind::Overlay);
+    }
+
+    fn paint_overlay(&mut self) {
         if !unsafe { IsWindowVisible(self.overlay_hwnd).as_bool() } {
             return;
         }
@@ -1518,6 +1575,11 @@ impl AppState {
     }
 
     fn render_settings(&mut self) {
+        self.paint_settings();
+        self.schedule_a11y_sync(A11yWindowKind::Settings);
+    }
+
+    fn paint_settings(&mut self) {
         if !unsafe { IsWindowVisible(self.settings_hwnd).as_bool() } {
             return;
         }
@@ -1533,22 +1595,25 @@ impl AppState {
         let capturing_hotkey = self.hotkey_capture_row_index();
         let monitors_empty_reason =
             classify_monitors_tab_empty_state(&self.monitors, &self.settings);
-        let layout = self.settings_layout_cache.get_or_compute_with_empty_reason(
-            sw,
-            sh,
-            self.settings_tab,
-            self.monitors.len(),
-            monitors_empty_reason,
-            self.settings.adjustment_times.len(),
-            hotkey_count,
-            &conflicts,
-            self.settings_scroll_y,
-            self.reset_confirm_pending,
-            has_warning,
-            self.text_scale,
-            self.is_rtl,
-            self.language_dropdown_open,
-        );
+        let layout = self
+            .settings_layout_cache
+            .get_or_compute_with_sidebar_scroll(
+                sw,
+                sh,
+                self.settings_tab,
+                self.monitors.len(),
+                monitors_empty_reason,
+                self.settings.adjustment_times.len(),
+                hotkey_count,
+                &conflicts,
+                self.settings_scroll_y,
+                self.settings_sidebar_scroll_y,
+                self.reset_confirm_pending,
+                has_warning,
+                self.text_scale,
+                self.is_rtl,
+                self.language_dropdown_open,
+            );
         let Some(res) = self.res.as_ref() else {
             return;
         };
@@ -2304,28 +2369,32 @@ impl AppState {
             let conflicts = self.hotkey_conflict_flags();
             let monitors_empty_reason =
                 classify_monitors_tab_empty_state(&self.monitors, &self.settings);
-            let layout = self.settings_layout_cache.get_or_compute_with_empty_reason(
-                sw,
-                sh,
-                self.settings_tab,
-                self.monitors.len(),
-                monitors_empty_reason,
-                self.settings.adjustment_times.len(),
-                self.settings.hotkeys.len(),
-                &conflicts,
-                self.settings_scroll_y,
-                self.reset_confirm_pending,
-                has_warning,
-                self.text_scale,
-                self.is_rtl,
-                self.language_dropdown_open,
-            );
+            let layout = self
+                .settings_layout_cache
+                .get_or_compute_with_sidebar_scroll(
+                    sw,
+                    sh,
+                    self.settings_tab,
+                    self.monitors.len(),
+                    monitors_empty_reason,
+                    self.settings.adjustment_times.len(),
+                    self.settings.hotkeys.len(),
+                    &conflicts,
+                    self.settings_scroll_y,
+                    self.settings_sidebar_scroll_y,
+                    self.reset_confirm_pending,
+                    has_warning,
+                    self.text_scale,
+                    self.is_rtl,
+                    self.language_dropdown_open,
+                );
             clamp_settings_focus(current, layout, &self.settings)
         };
         self.settings_focus = next;
     }
 
     fn sync_panel_a11y(&mut self) -> Option<A11yQueuedEvents> {
+        self.a11y_dirty.take_dirty(A11yWindowKind::Panel);
         if !should_sync_a11y(unsafe { IsWindowVisible(self.panel_hwnd).as_bool() }) {
             return None;
         }
@@ -2343,6 +2412,7 @@ impl AppState {
         let worker_status = self.worker_status;
         let focused = &self.panel_focus;
         let strings = &self.panel_strings;
+        let language_tag = self.catalog.code();
         let a11y_panel_map = &mut self.a11y_panel_map;
         self.a11y_panel.as_mut().and_then(|adapter| {
             adapter.update_if_active(|| {
@@ -2360,6 +2430,10 @@ impl AppState {
                     panel_scroll_y,
                     is_rtl,
                 );
+                let ctx = PanelA11yContext {
+                    banner: panel_banner,
+                    language_tag,
+                };
                 let (update, map) = build_panel_tree_update(
                     layout,
                     monitors,
@@ -2367,6 +2441,7 @@ impl AppState {
                     worker_status,
                     focused,
                     strings,
+                    &ctx,
                     dpi,
                 );
                 *a11y_panel_map = map;
@@ -2376,6 +2451,7 @@ impl AppState {
     }
 
     fn sync_settings_a11y(&mut self) -> Option<A11yQueuedEvents> {
+        self.a11y_dirty.take_dirty(A11yWindowKind::Settings);
         if !should_sync_a11y(unsafe { IsWindowVisible(self.settings_hwnd).as_bool() }) {
             return None;
         }
@@ -2387,6 +2463,7 @@ impl AppState {
         let hotkey_capture = self.hotkey_capture.as_ref();
         let hotkey_statuses = &self.hotkey_statuses;
         let settings_scroll_y = self.settings_scroll_y;
+        let settings_sidebar_scroll_y = self.settings_sidebar_scroll_y;
         let reset_confirm_pending = self.reset_confirm_pending;
         let settings_save_warning = self.settings_save_warning.as_deref();
         let settings_load_warning = self.settings_load_warning.as_deref();
@@ -2433,7 +2510,7 @@ impl AppState {
                 }
                 let hotkey_count = settings.hotkeys.len() + usize::from(has_pending_draft);
                 let monitors_empty_reason = classify_monitors_tab_empty_state(monitors, settings);
-                let layout = settings_layout_cache.get_or_compute_with_empty_reason(
+                let layout = settings_layout_cache.get_or_compute_with_sidebar_scroll(
                     sw,
                     sh,
                     active_tab,
@@ -2443,6 +2520,7 @@ impl AppState {
                     hotkey_count,
                     &conflicts,
                     settings_scroll_y,
+                    settings_sidebar_scroll_y,
                     reset_confirm_pending,
                     has_warning,
                     text_scale,
@@ -2456,14 +2534,19 @@ impl AppState {
                     catalog,
                     strings,
                 );
+                let (u_btn, u_enabled) = update_button_state_for(update_status, catalog, strings);
+                let ctx = SettingsA11yContext {
+                    live_status_text: &live_status,
+                    update_button_label: &u_btn,
+                    update_action_enabled: u_enabled,
+                    capturing_hotkey: capturing,
+                    hotkey_statuses,
+                    reset_confirm_pending,
+                    language_dropdown_open,
+                    language_tag: catalog.code(),
+                };
                 let (mut update, map) = build_settings_tree_update(
-                    layout,
-                    settings,
-                    monitors,
-                    focused,
-                    &live_status,
-                    strings,
-                    dpi,
+                    layout, settings, monitors, focused, &ctx, strings, dpi,
                 );
                 settings_tab_selected_fixup(&mut update, active_tab);
                 *a11y_settings_map = map;
@@ -2473,6 +2556,7 @@ impl AppState {
     }
 
     fn sync_overlay_a11y(&mut self) -> Option<A11yQueuedEvents> {
+        self.a11y_dirty.take_dirty(A11yWindowKind::Overlay);
         if !should_sync_a11y(unsafe { IsWindowVisible(self.overlay_hwnd).as_bool() }) {
             return None;
         }
@@ -2481,6 +2565,8 @@ impl AppState {
         let settings = &self.settings;
         let lid_closed = self.lid_closed;
         let text_scale = self.text_scale;
+        let strings = &self.panel_strings;
+        let language_tag = self.catalog.code();
         self.a11y_overlay.as_mut().and_then(|adapter| {
             adapter.update_if_active(|| {
                 let visible: Vec<MonitorInfo> =
@@ -2491,7 +2577,11 @@ impl AppState {
                 let dpi = window_dpi(overlay_hwnd);
                 let classic = settings.overlay_style == OverlayStyle::Classic;
                 let (width, height) = overlay_dimensions(visible.len(), classic, text_scale);
-                build_overlay_tree_update(&visible, settings, width, height, dpi)
+                let ctx = OverlayA11yContext {
+                    strings,
+                    language_tag,
+                };
+                build_overlay_tree_update(&visible, settings, &ctx, width, height, dpi)
             })
         })
     }
@@ -2641,6 +2731,7 @@ impl AppState {
                             self.panel_focus = hit;
                             self.keyboard_focus_visible = true;
                             self.panel_tooltip_dismissed_for = None;
+                            self.scroll_panel_focus_into_view();
                             acts.push(DeferredAction::RenderPanel);
                         }
                         Action::Click => {
@@ -2690,6 +2781,24 @@ impl AppState {
                         Action::Click => {
                             self.settings_focus = hit;
                             acts.extend(activate_settings_hit(self, hit));
+                        }
+                        Action::Increment => {
+                            if let Some(plus_hit) = stepper_plus_for_minus(hit) {
+                                self.settings_focus = hit;
+                                acts.extend(activate_settings_hit(self, plus_hit));
+                            }
+                        }
+                        Action::Decrement => {
+                            if stepper_plus_for_minus(hit).is_some() {
+                                self.settings_focus = hit;
+                                acts.extend(activate_settings_hit(self, hit));
+                            }
+                        }
+                        Action::SetValue => {
+                            if let Some(ActionData::NumericValue(v)) = ev.request.data {
+                                self.settings_focus = hit;
+                                acts.extend(apply_settings_spinbutton_value(self, hit, v));
+                            }
                         }
                         _ => {}
                     }
@@ -2778,6 +2887,11 @@ impl AppState {
     }
 
     fn render_intro(&mut self) {
+        self.paint_intro();
+        self.schedule_a11y_sync(A11yWindowKind::Intro);
+    }
+
+    fn paint_intro(&mut self) {
         if !unsafe { IsWindowVisible(self.intro_hwnd).as_bool() } {
             return;
         }
@@ -2811,6 +2925,7 @@ impl AppState {
     }
 
     fn sync_intro_a11y(&mut self) -> Option<A11yQueuedEvents> {
+        self.a11y_dirty.take_dirty(A11yWindowKind::Intro);
         if !should_sync_a11y(unsafe { IsWindowVisible(self.intro_hwnd).as_bool() }) {
             return None;
         }
@@ -2818,6 +2933,7 @@ impl AppState {
         let text_scale = self.text_scale;
         let is_rtl = self.is_rtl;
         let strings = &self.panel_strings;
+        let language_tag = self.catalog.code();
         let focused = self.intro_focus;
         let a11y_intro_map = &mut self.a11y_intro_map;
         self.a11y_intro.as_mut().and_then(|adapter| {
@@ -2825,7 +2941,8 @@ impl AppState {
                 let dpi = window_dpi(intro_hwnd);
                 let (w, h) = intro_client_dip_for_hwnd(intro_hwnd, text_scale);
                 let layout = IntroLayout::compute(w, h, text_scale, is_rtl);
-                let (update, map) = build_intro_tree_update(&layout, strings, focused, dpi);
+                let (update, map) =
+                    build_intro_tree_update(&layout, strings, focused, language_tag, dpi);
                 *a11y_intro_map = map;
                 update
             })
@@ -2852,42 +2969,81 @@ impl AppState {
         }
     }
 
+    fn scroll_panel_focus_into_view(&mut self) {
+        if self.panel_focus == PanelHit::None || self.panel_focus.is_footer_button() {
+            return;
+        }
+        let focused = self.panel_focus.clone();
+        let (viewport, max_scroll, target_rect) = {
+            let (layout, _) = self.panel_layout_cached();
+            let target_rect = layout
+                .focus_order()
+                .into_iter()
+                .find(|(h, _)| *h == focused)
+                .map(|(_, r)| r);
+            (layout.viewport, layout.max_scroll, target_rect)
+        };
+        if let Some(r) = target_rect {
+            self.panel_scroll_y =
+                compute_scroll_for_rect(r, viewport, self.panel_scroll_y, max_scroll);
+        }
+    }
+
     fn scroll_settings_focus_into_view(&mut self) {
-        if !is_scrollable_settings_hit(self.settings_tab, self.settings_focus) {
+        let is_tab = matches!(self.settings_focus, SettingsHit::Tab(_));
+        if !is_tab && !is_scrollable_settings_hit(self.settings_tab, self.settings_focus) {
             return;
         }
         let (sw, sh) = self.settings_client_dip();
         let has_warning = self.active_settings_warning().is_some();
         let conflicts = self.hotkey_conflict_flags();
-        let (viewport, max_scroll, target_rect) = {
+        let (viewport, max_scroll, sidebar_viewport, sidebar_max_scroll, target_rect) = {
             let monitors_empty_reason =
                 classify_monitors_tab_empty_state(&self.monitors, &self.settings);
-            let layout = self.settings_layout_cache.get_or_compute_with_empty_reason(
-                sw,
-                sh,
-                self.settings_tab,
-                self.monitors.len(),
-                monitors_empty_reason,
-                self.settings.adjustment_times.len(),
-                self.settings.hotkeys.len(),
-                &conflicts,
-                self.settings_scroll_y,
-                self.reset_confirm_pending,
-                has_warning,
-                self.text_scale,
-                self.is_rtl,
-                self.language_dropdown_open,
-            );
+            let layout = self
+                .settings_layout_cache
+                .get_or_compute_with_sidebar_scroll(
+                    sw,
+                    sh,
+                    self.settings_tab,
+                    self.monitors.len(),
+                    monitors_empty_reason,
+                    self.settings.adjustment_times.len(),
+                    self.settings.hotkeys.len(),
+                    &conflicts,
+                    self.settings_scroll_y,
+                    self.settings_sidebar_scroll_y,
+                    self.reset_confirm_pending,
+                    has_warning,
+                    self.text_scale,
+                    self.is_rtl,
+                    self.language_dropdown_open,
+                );
             let target_rect = layout
                 .focus_order(&self.settings)
                 .into_iter()
                 .find(|(h, _)| *h == self.settings_focus)
                 .map(|(_, r)| r);
-            (layout.viewport, layout.max_scroll, target_rect)
+            (
+                layout.viewport,
+                layout.max_scroll,
+                layout.sidebar_viewport,
+                layout.sidebar_max_scroll,
+                target_rect,
+            )
         };
         if let Some(r) = target_rect {
-            self.settings_scroll_y =
-                compute_scroll_for_rect(r, viewport, self.settings_scroll_y, max_scroll);
+            if is_tab {
+                self.settings_sidebar_scroll_y = compute_scroll_for_rect(
+                    r,
+                    sidebar_viewport,
+                    self.settings_sidebar_scroll_y,
+                    sidebar_max_scroll,
+                );
+            } else {
+                self.settings_scroll_y =
+                    compute_scroll_for_rect(r, viewport, self.settings_scroll_y, max_scroll);
+            }
         }
     }
 
@@ -4170,6 +4326,25 @@ const UI_I18N_KEYS: &[&str] = &[
     "SETTINGS_MONITORS_ENTER_NAME",
     "GENERIC_OK",
     "GENERIC_CLEAR",
+    "TT_MUTE_LABEL",
+    "TT_MONITOR_LABEL",
+    "TT_MOVE_UP_LABEL",
+    "TT_MOVE_DOWN_LABEL",
+    "SETTINGS_FEATURES_ADD_VCP",
+    "TT_TIME_RULE_LABEL",
+    "TT_TIME_LABEL",
+    "TT_SOLAR_TRIGGER_LABEL",
+    "SETTINGS_TIME_REMOVE",
+    "TT_ENABLED_LABEL",
+    "TT_HOTKEY_LABEL",
+    "SETTINGS_HOTKEY_ACTION",
+    "SETTINGS_HOTKEY_TARGET",
+    "SETTINGS_HOTKEY_VALUE",
+    "SETTINGS_HOTKEYS_REMOVE",
+    "TT_OVERLAY_TITLE",
+    "TT_DECREASE_LABEL",
+    "TT_INCREASE_LABEL",
+    "TT_RESET_CONFIRM_PROMPT",
 ];
 
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
@@ -4410,6 +4585,28 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
             "TT_SENSOR_ERR_READ_FAILED",
             "Unable to read ambient light sensor",
         ),
+        mute_label: pick("TT_MUTE_LABEL", "Mute"),
+        monitor_fallback_label: pick("TT_MONITOR_LABEL", "Monitor"),
+        move_up_label: pick("TT_MOVE_UP_LABEL", "Move up"),
+        move_down_label: pick("TT_MOVE_DOWN_LABEL", "Move down"),
+        vcp_code_label: pick("SETTINGS_FEATURES_ADD_VCP", "VCP Code"),
+        time_rule_label: pick("TT_TIME_RULE_LABEL", "Time rule"),
+        time_label: pick("TT_TIME_LABEL", "Time"),
+        solar_trigger_label: pick("TT_SOLAR_TRIGGER_LABEL", "Solar trigger"),
+        remove_time_label: pick("SETTINGS_TIME_REMOVE", "Remove time"),
+        enabled_label: pick("TT_ENABLED_LABEL", "Enabled"),
+        hotkey_label: pick("TT_HOTKEY_LABEL", "Hotkey"),
+        hotkey_action_label: pick("SETTINGS_HOTKEY_ACTION", "Action"),
+        hotkey_target_label: pick("SETTINGS_HOTKEY_TARGET", "Action Target"),
+        hotkey_preset_label: pick("SETTINGS_HOTKEY_VALUE", "Value"),
+        hotkey_remove_label: pick("SETTINGS_HOTKEYS_REMOVE", "Remove hotkey"),
+        overlay_title: pick("TT_OVERLAY_TITLE", "Brightness Overlay"),
+        decrease_label: pick("TT_DECREASE_LABEL", "Decrease"),
+        increase_label: pick("TT_INCREASE_LABEL", "Increase"),
+        reset_confirm_prompt: pick(
+            "TT_RESET_CONFIRM_PROMPT",
+            "Reset all settings to defaults? Activate Confirm reset or Cancel.",
+        ),
     }
 }
 
@@ -4583,6 +4780,24 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     .unwrap_or(false);
                 if visible {
                     execute_actions(state, vec![DeferredAction::ShowPanel { activate: false }]);
+                }
+            }
+            DeferredAction::ResizeIntroIfVisible => {
+                let params = state.try_borrow().ok().and_then(|s| {
+                    if unsafe { IsWindowVisible(s.intro_hwnd).as_bool() } {
+                        Some(s.compute_intro_rect())
+                    } else {
+                        None
+                    }
+                });
+                if let Some((hwnd, x, y, w, h)) = params {
+                    unsafe {
+                        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        resize_rt(&mut s.intro_rt, hwnd);
+                        s.render_intro();
+                    }
                 }
             }
             DeferredAction::HidePanel => {
@@ -4945,12 +5160,15 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         current,
                         s.rename_dialog_strings.clone(),
                         s.is_rtl,
+                        s.text_scale,
                     ))
                 });
-                let Some((owner, key, current, strings, is_rtl)) = info else {
+                let Some((owner, key, current, strings, is_rtl, text_scale)) = info else {
                     continue;
                 };
-                if let Some(result) = prompt_rename_dialog(owner, &current, &strings, is_rtl) {
+                if let Some(result) =
+                    prompt_rename_dialog(owner, &current, &strings, is_rtl, text_scale)
+                {
                     if let Ok(mut s) = state.try_borrow_mut() {
                         match result {
                             RenameResult::Set(name) => {
@@ -5100,6 +5318,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             last_feature_target: HashMap::new(),
             settings_tab: SettingsTab::General,
             settings_scroll_y: 0.0,
+            settings_sidebar_scroll_y: 0.0,
             settings_hover: SettingsHit::None,
             settings_focus: SettingsHit::None,
             settings_tracking_mouse: false,
@@ -5115,6 +5334,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             a11y_settings_map: HashMap::new(),
             a11y_intro_map: HashMap::new(),
             a11y_action_queue: None,
+            a11y_dirty: A11yDirtyFlags::default(),
             self_mem: current_process_memory(),
             worker_mem: None,
             current_lux: None,
@@ -5471,10 +5691,10 @@ unsafe fn dispatch_app_wnd_proc(
             let _ = BeginPaint(hwnd, &mut ps);
             if let Ok(mut s) = state.try_borrow_mut() {
                 match window {
-                    DesktopWindow::Panel => s.render_panel(),
-                    DesktopWindow::Overlay => s.render_overlay(),
-                    DesktopWindow::Settings => s.render_settings(),
-                    DesktopWindow::Intro => s.render_intro(),
+                    DesktopWindow::Panel => s.paint_panel(),
+                    DesktopWindow::Overlay => s.paint_overlay(),
+                    DesktopWindow::Settings => s.paint_settings(),
+                    DesktopWindow::Intro => s.paint_intro(),
                 }
             }
             let _ = EndPaint(hwnd, &ps);
@@ -5483,8 +5703,14 @@ unsafe fn dispatch_app_wnd_proc(
         WM_SIZE => {
             if let Ok(mut s) = state.try_borrow_mut() {
                 match window {
-                    DesktopWindow::Panel => resize_rt(&mut s.panel_rt, hwnd),
-                    DesktopWindow::Overlay => resize_rt(&mut s.overlay_rt, hwnd),
+                    DesktopWindow::Panel => {
+                        resize_rt(&mut s.panel_rt, hwnd);
+                        s.schedule_a11y_sync(A11yWindowKind::Panel);
+                    }
+                    DesktopWindow::Overlay => {
+                        resize_rt(&mut s.overlay_rt, hwnd);
+                        s.schedule_a11y_sync(A11yWindowKind::Overlay);
+                    }
                     DesktopWindow::Settings => {
                         resize_rt(&mut s.settings_rt, hwnd);
                         s.settings_layout_cache.invalidate();
@@ -5537,14 +5763,16 @@ unsafe extern "system" fn panel_wnd_proc(
             WM_GETOBJECT => {
                 let result = state.try_borrow_mut().ok().and_then(|mut s| {
                     let title = s.panel_strings.title.to_string();
+                    let lang = bcp47_language_tag(s.catalog.code());
                     let notify = s.panel_hwnd.0 as isize;
                     let adapter = s.a11y_panel.as_mut()?;
                     let mut handler = DeferredActivationHandler::new(
                         PANEL_ROOT_ID,
                         title,
+                        lang,
                         notify,
                         WM_APP_A11Y_REFRESH,
-                        0,
+                        A11yWindowKind::Panel,
                     );
                     adapter.handle_wm_getobject(wparam, lparam, &mut handler)
                 });
@@ -5609,6 +5837,7 @@ unsafe extern "system" fn panel_wnd_proc(
                             s.panel_focus = order[next_idx].0.clone();
                             s.keyboard_focus_visible = true;
                             s.panel_tooltip_dismissed_for = None;
+                            s.scroll_panel_focus_into_view();
                         }
                         (true, vec![DeferredAction::RenderPanel])
                     } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
@@ -5626,33 +5855,31 @@ unsafe extern "system" fn panel_wnd_proc(
                         .map(|(id, k)| (id.to_string(), k))
                     {
                         let small_step = s.settings.scroll_amount.max(1) as i32;
-                        let handled_slider = match vk {
-                            v if v == VK_LEFT.0 || v == VK_DOWN.0 => {
-                                s.step_slider_by(&mon_id, kind, -small_step);
+                        let handled_slider =
+                            if let Some(delta) = slider_arrow_delta(vk, small_step, s.is_rtl) {
+                                s.step_slider_by(&mon_id, kind, delta);
                                 true
-                            }
-                            v if v == VK_RIGHT.0 || v == VK_UP.0 => {
-                                s.step_slider_by(&mon_id, kind, small_step);
-                                true
-                            }
-                            v if v == VK_PRIOR.0 => {
-                                s.step_slider_by(&mon_id, kind, 10);
-                                true
-                            }
-                            v if v == VK_NEXT.0 => {
-                                s.step_slider_by(&mon_id, kind, -10);
-                                true
-                            }
-                            v if v == VK_HOME.0 => {
-                                s.apply_slider_change(&mon_id, kind, 0, true);
-                                true
-                            }
-                            v if v == VK_END.0 => {
-                                s.apply_slider_change(&mon_id, kind, 100, true);
-                                true
-                            }
-                            _ => false,
-                        };
+                            } else {
+                                match vk {
+                                    v if v == VK_PRIOR.0 => {
+                                        s.step_slider_by(&mon_id, kind, 10);
+                                        true
+                                    }
+                                    v if v == VK_NEXT.0 => {
+                                        s.step_slider_by(&mon_id, kind, -10);
+                                        true
+                                    }
+                                    v if v == VK_HOME.0 => {
+                                        s.apply_slider_change(&mon_id, kind, 0, true);
+                                        true
+                                    }
+                                    v if v == VK_END.0 => {
+                                        s.apply_slider_change(&mon_id, kind, 100, true);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
                         if handled_slider {
                             s.keyboard_focus_visible = true;
                             (true, vec![DeferredAction::RenderPanel])
@@ -6227,16 +6454,16 @@ unsafe extern "system" fn panel_wnd_proc(
                 LRESULT(0)
             }
             WM_APP_A11Y_REFRESH => {
-                let a11y_ev = state
-                    .try_borrow_mut()
-                    .ok()
-                    .and_then(|mut s| match wparam.0 {
-                        0 => s.sync_panel_a11y(),
-                        1 => s.sync_overlay_a11y(),
-                        2 => s.sync_settings_a11y(),
-                        3 => s.sync_intro_a11y(),
-                        _ => None,
-                    });
+                let a11y_ev = state.try_borrow_mut().ok().and_then(|mut s| {
+                    let kind = A11yWindowKind::from_wparam(wparam)?;
+                    s.a11y_dirty.take_dirty(kind);
+                    match kind {
+                        A11yWindowKind::Panel => s.sync_panel_a11y(),
+                        A11yWindowKind::Overlay => s.sync_overlay_a11y(),
+                        A11yWindowKind::Settings => s.sync_settings_a11y(),
+                        A11yWindowKind::Intro => s.sync_intro_a11y(),
+                    }
+                });
                 if let Some(ev) = a11y_ev {
                     ev.raise();
                 }
@@ -6306,14 +6533,17 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             WM_GETOBJECT => {
                 let result = state.try_borrow_mut().ok().and_then(|mut s| {
+                    let title = s.panel_strings.overlay_title.to_string();
+                    let lang = bcp47_language_tag(s.catalog.code());
                     let notify = s.panel_hwnd.0 as isize;
                     let adapter = s.a11y_overlay.as_mut()?;
                     let mut handler = DeferredActivationHandler::new(
                         OVERLAY_ROOT_ID,
-                        "Brightness Overlay",
+                        title,
+                        lang,
                         notify,
                         WM_APP_A11Y_REFRESH,
-                        1,
+                        A11yWindowKind::Overlay,
                     );
                     adapter.handle_wm_getobject(wparam, lparam, &mut handler)
                 });
@@ -6417,14 +6647,20 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_GETOBJECT => {
                 let result = state.try_borrow_mut().ok().and_then(|mut s| {
+                    let title = format!(
+                        "{} — {}",
+                        s.panel_strings.title, s.panel_strings.settings_tooltip
+                    );
+                    let lang = bcp47_language_tag(s.catalog.code());
                     let notify = s.panel_hwnd.0 as isize;
                     let adapter = s.a11y_settings.as_mut()?;
                     let mut handler = DeferredActivationHandler::new(
                         SETTINGS_ROOT_ID,
-                        "Twinkle Tray Settings".to_string(),
+                        title,
+                        lang,
                         notify,
                         WM_APP_A11Y_REFRESH,
-                        1,
+                        A11yWindowKind::Settings,
                     );
                     adapter.handle_wm_getobject(wparam, lparam, &mut handler)
                 });
@@ -6747,10 +6983,30 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as i32;
+                let mut pt = POINT::default();
+                let in_client =
+                    GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool();
+                let scale = (window_dpi(hwnd) / 96.0).max(0.5);
+                let cx = pt.x as f32 / scale;
+                let cy = pt.y as f32 / scale;
                 if let Ok(mut s) = state.try_borrow_mut() {
-                    let max_scroll = s.settings_layout_cached().max_scroll;
-                    if max_scroll > 0.0 {
-                        let step = if delta > 0 { -36.0 } else { 36.0 };
+                    let (in_sidebar, sb_max, max_scroll) = {
+                        let layout = s.settings_layout_cached();
+                        let over_sb = in_client
+                            && cx >= layout.sidebar_rect.left
+                            && cx <= layout.sidebar_rect.right
+                            && cy >= layout.sidebar_rect.top
+                            && cy <= layout.sidebar_rect.bottom;
+                        (over_sb, layout.sidebar_max_scroll, layout.max_scroll)
+                    };
+                    let step = if delta > 0 { -36.0 } else { 36.0 };
+                    if in_sidebar && sb_max > 0.0 {
+                        let next = (s.settings_sidebar_scroll_y + step).clamp(0.0, sb_max);
+                        if (next - s.settings_sidebar_scroll_y).abs() > 0.5 {
+                            s.settings_sidebar_scroll_y = next;
+                            s.render_settings();
+                        }
+                    } else if max_scroll > 0.0 {
                         let next = (s.settings_scroll_y + step).clamp(0.0, max_scroll);
                         if (next - s.settings_scroll_y).abs() > 0.5 {
                             s.settings_scroll_y = next;
@@ -6833,14 +7089,16 @@ unsafe extern "system" fn intro_wnd_proc(
             WM_GETOBJECT => {
                 let result = state.try_borrow_mut().ok().and_then(|mut s| {
                     let title = s.panel_strings.intro_title.to_string();
+                    let lang = bcp47_language_tag(s.catalog.code());
                     let notify = s.panel_hwnd.0 as isize;
                     let adapter = s.a11y_intro.as_mut()?;
                     let mut handler = DeferredActivationHandler::new(
                         INTRO_ROOT_ID,
                         title,
+                        lang,
                         notify,
                         WM_APP_A11Y_REFRESH,
-                        3,
+                        A11yWindowKind::Intro,
                     );
                     adapter.handle_wm_getobject(wparam, lparam, &mut handler)
                 });
@@ -7680,17 +7938,167 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
     acts
 }
 
+/// Pure helper applying a UIA `Action::SetValue` numeric value to any of the 14 Settings
+/// spinbutton pairs. Returns `true` if a setting was modified.
+fn apply_spinbutton_value_to_settings(
+    settings: &mut AppSettings,
+    monitors: &[MonitorInfo],
+    hit: SettingsHit,
+    value: f64,
+) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    match hit {
+        SettingsHit::ScrollMinus | SettingsHit::ScrollPlus => {
+            settings.scroll_amount = value.round().clamp(1.0, 20.0) as u8;
+            true
+        }
+        SettingsHit::OverlayTimeoutMinus | SettingsHit::OverlayTimeoutPlus => {
+            let snapped = ((value / 500.0).round() * 500.0).clamp(500.0, 10_000.0) as u64;
+            settings.overlay_timeout_ms = snapped;
+            true
+        }
+        SettingsHit::MonitorMinMinus(i) | SettingsHit::MonitorMinPlus(i) => {
+            if let Some(m) = monitors.get(i) {
+                let (_, max) = resolve_remap(settings, m);
+                let next_min = value.round().clamp(0.0, max as f64) as u8;
+                set_monitor_remap(settings, &m.key, next_min, max);
+                true
+            } else {
+                false
+            }
+        }
+        SettingsHit::MonitorMaxMinus(i) | SettingsHit::MonitorMaxPlus(i) => {
+            if let Some(m) = monitors.get(i) {
+                let (min, _) = resolve_remap(settings, m);
+                let next_max = value.round().clamp(min as f64, 100.0) as u8;
+                set_monitor_remap(settings, &m.key, min, next_max);
+                true
+            } else {
+                false
+            }
+        }
+        SettingsHit::TimeRuleTimeMinus(i) | SettingsHit::TimeRuleTimePlus(i) => {
+            if let Some(r) = settings.adjustment_times.get_mut(i) {
+                let mins = (value.round().clamp(0.0, 1439.0) as u16) % 1440;
+                r.time = format!("{:02}:{:02}", mins / 60, mins % 60);
+                true
+            } else {
+                false
+            }
+        }
+        SettingsHit::TimeRuleBrightMinus(i) | SettingsHit::TimeRuleBrightPlus(i) => {
+            if let Some(r) = settings.adjustment_times.get_mut(i) {
+                r.brightness = value.round().clamp(0.0, 100.0) as u8;
+                true
+            } else {
+                false
+            }
+        }
+        SettingsHit::SunCalcLatMinus | SettingsHit::SunCalcLatPlus => {
+            settings.suncalc_lat = value.clamp(-90.0, 90.0);
+            true
+        }
+        SettingsHit::SunCalcLonMinus | SettingsHit::SunCalcLonPlus => {
+            settings.suncalc_lon = value.clamp(-180.0, 180.0);
+            true
+        }
+        SettingsHit::HotkeyPresetMinus(i) | SettingsHit::HotkeyPresetPlus(i) => {
+            if let Some(hk) = settings.hotkeys.get_mut(i) {
+                if hotkey_action_has_preset(&hk.action) {
+                    if hk.action == "set_brightness" {
+                        hk.brightness_value = value.round().clamp(0.0, 100.0) as u8;
+                    } else {
+                        let idx = value
+                            .round()
+                            .clamp(0.0, (HOTKEY_CYCLE_PROFILES.len() - 1) as f64)
+                            as usize;
+                        hk.cycle_presets = HOTKEY_CYCLE_PROFILES[idx].to_vec();
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        SettingsHit::HotkeyStepMinus | SettingsHit::HotkeyStepPlus => {
+            settings.hotkey_percent = value.round().clamp(1.0, 25.0) as u8;
+            true
+        }
+        SettingsHit::SensorMinLuxMinus | SettingsHit::SensorMinLuxPlus => {
+            let max_lux = settings.light_sensor.max_lux;
+            settings.light_sensor.min_lux = value.clamp(0.0, max_lux);
+            true
+        }
+        SettingsHit::SensorMaxLuxMinus | SettingsHit::SensorMaxLuxPlus => {
+            let min_lux = settings.light_sensor.min_lux;
+            settings.light_sensor.max_lux = value.clamp(min_lux, 10_000.0);
+            true
+        }
+        SettingsHit::SensorMinBrightMinus | SettingsHit::SensorMinBrightPlus => {
+            let max_b = settings.light_sensor.max_brightness as f64;
+            settings.light_sensor.min_brightness = value.round().clamp(0.0, max_b) as u8;
+            true
+        }
+        SettingsHit::SensorMaxBrightMinus | SettingsHit::SensorMaxBrightPlus => {
+            let min_b = settings.light_sensor.min_brightness as f64;
+            settings.light_sensor.max_brightness = value.round().clamp(min_b, 100.0) as u8;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn apply_settings_spinbutton_value(
+    s: &mut AppState,
+    hit: SettingsHit,
+    value: f64,
+) -> Vec<DeferredAction> {
+    let mut acts = Vec::new();
+    if !apply_spinbutton_value_to_settings(&mut s.settings, &s.monitors, hit, value) {
+        return acts;
+    }
+    match hit {
+        SettingsHit::MonitorMinMinus(i)
+        | SettingsHit::MonitorMinPlus(i)
+        | SettingsHit::MonitorMaxMinus(i)
+        | SettingsHit::MonitorMaxPlus(i) => {
+            if let Some(b) = s.monitors.get(i).map(|m| m.brightness) {
+                s.send_monitor_brightness(i, b);
+            }
+        }
+        SettingsHit::TimeRuleTimeMinus(_)
+        | SettingsHit::TimeRuleTimePlus(_)
+        | SettingsHit::TimeRuleBrightMinus(_)
+        | SettingsHit::TimeRuleBrightPlus(_)
+        | SettingsHit::SunCalcLatMinus
+        | SettingsHit::SunCalcLatPlus
+        | SettingsHit::SunCalcLonMinus
+        | SettingsHit::SunCalcLonPlus => {
+            s.sync_scheduler_config();
+        }
+        SettingsHit::HotkeyPresetMinus(_) | SettingsHit::HotkeyPresetPlus(_) => {
+            acts.push(DeferredAction::ReregisterHotkeys);
+        }
+        _ => {}
+    }
+    s.save_settings();
+    acts.push(DeferredAction::RenderSettings);
+    acts.push(DeferredAction::RenderPanel);
+    s.clamp_settings_focus_state();
+    acts
+}
+
 fn step_cycle_preset(current: &[u8], delta: isize) -> Vec<u8> {
-    const PROFILES: &[&[u8]] = &[
-        &[25, 50, 75, 100],
-        &[10, 50, 100],
-        &[0, 50, 100],
-        &[20, 40, 60, 80, 100],
-        &[15, 35, 70, 100],
-    ];
-    let cur_idx = PROFILES.iter().position(|&p| p == current).unwrap_or(0) as isize;
-    let next_idx = (cur_idx + delta).rem_euclid(PROFILES.len() as isize) as usize;
-    PROFILES[next_idx].to_vec()
+    let cur_idx = HOTKEY_CYCLE_PROFILES
+        .iter()
+        .position(|&p| p == current)
+        .unwrap_or(0) as isize;
+    let next_idx = (cur_idx + delta).rem_euclid(HOTKEY_CYCLE_PROFILES.len() as isize) as usize;
+    HOTKEY_CYCLE_PROFILES[next_idx].to_vec()
 }
 
 fn to_scheduler_speed(speed: ScheduleTransitionSpeed) -> AdjustmentSpeed {
@@ -7894,6 +8302,26 @@ fn settings_live_status_text_for(
     }
 }
 
+fn update_button_state_for(
+    update_status: &UpdateStatus,
+    catalog: &Catalog,
+    panel_strings: &PanelStrings,
+) -> (String, bool) {
+    match update_status {
+        UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error(_) => {
+            (panel_strings.check_updates_label.to_string(), true)
+        }
+        UpdateStatus::Checking => (catalog.t("TT_UPDATE_CHECKING").to_string(), false),
+        UpdateStatus::Available { .. } => {
+            (catalog.t("TT_UPDATE_DOWNLOAD_INSTALL").to_string(), true)
+        }
+        UpdateStatus::Downloading { percent, .. } => (format!("{percent}%"), false),
+        UpdateStatus::ReadyToInstall { .. } => {
+            (catalog.t("TT_UPDATE_RESTARTING").to_string(), false)
+        }
+    }
+}
+
 unsafe fn draw_d2d_frame(
     slot: &mut RenderTargetSlot,
     res: &RenderResources,
@@ -8041,27 +8469,43 @@ struct RenameDialogLayout {
     ok_btn: RenameDialogRect,
 }
 
-fn compute_rename_dialog_layout(dpi: f32) -> RenameDialogLayout {
+fn slider_arrow_delta(vk: u16, small_step: i32, is_rtl: bool) -> Option<i32> {
+    if vk == VK_LEFT.0 {
+        Some(if is_rtl { small_step } else { -small_step })
+    } else if vk == VK_RIGHT.0 {
+        Some(if is_rtl { -small_step } else { small_step })
+    } else if vk == VK_DOWN.0 {
+        Some(-small_step)
+    } else if vk == VK_UP.0 {
+        Some(small_step)
+    } else {
+        None
+    }
+}
+
+fn compute_rename_dialog_layout(dpi: f32, text_scale: f32) -> RenameDialogLayout {
     let scale = (dpi / 96.0).max(0.5);
+    let ts = text_scale.clamp(1.0, 2.25);
     let px = |dip: f32| (dip * scale).round() as i32;
     let margin = px(16.0);
-    let client_w = px(340.0);
-    let client_h = px(136.0);
-    let content_w = client_w - margin * 2;
-    let label_h = px(20.0);
-    let edit_h = px(28.0);
-    let btn_w = px(84.0);
-    let btn_h = px(30.0);
     let btn_gap = px(8.0);
+    let btn_w = px((84.0 * ts).round()).max(px(MIN_TARGET_SIZE_DIP));
+    let btn_h = px((30.0 * ts).round()).max(px(MIN_TARGET_SIZE_DIP));
+    let min_client_w = margin * 2 + btn_w * 3 + btn_gap * 2 + px(8.0);
+    let client_w = px((340.0 * ts).round()).max(min_client_w);
+    let content_w = client_w - margin * 2;
+    let label_h = px((20.0 * ts).ceil());
+    let edit_h = px((28.0 * ts).ceil()).max(px(MIN_TARGET_SIZE_DIP));
     let label_y = px(14.0);
     let edit_y = label_y + label_h + px(6.0);
     let btn_y = edit_y + edit_h + px(16.0);
+    let client_h = btn_y + btn_h + px(16.0);
     let ok_x = client_w - margin - btn_w;
     let cancel_x = ok_x - btn_gap - btn_w;
     RenameDialogLayout {
         client_w,
         client_h,
-        font_height: -px(14.0).max(10),
+        font_height: -px((14.0 * ts).round()).max(10),
         label: RenameDialogRect {
             x: margin,
             y: label_y,
@@ -8194,6 +8638,7 @@ fn prompt_rename_dialog(
     current: &str,
     strings: &RenameDialogStrings,
     is_rtl: bool,
+    text_scale: f32,
 ) -> Option<RenameResult> {
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
@@ -8209,7 +8654,7 @@ fn prompt_rename_dialog(
         let _ = RegisterClassExW(&wc);
 
         let dpi = window_dpi(owner);
-        let layout = compute_rename_dialog_layout(dpi);
+        let layout = compute_rename_dialog_layout(dpi, text_scale);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
         let mut ex_style = WS_EX_TOPMOST;
         if is_rtl {
@@ -8222,8 +8667,8 @@ fn prompt_rename_dialog(
             bottom: layout.client_h,
         };
         let _ = AdjustWindowRectExForDpi(&mut win_rc, style, false, ex_style, dpi as u32);
-        let w = (win_rc.right - win_rc.left).max(layout.client_w);
-        let h = (win_rc.bottom - win_rc.top).max(layout.client_h);
+        let mut w = (win_rc.right - win_rc.left).max(layout.client_w);
+        let mut h = (win_rc.bottom - win_rc.top).max(layout.client_h);
 
         let mut owner_rect = RECT::default();
         let _ = GetWindowRect(owner, &mut owner_rect);
@@ -8237,6 +8682,10 @@ fn prompt_rename_dialog(
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             let work = mi.rcWork;
+            let work_w = (work.right - work.left).max(240);
+            let work_h = (work.bottom - work.top).max(160);
+            w = w.min(work_w);
+            h = h.min(work_h);
             let max_x = (work.right - w).max(work.left);
             let max_y = (work.bottom - h).max(work.top);
             x = x.clamp(work.left, max_x);
@@ -8548,7 +8997,7 @@ mod tests {
     #[test]
     fn rename_dialog_layout_scales_without_overlap_across_dpis() {
         for dpi in [96.0_f32, 120.0, 144.0, 192.0] {
-            let l = compute_rename_dialog_layout(dpi);
+            let l = compute_rename_dialog_layout(dpi, 1.0);
             let scale = dpi / 96.0;
             let min_target = (24.0 * scale).floor() as i32;
             assert!(
@@ -8710,7 +9159,12 @@ mod tests {
         assert_eq!(vis.len(), 1);
         assert_eq!(vis[0].id, monitors[1].id);
 
-        let update = build_overlay_tree_update(&vis, &settings, 216.0, 52.0, 96.0);
+        let ov_strings = PanelStrings::default();
+        let ov_ctx = OverlayA11yContext {
+            strings: &ov_strings,
+            language_tag: "en",
+        };
+        let update = build_overlay_tree_update(&vis, &settings, &ov_ctx, 216.0, 52.0, 96.0);
         let status_label = update
             .nodes
             .iter()
@@ -9016,5 +9470,152 @@ mod tests {
     fn should_sync_a11y_gates_on_window_visibility() {
         assert!(!should_sync_a11y(false));
         assert!(should_sync_a11y(true));
+    }
+
+    #[test]
+    fn slider_arrow_delta_swaps_left_right_in_rtl() {
+        assert_eq!(slider_arrow_delta(VK_LEFT.0, 5, false), Some(-5));
+        assert_eq!(slider_arrow_delta(VK_RIGHT.0, 5, false), Some(5));
+        assert_eq!(slider_arrow_delta(VK_LEFT.0, 5, true), Some(5));
+        assert_eq!(slider_arrow_delta(VK_RIGHT.0, 5, true), Some(-5));
+        assert_eq!(slider_arrow_delta(VK_UP.0, 5, true), Some(5));
+        assert_eq!(slider_arrow_delta(VK_DOWN.0, 5, true), Some(-5));
+    }
+
+    #[test]
+    fn rename_dialog_layout_scales_with_text_scale() {
+        let l1 = compute_rename_dialog_layout(96.0, 1.0);
+        let l2 = compute_rename_dialog_layout(96.0, 2.25);
+        assert!(l2.client_w > l1.client_w);
+        assert!(l2.client_h > l1.client_h);
+        assert!(l2.ok_btn.h >= 24 && l2.edit.h >= 24);
+    }
+
+    #[test]
+    fn spinbutton_set_value_updates_and_clamps_settings() {
+        let monitors = MonitorInfo::mock_monitors();
+        let mut settings = AppSettings {
+            adjustment_times: vec![AdjustmentTimeRule {
+                time: "08:00".into(),
+                brightness: 80,
+                enabled: true,
+                ..Default::default()
+            }],
+            hotkeys: vec![HotkeyBinding {
+                id: "hk_1".into(),
+                name: "Preset".into(),
+                action: "set_brightness".into(),
+                brightness_value: 50,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::ScrollMinus,
+            15.0
+        ));
+        assert_eq!(settings.scroll_amount, 15);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::OverlayTimeoutMinus,
+            3400.0
+        ));
+        assert_eq!(settings.overlay_timeout_ms, 3500);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::MonitorMinMinus(0),
+            20.0
+        ));
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::MonitorMaxMinus(0),
+            85.0
+        ));
+        assert_eq!(resolve_remap(&settings, &monitors[0]), (20, 85));
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::TimeRuleTimeMinus(0),
+            1110.0
+        ));
+        assert_eq!(settings.adjustment_times[0].time, "18:30");
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::TimeRuleBrightMinus(0),
+            42.0
+        ));
+        assert_eq!(settings.adjustment_times[0].brightness, 42);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::SunCalcLatMinus,
+            48.5
+        ));
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::SunCalcLonMinus,
+            2.3
+        ));
+        assert!((settings.suncalc_lat - 48.5).abs() < 1e-6);
+        assert!((settings.suncalc_lon - 2.3).abs() < 1e-6);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::HotkeyPresetMinus(0),
+            65.0
+        ));
+        assert_eq!(settings.hotkeys[0].brightness_value, 65);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::HotkeyStepMinus,
+            12.0
+        ));
+        assert_eq!(settings.hotkey_percent, 12);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::SensorMaxLuxMinus,
+            1200.0
+        ));
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::SensorMinLuxMinus,
+            100.0
+        ));
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::SensorMaxBrightMinus,
+            90.0
+        ));
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::SensorMinBrightMinus,
+            15.0
+        ));
+        assert_eq!(settings.light_sensor.min_lux, 100.0);
+        assert_eq!(settings.light_sensor.max_lux, 1200.0);
+        assert_eq!(settings.light_sensor.min_brightness, 15);
+        assert_eq!(settings.light_sensor.max_brightness, 90);
     }
 }
