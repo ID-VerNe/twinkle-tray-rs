@@ -1,6 +1,5 @@
-use std::ffi::{c_void, OsStr};
+use std::ffi::c_void;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -9,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tt_core::to_wide_null;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, BOOL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
@@ -48,10 +48,6 @@ const PIPE_BUFFER_SIZE: u32 = 4096;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
-}
 
 /// A parsed command received from the named pipe or UDP server.
 pub struct PipeRequest {

@@ -1,7 +1,6 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
+use tt_core::to_wide_null;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
@@ -13,10 +12,6 @@ use crate::PlatformError;
 
 pub const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 pub const APP_VALUE_NAME: &str = "Twinkle Tray RS";
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
-}
 
 /// Formats an executable path and optional arguments for a Windows `Run` registry value.
 pub fn build_launch_command(exe_path: &Path, args: &[&str]) -> String {
@@ -148,10 +143,6 @@ pub fn remove_autolaunch(value_name: &str) -> Result<(), PlatformError> {
         return Ok(());
     }
     Err(PlatformError::win32("RegDeleteValueW", status.0))
-}
-
-pub fn is_enabled() -> Result<bool, PlatformError> {
-    is_autolaunch_enabled(APP_VALUE_NAME)
 }
 
 pub fn enable_current_exe() -> Result<(), PlatformError> {

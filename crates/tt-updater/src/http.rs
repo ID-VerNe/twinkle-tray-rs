@@ -222,11 +222,6 @@ fn parse_url(raw: &str) -> Result<ParsedUrl, UpdateError> {
 }
 
 #[cfg(windows)]
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-#[cfg(windows)]
 struct WinHttpHandle(*mut core::ffi::c_void);
 
 #[cfg(windows)]
@@ -247,6 +242,7 @@ fn winhttp_get(
     _expected_len: Option<u64>,
     mut on_chunk: impl FnMut(&[u8], u64) -> Result<(), UpdateError>,
 ) -> Result<u16, UpdateError> {
+    use tt_core::to_wide_null;
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinHttp::{
         WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -257,11 +253,11 @@ fn winhttp_get(
     };
 
     let parsed = parse_url(url)?;
-    let user_agent = to_wide("twinkle-tray-rs-updater/1.0");
-    let host = to_wide(&parsed.host);
-    let verb = to_wide("GET");
-    let target = to_wide(&parsed.path_and_query);
-    let accept_w = to_wide(accept);
+    let user_agent = to_wide_null("twinkle-tray-rs-updater/1.0");
+    let host = to_wide_null(&parsed.host);
+    let verb = to_wide_null("GET");
+    let target = to_wide_null(&parsed.path_and_query);
+    let accept_w = to_wide_null(accept);
     let accept_list = [PCWSTR(accept_w.as_ptr()), PCWSTR::null()];
 
     unsafe {

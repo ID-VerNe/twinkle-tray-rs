@@ -351,10 +351,6 @@ impl HotkeyCycleState {
         Some(clamp_percent(target.round() as i32))
     }
 
-    pub fn current_index(&self, hotkey_id: &str) -> usize {
-        self.indexes.get(hotkey_id).copied().unwrap_or(0)
-    }
-
     pub fn reset(&mut self, hotkey_id: &str) {
         self.indexes.remove(hotkey_id);
     }

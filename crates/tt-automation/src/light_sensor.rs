@@ -436,14 +436,6 @@ impl FakeLightSensor {
         }
     }
 
-    pub fn set_lux(&mut self, lux: f64) {
-        self.current_lux = lux;
-    }
-
-    pub fn set_available(&mut self, available: bool) {
-        self.available = available;
-    }
-
     /// Queue readings to return sequentially before falling back to `current_lux`.
     pub fn push_sequence(&mut self, readings: impl IntoIterator<Item = f64>) {
         self.sequence.extend(readings);

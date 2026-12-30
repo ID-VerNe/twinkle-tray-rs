@@ -8,7 +8,7 @@ pub mod udp;
 pub mod window;
 
 pub use autolaunch::{
-    build_launch_command, disable, enable_current_exe, is_autolaunch_enabled, is_enabled,
+    build_launch_command, disable, enable_current_exe, is_autolaunch_enabled,
     read_autolaunch_command, remove_autolaunch, set_autolaunch, APP_VALUE_NAME, RUN_KEY_PATH,
 };
 pub use cli::{
@@ -32,6 +32,5 @@ pub use single_instance::{
 };
 pub use udp::{UdpCommandServer, DEFAULT_UDP_PORT};
 pub use window::{
-    get_foreground_window_info, is_point_over_taskbar, is_tray_window_class, point_in_rect,
-    wheel_delta_to_brightness_step, ActiveWindowInfo, ScrollDirection,
+    is_point_over_taskbar, is_tray_window_class, point_in_rect, wheel_delta_to_brightness_step,
 };

@@ -123,12 +123,6 @@ impl LocalTimeSnapshot {
     pub fn minutes_of_day(&self) -> i32 {
         (self.hour as i32) * 60 + (self.minute as i32)
     }
-
-    pub fn utc_ms_to_local_minutes(&self, utc_ms: i64) -> i32 {
-        let local_ms = utc_ms + (self.utc_offset_minutes as i64) * 60_000;
-        let (_, _, _, h, m, _) = unix_ms_to_date(local_ms);
-        (h as i32) * 60 + (m as i32)
-    }
 }
 
 /// An adjustment event paired with its resolved minute-of-day (`0..=1439`).
@@ -356,24 +350,6 @@ impl TimeScheduler {
         }
     }
 
-    /// Resolve an event's minute-of-day from a [`LocalTimeSnapshot`].
-    pub fn get_adjustment_minutes(
-        &self,
-        event: &AdjustmentEvent,
-        snapshot: &LocalTimeSnapshot,
-    ) -> Option<i32> {
-        let sun_times = if event.use_sun_calc {
-            get_times_at_surface(
-                snapshot.unix_ms,
-                self.config.adjustment_time_latitude,
-                self.config.adjustment_time_longitude,
-            )
-        } else {
-            SunTimes::default()
-        };
-        Self::get_adjustment_minutes_with_times(event, &sun_times, |_| snapshot.utc_offset_minutes)
-    }
-
     /// Sort `config.adjustment_times` in place by resolved time without mutating `event.time`.
     /// Unavailable solar events are placed at the end (matching `#1299`).
     pub fn sort_adjustment_times_with<F>(&mut self, sun_times: &SunTimes, offset_for_utc_ms: F)
@@ -397,12 +373,6 @@ impl TimeScheduler {
             .collect();
         keyed.sort_by_key(|(mins, idx, _)| (*mins, *idx));
         self.config.adjustment_times = keyed.into_iter().map(|(_, _, ev)| ev).collect();
-    }
-
-    /// Sort `config.adjustment_times` using the snapshot's date and coordinates.
-    pub fn sort_adjustment_times(&mut self, snapshot: &LocalTimeSnapshot) {
-        let sun_times = self.resolve_sun_times(snapshot.unix_ms);
-        self.sort_adjustment_times_with(&sun_times, |_| snapshot.utc_offset_minutes);
     }
 
     /// Scan `events` once without cloning, resolving `current` (with overnight wraparound to
@@ -840,14 +810,6 @@ impl TimeScheduler {
                 user_idle_dimmed: false,
             },
         )
-    }
-
-    /// Handle wake-from-sleep according to `check_time_at_startup_after_sleep`.
-    pub fn on_resume_after_sleep(
-        &mut self,
-        snapshot: &LocalTimeSnapshot,
-    ) -> Option<ScheduledAction> {
-        self.on_resume_after_sleep_with_tz(snapshot, |_| snapshot.utc_offset_minutes, 0)
     }
 
     /// Mark an event as already seen for the given day (useful when startup check was skipped

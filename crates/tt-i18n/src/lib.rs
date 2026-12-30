@@ -85,11 +85,6 @@ impl Catalog {
         Self::load(resolve_active_language(setting))
     }
 
-    /// Detect the Windows system locale and load its catalog.
-    pub fn from_system() -> Self {
-        Self::load_for_setting("system")
-    }
-
     /// Bundled locale code (e.g. `"en"`, `"zh_Hans"`, `"zh-Hant"`).
     pub fn code(&self) -> &'static str {
         self.info.code
