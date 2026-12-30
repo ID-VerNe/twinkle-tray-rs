@@ -218,6 +218,7 @@ unsafe fn render_settings_inner(
                 worker_mem,
                 worker_status: WorkerStatus::Mock,
                 current_lux: Some(285.0),
+                current_sensor_error: None,
                 hovered: SettingsHit::None,
                 focused: SettingsHit::None,
                 keyboard_focus_visible: false,
@@ -233,6 +234,7 @@ unsafe fn render_settings_inner(
                 report_status: None,
                 settings_warning: None,
                 capturing_hotkey: None,
+                pending_hotkey_draft: None,
                 hotkey_statuses: &[],
                 strings: &strings,
             };

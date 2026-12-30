@@ -3,12 +3,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use accesskit::{Action, ActionData, NodeId};
 use accesskit_windows::{Adapter as A11yAdapter, QueuedEvents as A11yQueuedEvents};
-use tt_automation::light_sensor::{get_brightness_from_lux_bounds, LightSensorWorker, SensorKind};
+use tt_automation::light_sensor::{
+    evaluate_light_sensor_curve, LightSensorWorker, LuxSmoother, SensorError, SensorKind,
+};
 use tt_automation::power::{
     decode_device_change, decode_power_broadcast, decode_session_change, DeviceNotificationGuard,
     LidState, LifecycleEvent, LifecycleState, PowerEvent, PowerNotificationGuard,
@@ -248,6 +250,13 @@ const TIMER_AUTOMATION: usize = 3;
 const TIMER_TRANSITION: usize = 4;
 const TIMER_WAKE_RETRY: usize = 5;
 const TIMER_TRAY_FLUSH: usize = 6;
+const TIMER_LIGHT_SENSOR: usize = 7;
+const MIN_LIGHT_SENSOR_POLLING_MS: u64 = 500;
+const SENSOR_SMOOTHING_WINDOW: usize = 4;
+const SENSOR_HYSTERESIS_PERCENT: u8 = 2;
+const MANUAL_OVERRIDE_GRACE_WINDOW: Duration = Duration::from_secs(15 * 60);
+const MANUAL_OVERRIDE_LUX_DELTA_MIN: f64 = 25.0;
+const MANUAL_OVERRIDE_LUX_RATIO: f64 = 0.25;
 const TRAY_UPDATE_MIN_INTERVAL: Duration = Duration::from_millis(200);
 const WAKE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -415,9 +424,101 @@ struct RegisteredHotkey {
 }
 
 #[derive(Debug, Clone)]
-struct HotkeyCaptureState {
-    index: usize,
-    previous_accelerator: String,
+enum HotkeyCaptureState {
+    Existing {
+        index: usize,
+        previous_accelerator: String,
+    },
+    NewDraft(HotkeyBinding),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ManualSensorOverride {
+    lux_at_override: Option<f64>,
+    overridden_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutolaunchReconcileAction {
+    UpToDate,
+    SyncDisabled,
+    RefreshPath,
+}
+
+fn effective_light_sensor_polling_ms(polling_ms: u64) -> u32 {
+    polling_ms
+        .max(MIN_LIGHT_SENSOR_POLLING_MS)
+        .min(u32::MAX as u64) as u32
+}
+
+fn should_apply_sensor_target(
+    monitor_id: &str,
+    target: u8,
+    current_lux: Option<f64>,
+    now: Instant,
+    last_applied: &HashMap<String, u8>,
+    overrides: &mut HashMap<String, ManualSensorOverride>,
+) -> bool {
+    if let Some(ov) = overrides.get(monitor_id).copied() {
+        let grace_expired =
+            now.saturating_duration_since(ov.overridden_at) >= MANUAL_OVERRIDE_GRACE_WINDOW;
+        let lux_shifted = match (current_lux, ov.lux_at_override) {
+            (Some(cur), Some(base)) => {
+                let threshold =
+                    (base.abs() * MANUAL_OVERRIDE_LUX_RATIO).max(MANUAL_OVERRIDE_LUX_DELTA_MIN);
+                (cur - base).abs() >= threshold
+            }
+            _ => false,
+        };
+        if !grace_expired && !lux_shifted {
+            return false;
+        }
+        overrides.remove(monitor_id);
+    }
+
+    if let Some(&prev) = last_applied.get(monitor_id) {
+        if prev.abs_diff(target) < SENSOR_HYSTERESIS_PERCENT {
+            return false;
+        }
+    }
+    true
+}
+
+fn decide_autolaunch_reconcile(
+    existing_cmd: Option<&str>,
+    expected_cmd: &str,
+) -> AutolaunchReconcileAction {
+    match existing_cmd {
+        None => AutolaunchReconcileAction::SyncDisabled,
+        Some(existing) if existing.trim().eq_ignore_ascii_case(expected_cmd.trim()) => {
+            AutolaunchReconcileAction::UpToDate
+        }
+        Some(_) => AutolaunchReconcileAction::RefreshPath,
+    }
+}
+
+fn default_hotkeys_to_register(bindings: &[HotkeyBinding]) -> (bool, bool) {
+    let mod_mask = HK_MOD_CONTROL | HK_MOD_ALT | HK_MOD_SHIFT | HK_MOD_WIN;
+    let default_up = (HK_MOD_CONTROL | HK_MOD_ALT, VK_UP.0 as u32);
+    let default_down = (HK_MOD_CONTROL | HK_MOD_ALT, VK_DOWN.0 as u32);
+    let mut up_claimed = false;
+    let mut down_claimed = false;
+
+    for b in bindings {
+        if !b.enabled || b.accelerator.trim().is_empty() {
+            continue;
+        }
+        if let Ok(combo) = parse_accelerator(&b.accelerator) {
+            let norm_key = (combo.modifiers & mod_mask, combo.vk);
+            if norm_key == default_up {
+                up_claimed = true;
+            }
+            if norm_key == default_down {
+                down_claimed = true;
+            }
+        }
+    }
+    (!up_claimed, !down_claimed)
 }
 
 struct AppState {
@@ -456,6 +557,7 @@ struct AppState {
     settings_writer: Option<SettingsWriter>,
     settings_save_rx: Option<Receiver<Result<(), String>>>,
     light_sensor_worker: Option<LightSensorWorker>,
+    autolaunch_tx: Option<Sender<Result<bool, String>>>,
     autolaunch_rx: Option<Receiver<Result<bool, String>>>,
     worker_status: WorkerStatus,
     monitors: Vec<MonitorInfo>,
@@ -490,6 +592,10 @@ struct AppState {
     self_mem: MemoryStats,
     worker_mem: Option<MemoryStats>,
     current_lux: Option<f64>,
+    current_sensor_error: Option<SensorError>,
+    lux_smoother: LuxSmoother,
+    last_sensor_target: HashMap<String, u8>,
+    manual_sensor_overrides: HashMap<String, ManualSensorOverride>,
     last_toggle_time: Instant,
     scheduler: TimeScheduler,
     startup_schedule_checked: bool,
@@ -521,6 +627,7 @@ struct AppState {
     report_rx: Option<Receiver<Result<std::path::PathBuf, String>>>,
     settings_load_warning: Option<String>,
     settings_save_warning: Option<String>,
+    autolaunch_warning: Option<String>,
     settings_save_blocked: bool,
     reset_confirm_pending: bool,
 }
@@ -697,12 +804,121 @@ impl AppState {
         }
     }
 
-    fn has_active_automation(&self) -> bool {
+    fn has_active_schedule(&self) -> bool {
         !self
             .lifecycle
             .is_automation_paused(self.settings.disable_on_lock_screen)
-            && (self.settings.light_sensor.enabled
-                || self.settings.adjustment_times.iter().any(|r| r.enabled))
+            && self.settings.adjustment_times.iter().any(|r| r.enabled)
+    }
+
+    fn has_active_light_sensor(&self) -> bool {
+        !self
+            .lifecycle
+            .is_automation_paused(self.settings.disable_on_lock_screen)
+            && self.settings.light_sensor.enabled
+    }
+
+    fn reload_localization(&mut self) {
+        self.catalog = Catalog::load_for_setting(&self.settings.language);
+        self.is_rtl = self.catalog.is_rtl();
+        self.panel_strings = build_panel_strings(&self.catalog);
+        self.tray_labels = build_tray_labels(&self.catalog);
+        self.rename_dialog_strings = build_rename_dialog_strings(&self.catalog);
+        if let Some(res) = self.res.as_mut() {
+            let _ = res.rebuild_text_formats(self.text_scale, self.catalog.code(), self.is_rtl);
+        }
+        self.panel_layout_cache.invalidate();
+        self.settings_layout_cache.invalidate();
+    }
+
+    fn spawn_autolaunch_update(&self, enable: bool) {
+        let Some(tx) = self.autolaunch_tx.clone() else {
+            return;
+        };
+        let panel_hwnd_raw = self.panel_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("tt-autolaunch".to_string())
+            .spawn(move || {
+                let res = if enable {
+                    autolaunch::enable_current_exe().map(|()| true)
+                } else {
+                    autolaunch::disable().map(|()| false)
+                };
+                let _ = tx.send(res.map_err(|e| e.to_string()));
+                post_app_message(panel_hwnd_raw, WM_APP_AUTOLAUNCH);
+            });
+    }
+
+    fn spawn_autolaunch_reconcile(&self) {
+        if !self.settings.auto_launch {
+            return;
+        }
+        let Some(tx) = self.autolaunch_tx.clone() else {
+            return;
+        };
+        let panel_hwnd_raw = self.panel_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("tt-autolaunch-reconcile".to_string())
+            .spawn(move || {
+                let res = match autolaunch::read_autolaunch_command(autolaunch::APP_VALUE_NAME) {
+                    Ok(existing) => match std::env::current_exe() {
+                        Ok(exe) => {
+                            let expected = autolaunch::build_launch_command(&exe, &[]);
+                            match decide_autolaunch_reconcile(existing.as_deref(), &expected) {
+                                AutolaunchReconcileAction::UpToDate => Ok(true),
+                                AutolaunchReconcileAction::SyncDisabled => Ok(false),
+                                AutolaunchReconcileAction::RefreshPath => {
+                                    autolaunch::enable_current_exe()
+                                        .map(|()| true)
+                                        .map_err(|e| e.to_string())
+                                }
+                            }
+                        }
+                        Err(e) => Err(format!("current_exe failed: {e}")),
+                    },
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(res);
+                post_app_message(panel_hwnd_raw, WM_APP_AUTOLAUNCH);
+            });
+    }
+
+    fn request_light_sensor_poll(&self) {
+        if !self.settings.light_sensor.enabled {
+            return;
+        }
+        let kind = if self
+            .settings
+            .light_sensor
+            .source
+            .eq_ignore_ascii_case("fake")
+        {
+            SensorKind::Fake
+        } else {
+            SensorKind::Windows
+        };
+        if let Some(worker) = self.light_sensor_worker.as_ref() {
+            let _ = worker.request_poll(kind);
+        }
+    }
+
+    fn reset_light_sensor_runtime_state(&mut self) {
+        self.lux_smoother.reset();
+        self.last_sensor_target.clear();
+        self.current_sensor_error = None;
+    }
+
+    fn record_manual_brightness_override(&mut self, monitor_id: &str) {
+        if !self.settings.light_sensor.enabled {
+            return;
+        }
+        self.manual_sensor_overrides.insert(
+            monitor_id.to_string(),
+            ManualSensorOverride {
+                lux_at_override: self.current_lux,
+                overridden_at: Instant::now(),
+            },
+        );
     }
 
     fn handle_lifecycle_event(&mut self, event: LifecycleEvent) -> Vec<DeferredAction> {
@@ -808,16 +1024,7 @@ impl AppState {
 
     fn apply_language_change(&mut self, next_lang: String) -> Vec<DeferredAction> {
         self.settings.language = next_lang;
-        self.catalog = Catalog::load_for_setting(&self.settings.language);
-        self.is_rtl = self.catalog.is_rtl();
-        self.panel_strings = build_panel_strings(&self.catalog);
-        self.tray_labels = build_tray_labels(&self.catalog);
-        self.rename_dialog_strings = build_rename_dialog_strings(&self.catalog);
-        if let Some(res) = self.res.as_mut() {
-            let _ = res.rebuild_text_formats(self.text_scale, self.catalog.code(), self.is_rtl);
-        }
-        self.panel_layout_cache.invalidate();
-        self.settings_layout_cache.invalidate();
+        self.reload_localization();
         self.save_settings();
         vec![
             DeferredAction::ResizePanelIfVisible,
@@ -979,6 +1186,7 @@ impl AppState {
         self.settings_save_warning
             .as_deref()
             .or(self.settings_load_warning.as_deref())
+            .or(self.autolaunch_warning.as_deref())
     }
 
     fn panel_visible_monitors(&self) -> Vec<MonitorInfo> {
@@ -1005,9 +1213,24 @@ impl AppState {
         (layout, indices)
     }
 
+    fn hotkey_capture_row_index(&self) -> Option<usize> {
+        match self.hotkey_capture.as_ref()? {
+            HotkeyCaptureState::Existing { index, .. } => Some(*index),
+            HotkeyCaptureState::NewDraft(_) => Some(self.settings.hotkeys.len()),
+        }
+    }
+
+    fn pending_hotkey_draft(&self) -> Option<&HotkeyBinding> {
+        match self.hotkey_capture.as_ref()? {
+            HotkeyCaptureState::NewDraft(draft) => Some(draft),
+            HotkeyCaptureState::Existing { .. } => None,
+        }
+    }
+
     fn hotkey_conflict_flags(&self) -> Vec<bool> {
-        let capturing = self.hotkey_capture.as_ref().map(|c| c.index);
-        self.settings
+        let capturing = self.hotkey_capture_row_index();
+        let mut flags: Vec<bool> = self
+            .settings
             .hotkeys
             .iter()
             .enumerate()
@@ -1021,17 +1244,48 @@ impl AppState {
                         .is_some_and(HotkeyRegStatus::has_conflict)
                 }
             })
-            .collect()
+            .collect();
+        if self.pending_hotkey_draft().is_some() {
+            flags.push(false);
+        }
+        flags
     }
 
     fn cancel_hotkey_capture(&mut self) -> bool {
         let Some(cap) = self.hotkey_capture.take() else {
             return false;
         };
-        if let Some(hk) = self.settings.hotkeys.get_mut(cap.index) {
-            hk.accelerator = cap.previous_accelerator;
+        if let HotkeyCaptureState::Existing {
+            index,
+            previous_accelerator,
+        } = cap
+        {
+            if let Some(hk) = self.settings.hotkeys.get_mut(index) {
+                hk.accelerator = previous_accelerator;
+            }
         }
         self.settings_layout_cache.invalidate();
+        true
+    }
+
+    fn commit_hotkey_capture(&mut self, accel: String) -> bool {
+        let Some(cap) = self.hotkey_capture.take() else {
+            return false;
+        };
+        match cap {
+            HotkeyCaptureState::Existing { index, .. } => {
+                if let Some(hk) = self.settings.hotkeys.get_mut(index) {
+                    hk.accelerator = accel;
+                }
+            }
+            HotkeyCaptureState::NewDraft(mut draft) => {
+                draft.accelerator = accel;
+                self.settings.hotkeys.push(draft);
+                self.hotkey_statuses.push(HotkeyRegStatus::Registered);
+            }
+        }
+        self.settings_layout_cache.invalidate();
+        self.save_settings();
         true
     }
 
@@ -1039,6 +1293,8 @@ impl AppState {
         let (w, h) = self.settings_client_dip();
         let has_warning = self.active_settings_warning().is_some();
         let conflicts = self.hotkey_conflict_flags();
+        let hotkey_count =
+            self.settings.hotkeys.len() + usize::from(self.pending_hotkey_draft().is_some());
         let monitors_empty_reason =
             classify_monitors_tab_empty_state(&self.monitors, &self.settings);
         self.settings_layout_cache.get_or_compute_with_empty_reason(
@@ -1048,7 +1304,7 @@ impl AppState {
             self.monitors.len(),
             monitors_empty_reason,
             self.settings.adjustment_times.len(),
-            self.settings.hotkeys.len(),
+            hotkey_count,
             &conflicts,
             self.settings_scroll_y,
             self.reset_confirm_pending,
@@ -1120,17 +1376,26 @@ impl AppState {
         for res in results {
             match res {
                 Ok(enabled) => {
+                    if self.autolaunch_warning.take().is_some() {
+                        changed = true;
+                    }
                     if self.settings.auto_launch != enabled {
                         self.settings.auto_launch = enabled;
                         self.save_settings();
+                        changed = true;
                     }
-                    changed = true;
                 }
                 Err(err) => {
                     default_logger()
                         .error("tt-app", &format!("failed to update auto-launch: {err}"));
+                    self.autolaunch_warning =
+                        Some(format!("Failed to update Windows startup setting: {err}"));
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.settings_layout_cache.invalidate();
         }
         changed
     }
@@ -1263,6 +1528,9 @@ impl AppState {
         let (sw, sh) = self.settings_client_dip();
         let has_warning = self.active_settings_warning().is_some();
         let conflicts = self.hotkey_conflict_flags();
+        let hotkey_count =
+            self.settings.hotkeys.len() + usize::from(self.pending_hotkey_draft().is_some());
+        let capturing_hotkey = self.hotkey_capture_row_index();
         let monitors_empty_reason =
             classify_monitors_tab_empty_state(&self.monitors, &self.settings);
         let layout = self.settings_layout_cache.get_or_compute_with_empty_reason(
@@ -1272,7 +1540,7 @@ impl AppState {
             self.monitors.len(),
             monitors_empty_reason,
             self.settings.adjustment_times.len(),
-            self.settings.hotkeys.len(),
+            hotkey_count,
             &conflicts,
             self.settings_scroll_y,
             self.reset_confirm_pending,
@@ -1340,7 +1608,12 @@ impl AppState {
         let settings_warning = self
             .settings_save_warning
             .as_deref()
-            .or(self.settings_load_warning.as_deref());
+            .or(self.settings_load_warning.as_deref())
+            .or(self.autolaunch_warning.as_deref());
+        let pending_hotkey_draft = match self.hotkey_capture.as_ref() {
+            Some(HotkeyCaptureState::NewDraft(draft)) => Some(draft),
+            _ => None,
+        };
         let state = SettingsRenderState {
             settings: &self.settings,
             monitors: &self.monitors,
@@ -1349,6 +1622,7 @@ impl AppState {
             worker_mem: self.worker_mem,
             worker_status: self.worker_status,
             current_lux: self.current_lux,
+            current_sensor_error: self.current_sensor_error.as_ref(),
             hovered: self.settings_hover,
             focused: self.settings_focus,
             keyboard_focus_visible: self.keyboard_focus_visible,
@@ -1364,7 +1638,8 @@ impl AppState {
             },
             report_status: self.report_status.as_deref(),
             settings_warning,
-            capturing_hotkey: self.hotkey_capture.as_ref().map(|c| c.index),
+            capturing_hotkey,
+            pending_hotkey_draft,
             hotkey_statuses: &self.hotkey_statuses,
         };
         unsafe {
@@ -1814,6 +2089,7 @@ impl AppState {
                     BrightnessOp::Offset(d) => (current_b as i32 + d).clamp(0, 100) as u8,
                 };
                 if self.dispatch_brightness_route(idx, next, true) {
+                    self.record_manual_brightness_override(&id);
                     cancelled_ids.push(id);
                     changed = true;
                 }
@@ -1890,6 +2166,7 @@ impl AppState {
         for (id, val) in &updates {
             if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
                 if self.dispatch_brightness_route(idx, *val, should_send) {
+                    self.record_manual_brightness_override(id);
                     cancelled_ids.push(id.clone());
                 }
             }
@@ -2113,6 +2390,7 @@ impl AppState {
         let reset_confirm_pending = self.reset_confirm_pending;
         let settings_save_warning = self.settings_save_warning.as_deref();
         let settings_load_warning = self.settings_load_warning.as_deref();
+        let autolaunch_warning = self.autolaunch_warning.as_deref();
         let report_status = self.report_status.as_deref();
         let update_status = &self.update_status;
         let catalog = &self.catalog;
@@ -2126,10 +2404,16 @@ impl AppState {
             adapter.update_if_active(|| {
                 let dpi = window_dpi(settings_hwnd);
                 let (sw, sh) = settings_client_dip_for_hwnd(settings_hwnd);
-                let active_warning = settings_save_warning.or(settings_load_warning);
+                let active_warning = settings_save_warning
+                    .or(settings_load_warning)
+                    .or(autolaunch_warning);
                 let has_warning = active_warning.is_some();
-                let capturing = hotkey_capture.map(|c| c.index);
-                let conflicts: Vec<bool> = settings
+                let (capturing, has_pending_draft) = match hotkey_capture {
+                    Some(HotkeyCaptureState::Existing { index, .. }) => (Some(*index), false),
+                    Some(HotkeyCaptureState::NewDraft(_)) => (Some(settings.hotkeys.len()), true),
+                    None => (None, false),
+                };
+                let mut conflicts: Vec<bool> = settings
                     .hotkeys
                     .iter()
                     .enumerate()
@@ -2144,6 +2428,10 @@ impl AppState {
                         }
                     })
                     .collect();
+                if has_pending_draft {
+                    conflicts.push(false);
+                }
+                let hotkey_count = settings.hotkeys.len() + usize::from(has_pending_draft);
                 let monitors_empty_reason = classify_monitors_tab_empty_state(monitors, settings);
                 let layout = settings_layout_cache.get_or_compute_with_empty_reason(
                     sw,
@@ -2152,7 +2440,7 @@ impl AppState {
                     monitors.len(),
                     monitors_empty_reason,
                     settings.adjustment_times.len(),
-                    settings.hotkeys.len(),
+                    hotkey_count,
                     &conflicts,
                     settings_scroll_y,
                     reset_confirm_pending,
@@ -2693,20 +2981,26 @@ impl AppState {
         let keep_mock = self.settings.use_mock_monitors;
         let keep_intro_shown = self.settings.intro_shown;
         let prev_hw = self.settings.hardware_rendering;
+        let was_auto_launch = self.settings.auto_launch;
+        self.cancel_hotkey_capture();
         self.settings = AppSettings::default();
         self.settings.use_mock_monitors = keep_mock;
         self.settings.intro_shown = keep_intro_shown;
         if prev_hw != self.settings.hardware_rendering {
             self.drop_all_render_targets();
         }
-        self.panel_layout_cache.invalidate();
-        self.settings_layout_cache.invalidate();
+        self.reload_localization();
         self.settings_scroll_y = 0.0;
         self.sync_scheduler_config();
         self.scheduler.clear_last_event();
         self.pending_wake_catchup = None;
+        self.reset_light_sensor_runtime_state();
+        self.manual_sensor_overrides.clear();
         let cancelled = self.cancel_all_transitions();
         self.save_settings();
+        if was_auto_launch {
+            self.spawn_autolaunch_update(false);
+        }
         self.sync_worker_config();
         self.refresh_or_reconnect(true);
         let mut acts = self.refresh_palette();
@@ -2717,6 +3011,7 @@ impl AppState {
         }
         acts.push(DeferredAction::ReregisterHotkeys);
         acts.push(DeferredAction::ResizePanelIfVisible);
+        acts.push(DeferredAction::RenderIntro);
         acts
     }
 
@@ -2731,6 +3026,7 @@ impl AppState {
                 continue;
             };
             if self.dispatch_brightness_route(idx, val, true) {
+                self.record_manual_brightness_override(&id);
                 cancelled_ids.push(id);
                 changed = true;
             }
@@ -3172,38 +3468,59 @@ impl AppState {
         if !self.settings.light_sensor.enabled {
             return None;
         }
+        let cfg = &self.settings.light_sensor;
         lux.map(|l| {
-            get_brightness_from_lux_bounds(
+            evaluate_light_sensor_curve(
                 l,
-                self.settings.light_sensor.min_lux,
-                self.settings.light_sensor.max_lux,
-                self.settings.light_sensor.min_brightness,
-                self.settings.light_sensor.max_brightness,
+                &cfg.curve,
+                cfg.min_lux,
+                cfg.max_lux,
+                cfg.min_brightness,
+                cfg.max_brightness,
             )
         })
     }
 
     fn drain_light_sensor_readings(&mut self) -> Vec<DeferredAction> {
-        let mut latest = None;
+        let mut latest: Option<Result<f64, SensorError>> = None;
         if let Some(worker) = self.light_sensor_worker.as_ref() {
             while let Some(reading) = worker.try_recv() {
                 latest = Some(reading);
             }
         }
-        let Some(lux) = latest else {
+        let Some(reading) = latest else {
             return Vec::new();
         };
-        let lux_changed = self.current_lux != lux;
-        self.current_lux = lux;
+        let (next_lux, next_err) = match reading {
+            Ok(raw_lux) => match self.lux_smoother.push(raw_lux) {
+                Some(smoothed) => (Some(smoothed), None),
+                None => {
+                    self.lux_smoother.reset();
+                    (None, Some(SensorError::InvalidReading(raw_lux)))
+                }
+            },
+            Err(err) => {
+                self.lux_smoother.reset();
+                (None, Some(err))
+            }
+        };
+        let ui_changed = self.current_lux != next_lux || self.current_sensor_error != next_err;
+        self.current_lux = next_lux;
+        self.current_sensor_error = next_err;
+
         if self
             .lifecycle
             .is_automation_paused(self.settings.disable_on_lock_screen)
         {
-            return Vec::new();
+            return if ui_changed && self.settings_tab == SettingsTab::LightSensor {
+                vec![DeferredAction::RenderSettings]
+            } else {
+                Vec::new()
+            };
         }
         let sensor_target = self.sensor_target_from_lux(self.current_lux);
         let mut acts = self.apply_automation_arbitration(sensor_target);
-        if lux_changed && self.settings_tab == SettingsTab::LightSensor {
+        if ui_changed && self.settings_tab == SettingsTab::LightSensor {
             acts.push(DeferredAction::RenderSettings);
         }
         acts
@@ -3223,25 +3540,44 @@ impl AppState {
             self.pending_wake_catchup = None;
         }
 
-        if self.settings.light_sensor.enabled {
-            let kind = if self.settings.light_sensor.source == "fake" {
-                SensorKind::Fake
-            } else {
-                SensorKind::Windows
-            };
-            if let Some(worker) = self.light_sensor_worker.as_ref() {
-                let _ = worker.request_poll(kind);
-            }
-        }
-
         let sensor_target = self.sensor_target_from_lux(self.current_lux);
         self.apply_automation_arbitration(sensor_target)
+    }
+
+    fn apply_sensor_target_to_monitor(&mut self, idx: usize, target: u8, now: Instant) -> bool {
+        let Some(m) = self.monitors.get(idx) else {
+            return false;
+        };
+        if m.disabled {
+            return false;
+        }
+        let monitor_id = m.id.clone();
+        if !should_apply_sensor_target(
+            &monitor_id,
+            target,
+            self.current_lux,
+            now,
+            &self.last_sensor_target,
+            &mut self.manual_sensor_overrides,
+        ) {
+            return false;
+        }
+        if self.monitors[idx].brightness != target {
+            if self.dispatch_brightness_route(idx, target, true) {
+                self.last_sensor_target.insert(monitor_id, target);
+                return true;
+            }
+        } else {
+            self.last_sensor_target.insert(monitor_id, target);
+        }
+        false
     }
 
     fn apply_automation_arbitration(&mut self, sensor_target: Option<u8>) -> Vec<DeferredAction> {
         let has_schedule = self.settings.adjustment_times.iter().any(|r| r.enabled);
         let snap = windows_local_time_snapshot();
         let mode = to_arbitration_mode(self.settings.automation_priority);
+        let now = Instant::now();
 
         match mode {
             ArbitrationMode::LightSensorWithScheduleFallback => {
@@ -3252,9 +3588,7 @@ impl AppState {
                     }
                     let mut changed = false;
                     for idx in 0..self.monitors.len() {
-                        if self.monitors[idx].brightness != target
-                            && self.dispatch_brightness_route(idx, target, true)
-                        {
+                        if self.apply_sensor_target_to_monitor(idx, target, now) {
                             changed = true;
                         }
                     }
@@ -3292,9 +3626,7 @@ impl AppState {
                 } else if let Some(target) = sensor_target {
                     let mut changed = false;
                     for idx in 0..self.monitors.len() {
-                        if self.monitors[idx].brightness != target
-                            && self.dispatch_brightness_route(idx, target, true)
-                        {
+                        if self.apply_sensor_target_to_monitor(idx, target, now) {
                             changed = true;
                         }
                     }
@@ -3331,9 +3663,7 @@ impl AppState {
                         if let Some(target) =
                             arbitrate_automation_target(mode, Some(s_target), sched_cap)
                         {
-                            if self.monitors[idx].brightness != target
-                                && self.dispatch_brightness_route(idx, target, true)
-                            {
+                            if self.apply_sensor_target_to_monitor(idx, target, now) {
                                 changed = true;
                             }
                         }
@@ -3671,8 +4001,183 @@ fn open_external_url(url: &str) {
     }
 }
 
+/// Central registry of all translation keys referenced by `build_panel_strings`,
+/// `build_tray_labels`, and `build_rename_dialog_strings`.
+///
+/// Every constant listed here is included in `ALL` and validated against `Catalog::load("en")`
+/// in unit tests so missing or misspelled keys fail `cargo test` immediately.
+const UI_I18N_KEYS: &[&str] = &[
+    "PANEL_TITLE",
+    "GENERIC_NO_DISPLAYS",
+    "TT_RETRY_LABEL",
+    "TT_MOCK_SUFFIX",
+    "TT_CONNECTING_SUFFIX",
+    "TT_OFFLINE_SUFFIX",
+    "PANEL_LABEL_CONTRAST",
+    "PANEL_LABEL_VOLUME",
+    "SETTINGS_FEATURES_SDR_BRIGHTNESS",
+    "PANEL_LABEL_INPUTS",
+    "PANEL_BUTTON_TURN_OFF_DISPLAYS",
+    "PANEL_BUTTON_LINK_LEVELS",
+    "GENERIC_REFRESH_DISPLAYS",
+    "SETTINGS_TITLE",
+    "SETTINGS_SIDEBAR_GENERAL",
+    "SETTINGS_SIDEBAR_MONITORS",
+    "SETTINGS_SIDEBAR_FEATURES",
+    "SETTINGS_SIDEBAR_TIME",
+    "SETTINGS_SIDEBAR_HOTKEYS",
+    "SETTINGS_SIDEBAR_LIGHT_SENSOR",
+    "TT_NAV_ABOUT",
+    "GENERIC_CLOSE",
+    "PANEL_LABEL_BRIGHTNESS",
+    "GENERIC_MINIMUM",
+    "GENERIC_MAXIMUM",
+    "TT_RAW_LABEL",
+    "TT_HIDE_LABEL",
+    "TT_HIDDEN_LABEL",
+    "TT_DDC_ON_LABEL",
+    "TT_DDC_OFF_LABEL",
+    "TT_HDR_SDR_LABEL",
+    "TT_GAMMA_LABEL",
+    "SETTINGS_MONITORS_EXTEND_MINIMUM_TITLE",
+    "SETTINGS_TIME_ADD",
+    "SETTINGS_LIGHT_SENSOR_ENABLE",
+    "SETTINGS_LIGHT_SENSOR_TYPE_TITLE",
+    "SETTINGS_LIGHT_SENSOR_TYPE_WINDOWS",
+    "SETTINGS_LIGHT_SENSOR_TYPE_FAKE",
+    "TT_MIN_LUX_LABEL",
+    "TT_MAX_LUX_LABEL",
+    "TT_MIN_BRIGHT_LABEL",
+    "TT_MAX_BRIGHT_LABEL",
+    "TT_NO_RULES_HINT",
+    "TT_ABOUT_SUBTITLE",
+    "TT_MEMORY_TITLE",
+    "TT_CURRENT_READING_LABEL",
+    "TT_UNAVAILABLE_LABEL",
+    "TT_STORAGE_LABEL",
+    "TT_UPDATES_TITLE",
+    "TT_CHECK_UPDATES_LABEL",
+    "TT_UPDATE_AVAILABLE_LABEL",
+    "TT_UP_TO_DATE_LABEL",
+    "TT_SLEEP_ACTION_LABEL",
+    "TT_SLEEP_WINDOWS_LABEL",
+    "TT_SLEEP_MONITOR_POWER_LABEL",
+    "SETTINGS_GENERAL_TRAY_ICON_TITLE",
+    "TT_TRAY_SUN_LABEL",
+    "TT_TRAY_PERCENT_LABEL",
+    "TT_OPEN_SETTINGS_LABEL",
+    "SETTINGS_GENERAL_RESET_BUTTON",
+    "SETTINGS_HOTKEYS_ADD",
+    "TT_VCP_AUTO_LABEL",
+    "TT_SUN_FIXED_LABEL",
+    "TT_HOTKEY_STEP_LABEL",
+    "SETTINGS_HOTKEYS_BREAK_TITLE",
+    "TT_OVERLAY_TIMEOUT_LABEL",
+    "TT_TASKBAR_POS_LABEL",
+    "TT_LAT_LABEL",
+    "TT_LON_LABEL",
+    "TT_RENAME_LABEL",
+    "SETTINGS_GENERAL_THEME_TITLE",
+    "TT_THEME_SYSTEM_LABEL",
+    "SETTINGS_GENERAL_THEME_DARK",
+    "SETTINGS_GENERAL_THEME_LIGHT",
+    "TT_BACKDROP_LABEL",
+    "TT_BACKDROP_MICA_LABEL",
+    "TT_BACKDROP_ACRYLIC_LABEL",
+    "TT_BACKDROP_SOLID_LABEL",
+    "TT_OVERLAY_STYLE_LABEL",
+    "TT_OVERLAY_WIN11_LABEL",
+    "TT_OVERLAY_CLASSIC_LABEL",
+    "TT_TASKBAR_AUTO_LABEL",
+    "TT_TASKBAR_BOTTOM_LABEL",
+    "TT_TASKBAR_TOP_LABEL",
+    "TT_TASKBAR_LEFT_LABEL",
+    "TT_TASKBAR_RIGHT_LABEL",
+    "SETTINGS_GENERAL_STARTUP",
+    "TT_SHOW_PERCENTAGE_LABEL",
+    "TT_COMPACT_PANEL_LABEL",
+    "TT_HIDE_CLOSED_LID_LABEL",
+    "TT_HARDWARE_RENDERING_LABEL",
+    "TT_USE_MOCK_LABEL",
+    "TT_SCROLL_STEP_LABEL",
+    "TT_FEAT_CONTRAST_DESC",
+    "TT_FEAT_VOLUME_DESC",
+    "TT_FEAT_INPUT_DESC",
+    "TT_FEAT_POWER_DESC",
+    "TT_SUN_SUNRISE_LABEL",
+    "TT_SUN_SUNSET_LABEL",
+    "TT_SUN_GOLDEN_HOUR_LABEL",
+    "TT_SUN_DUSK_LABEL",
+    "TT_DEFAULT_HOTKEYS_TITLE",
+    "TT_DEFAULT_HOTKEYS_DESC",
+    "TT_SENSOR_POLL_LABEL",
+    "TT_MEM_UI_LABEL",
+    "TT_MEM_WORKER_LABEL",
+    "TT_MEM_TOTAL_LABEL",
+    "TT_MEM_ACTIVE_UNIT",
+    "TT_MEM_PRIVATE_UNIT",
+    "TT_WORKER_MOCK_LABEL",
+    "TT_WORKER_CONNECTING_LABEL",
+    "SETTINGS_GENERAL_REPORT_TITLE",
+    "TT_REENABLE_DDC_LABEL",
+    "GENERIC_DISMISS",
+    "SETTINGS_GENERAL_LANGUAGE_TITLE",
+    "TT_LANGUAGE_SYSTEM",
+    "TT_CONFIRM_RESET",
+    "GENERIC_CANCEL",
+    "INTRO_TITLE",
+    "INTRO_INSTRUCTIONS",
+    "TT_INTRO_DIAGRAM_CAPTION",
+    "TT_INTRO_OPEN_PANEL",
+    "TT_INTRO_GOT_IT",
+    "GENERIC_NO_COMPATIBLE_DISPLAYS",
+    "TT_EMPTY_DDC_OSD_HINT",
+    "TT_EMPTY_ALL_HIDDEN",
+    "TT_EMPTY_OPEN_SETTINGS",
+    "TT_TROUBLESHOOTING_LINK",
+    "TT_ABOUT_SHOW_INTRO",
+    "TT_TIME_TRANSITION_LABEL",
+    "GENERIC_SPEED_INSTANT",
+    "GENERIC_SPEED_SLOW",
+    "GENERIC_SPEED_NORMAL",
+    "GENERIC_SPEED_FAST",
+    "GENERIC_SPEED_VERY_FAST",
+    "SETTINGS_TIME_ANIMATE_TITLE",
+    "TT_TIME_SENSOR_MODE_LABEL",
+    "TT_TIME_PRIORITY_SENSOR_FALLBACK",
+    "TT_TIME_PRIORITY_SCHEDULE_FIRST",
+    "TT_TIME_PRIORITY_SCHEDULE_CAPS",
+    "TT_TIME_WAKE_CATCHUP_LABEL",
+    "TT_HOTKEY_ACTION_UP",
+    "TT_HOTKEY_ACTION_DOWN",
+    "TT_HOTKEY_ACTION_SET",
+    "TT_HOTKEY_ACTION_CYCLE",
+    "TT_HOTKEY_ACTION_TOGGLE_PANEL",
+    "TT_HOTKEY_ACTION_DISPLAYS_OFF",
+    "TT_HOTKEY_ESC_CANCEL",
+    "SETTINGS_HOTKEYS_PRESS_KEYS_HINT",
+    "TT_HOTKEY_CLICK_TO_BIND",
+    "GENERIC_ALL_DISPLAYS",
+    "SETTINGS_LIGHT_SENSOR_WINDOWS_NOT_FOUND",
+    "TT_SENSOR_ERR_PERMISSION_DENIED",
+    "TT_SENSOR_ERR_DISCONNECTED",
+    "TT_SENSOR_ERR_INVALID_READING",
+    "TT_SENSOR_ERR_READ_FAILED",
+    "TT_TRAY_SHOW_PANEL",
+    "TT_TRAY_HIDE_PANEL",
+    "GENERIC_QUIT",
+    "SETTINGS_MONITORS_RENAME_TITLE",
+    "SETTINGS_MONITORS_ENTER_NAME",
+    "GENERIC_OK",
+    "GENERIC_CLEAR",
+];
+
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
     let pick = |key: &str, fallback: &'static str| -> Cow<'static, str> {
+        debug_assert!(
+            UI_I18N_KEYS.contains(&key),
+            "translation key {key} must be listed in UI_I18N_KEYS"
+        );
         let s = catalog.t(key);
         if !s.is_empty() {
             Cow::Owned(s.to_string())
@@ -3683,17 +4188,17 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
     PanelStrings {
         title: pick("PANEL_TITLE", "Twinkle Tray"),
         no_monitors: pick("GENERIC_NO_DISPLAYS", "No displays detected"),
-        retry: pick("GENERIC_REFRESH", "Retry"),
-        mock_suffix: pick("TT_STATUS_MOCK", "Mock"),
-        connecting_suffix: pick("TT_STATUS_CONNECTING", "Connecting"),
-        offline_suffix: pick("TT_STATUS_OFFLINE", "Offline"),
+        retry: pick("TT_RETRY_LABEL", "Retry"),
+        mock_suffix: pick("TT_MOCK_SUFFIX", "Mock"),
+        connecting_suffix: pick("TT_CONNECTING_SUFFIX", "Connecting"),
+        offline_suffix: pick("TT_OFFLINE_SUFFIX", "Offline"),
         contrast_label: pick("PANEL_LABEL_CONTRAST", "Contrast"),
-        volume_label: pick("GENERIC_VOLUME", "Volume"),
+        volume_label: pick("PANEL_LABEL_VOLUME", "Volume"),
         sdr_label: pick("SETTINGS_FEATURES_SDR_BRIGHTNESS", "SDR White"),
-        inputs_label: pick("GENERIC_INPUT", "Inputs"),
-        sleep_tooltip: pick("GENERIC_TURN_OFF_DISPLAYS", "Sleep displays"),
-        link_tooltip: pick("PANEL_BUTTON_LINK_LEVELS", "Link brightness"),
-        refresh_tooltip: pick("GENERIC_REFRESH", "Refresh monitors"),
+        inputs_label: pick("PANEL_LABEL_INPUTS", "Inputs"),
+        sleep_tooltip: pick("PANEL_BUTTON_TURN_OFF_DISPLAYS", "Turn off displays"),
+        link_tooltip: pick("PANEL_BUTTON_LINK_LEVELS", "Link levels"),
+        refresh_tooltip: pick("GENERIC_REFRESH_DISPLAYS", "Refresh displays"),
         settings_tooltip: pick("SETTINGS_TITLE", "Settings"),
         nav_general: pick("SETTINGS_SIDEBAR_GENERAL", "General"),
         nav_monitors: pick("SETTINGS_SIDEBAR_MONITORS", "Monitors"),
@@ -3706,128 +4211,125 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         brightness_label: pick("PANEL_LABEL_BRIGHTNESS", "Brightness"),
         min_label: pick("GENERIC_MINIMUM", "Min"),
         max_label: pick("GENERIC_MAXIMUM", "Max"),
-        raw_label: pick("TT_RAW", "Raw"),
-        hide_label: pick("TT_HIDE", "Hide"),
-        hidden_label: pick("TT_HIDDEN", "Hidden"),
-        ddc_on_label: pick("TT_DDC_ON", "DDC On"),
-        ddc_off_label: pick("TT_DDC_OFF", "DDC Off"),
-        hdr_sdr_label: pick("TT_HDR_SDR", "HDR SDR"),
-        gamma_label: pick("TT_GAMMA", "Gamma"),
+        raw_label: pick("TT_RAW_LABEL", "Raw"),
+        hide_label: pick("TT_HIDE_LABEL", "Hide"),
+        hidden_label: pick("TT_HIDDEN_LABEL", "Hidden"),
+        ddc_on_label: pick("TT_DDC_ON_LABEL", "DDC On"),
+        ddc_off_label: pick("TT_DDC_OFF_LABEL", "DDC Off"),
+        hdr_sdr_label: pick("TT_HDR_SDR_LABEL", "HDR SDR"),
+        gamma_label: pick("TT_GAMMA_LABEL", "Gamma"),
         extend_min_label: pick("SETTINGS_MONITORS_EXTEND_MINIMUM_TITLE", "Extend Min"),
-        add_rule_label: pick("SETTINGS_TIME_ADD", "Add Rule"),
-        enable_sensor_label: pick("SETTINGS_LIGHT_SENSOR_ENABLE", "Enable sensor"),
-        sensor_source_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_TITLE", "Sensor source"),
-        sensor_windows_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_WINDOWS", "Windows"),
-        sensor_fake_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_FAKE", "Simulated"),
-        min_lux_label: pick("TT_MIN_LUX", "Min Lux"),
-        max_lux_label: pick("TT_MAX_LUX", "Max Lux"),
-        min_bright_label: pick("TT_MIN_BRIGHT", "Min Bright"),
-        max_bright_label: pick("TT_MAX_BRIGHT", "Max Bright"),
+        add_rule_label: pick("SETTINGS_TIME_ADD", "Add a time"),
+        enable_sensor_label: pick("SETTINGS_LIGHT_SENSOR_ENABLE", "Enable feature"),
+        sensor_source_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_TITLE", "Sensor type"),
+        sensor_windows_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_WINDOWS", "Windows Ambient"),
+        sensor_fake_label: pick("SETTINGS_LIGHT_SENSOR_TYPE_FAKE", "Fake"),
+        min_lux_label: pick("TT_MIN_LUX_LABEL", "Min Lux"),
+        max_lux_label: pick("TT_MAX_LUX_LABEL", "Max Lux"),
+        min_bright_label: pick("TT_MIN_BRIGHT_LABEL", "Min Bright"),
+        max_bright_label: pick("TT_MAX_BRIGHT_LABEL", "Max Bright"),
         no_rules_hint: pick("TT_NO_RULES_HINT", "No time rules configured."),
         about_subtitle: pick(
             "TT_ABOUT_SUBTITLE",
-            "Native Windows display brightness controller",
+            "Native Rust Win32 + Direct2D display brightness utility",
         ),
         memory_title: pick("TT_MEMORY_TITLE", "Memory Usage (Live)"),
-        current_reading_label: pick("TT_CURRENT_LUX", "Current lux"),
-        unavailable_label: pick("TT_UNAVAILABLE", "unavailable"),
-        storage_label: pick("TT_STORAGE", "Storage"),
+        current_reading_label: pick("TT_CURRENT_READING_LABEL", "Current lux"),
+        unavailable_label: pick("TT_UNAVAILABLE_LABEL", "unavailable"),
+        storage_label: pick("TT_STORAGE_LABEL", "Storage"),
         updates_title: pick("TT_UPDATES_TITLE", "Software Updates"),
-        check_updates_label: pick("TT_CHECK_UPDATES", "Check for updates"),
-        update_available_label: pick("TT_UPDATE_AVAILABLE", "Update available"),
-        up_to_date_label: pick("TT_UP_TO_DATE", "Up to date"),
-        sleep_action_label: pick("TT_SLEEP_ACTION", "Sleep action"),
-        sleep_windows_label: pick("TT_SLEEP_WINDOWS", "Windows"),
-        sleep_ddc_label: pick("TT_SLEEP_DDC", "Display standby"),
-        tray_style_label: pick("TT_TRAY_ICON", "Tray icon"),
-        tray_sun_label: pick("TT_TRAY_SUN", "Sun"),
-        tray_percent_label: pick("TT_TRAY_PERCENT", "Percent"),
-        open_settings_label: pick("TT_OPEN_SETTINGS", "Open settings folder"),
+        check_updates_label: pick("TT_CHECK_UPDATES_LABEL", "Check for updates"),
+        update_available_label: pick("TT_UPDATE_AVAILABLE_LABEL", "Update available"),
+        up_to_date_label: pick("TT_UP_TO_DATE_LABEL", "Up to date"),
+        sleep_action_label: pick("TT_SLEEP_ACTION_LABEL", "Sleep action"),
+        sleep_windows_label: pick("TT_SLEEP_WINDOWS_LABEL", "Windows"),
+        sleep_ddc_label: pick("TT_SLEEP_MONITOR_POWER_LABEL", "Monitor power"),
+        tray_style_label: pick("SETTINGS_GENERAL_TRAY_ICON_TITLE", "Tray icon"),
+        tray_sun_label: pick("TT_TRAY_SUN_LABEL", "Sun"),
+        tray_percent_label: pick("TT_TRAY_PERCENT_LABEL", "Percent"),
+        open_settings_label: pick("TT_OPEN_SETTINGS_LABEL", "Open settings file"),
         reset_settings_label: pick("SETTINGS_GENERAL_RESET_BUTTON", "Reset settings"),
-        add_hotkey_label: pick("SETTINGS_HOTKEYS_ADD", "+ Add Hotkey"),
-        vcp_auto_label: pick("TT_VCP_AUTO", "Auto"),
-        sun_fixed_label: pick("TT_SUN_FIXED", "Fixed"),
-        hotkey_step_label: pick("TT_HOTKEY_STEP", "Hotkey step"),
+        add_hotkey_label: pick("SETTINGS_HOTKEYS_ADD", "Add Hotkey"),
+        vcp_auto_label: pick("TT_VCP_AUTO_LABEL", "Auto"),
+        sun_fixed_label: pick("TT_SUN_FIXED_LABEL", "Fixed"),
+        hotkey_step_label: pick("TT_HOTKEY_STEP_LABEL", "Hotkey step"),
         hotkeys_break_linked_label: pick(
             "SETTINGS_HOTKEYS_BREAK_TITLE",
             "Hotkeys break linked levels",
         ),
-        overlay_timeout_label: pick("TT_OVERLAY_TIMEOUT", "Overlay"),
-        taskbar_pos_label: pick("TT_TASKBAR_POS", "Taskbar"),
-        lat_label: pick("TT_LAT", "Lat"),
-        lon_label: pick("TT_LON", "Lon"),
-        rename_label: pick("TT_RENAME", "Rename"),
+        overlay_timeout_label: pick("TT_OVERLAY_TIMEOUT_LABEL", "Overlay"),
+        taskbar_pos_label: pick("TT_TASKBAR_POS_LABEL", "Taskbar"),
+        lat_label: pick("TT_LAT_LABEL", "Lat"),
+        lon_label: pick("TT_LON_LABEL", "Lon"),
+        rename_label: pick("TT_RENAME_LABEL", "Rename"),
         theme_label: pick("SETTINGS_GENERAL_THEME_TITLE", "Theme"),
-        theme_system_label: pick("TT_THEME_SYSTEM", "System"),
-        theme_dark_label: pick("TT_THEME_DARK", "Dark"),
-        theme_light_label: pick("TT_THEME_LIGHT", "Light"),
-        backdrop_label: pick("TT_BACKDROP", "Backdrop"),
-        backdrop_mica_label: pick("TT_BACKDROP_MICA", "Mica"),
-        backdrop_acrylic_label: pick("TT_BACKDROP_ACRYLIC", "Acrylic"),
-        backdrop_solid_label: pick("TT_BACKDROP_SOLID", "Solid"),
-        overlay_style_label: pick("TT_OVERLAY_STYLE", "Overlay style"),
-        overlay_win11_label: pick("TT_OVERLAY_WIN11", "Win11"),
-        overlay_classic_label: pick("TT_OVERLAY_CLASSIC", "Classic"),
-        taskbar_auto_label: pick("TT_TASKBAR_AUTO", "Auto"),
-        taskbar_bottom_label: pick("TT_TASKBAR_BOTTOM", "Bottom"),
-        taskbar_top_label: pick("TT_TASKBAR_TOP", "Top"),
-        taskbar_left_label: pick("TT_TASKBAR_LEFT", "Left"),
-        taskbar_right_label: pick("TT_TASKBAR_RIGHT", "Right"),
-        auto_launch_label: pick(
-            "SETTINGS_GENERAL_AUTOSTART_TITLE",
-            "Launch at Windows startup",
-        ),
-        linked_brightness_label: pick("PANEL_BUTTON_LINK_LEVELS", "Linked brightness"),
-        show_percentage_label: pick("TT_SHOW_PERCENTAGE", "Show numeric percentage"),
-        compact_panel_label: pick("TT_COMPACT_PANEL", "Compact panel layout"),
-        hide_closed_lid_label: pick("TT_HIDE_CLOSED_LID", "Hide closed laptop lid"),
-        hardware_rendering_label: pick("TT_HARDWARE_RENDERING", "Hardware rendering (GPU)"),
-        use_mock_label: pick("TT_USE_MOCK", "Use mock monitors"),
-        scroll_step_label: pick("TT_SCROLL_STEP", "Scroll step (%)"),
+        theme_system_label: pick("TT_THEME_SYSTEM_LABEL", "System"),
+        theme_dark_label: pick("SETTINGS_GENERAL_THEME_DARK", "Dark"),
+        theme_light_label: pick("SETTINGS_GENERAL_THEME_LIGHT", "Light"),
+        backdrop_label: pick("TT_BACKDROP_LABEL", "Backdrop"),
+        backdrop_mica_label: pick("TT_BACKDROP_MICA_LABEL", "Mica"),
+        backdrop_acrylic_label: pick("TT_BACKDROP_ACRYLIC_LABEL", "Acrylic"),
+        backdrop_solid_label: pick("TT_BACKDROP_SOLID_LABEL", "Solid"),
+        overlay_style_label: pick("TT_OVERLAY_STYLE_LABEL", "Overlay style"),
+        overlay_win11_label: pick("TT_OVERLAY_WIN11_LABEL", "Win11"),
+        overlay_classic_label: pick("TT_OVERLAY_CLASSIC_LABEL", "Classic"),
+        taskbar_auto_label: pick("TT_TASKBAR_AUTO_LABEL", "Auto"),
+        taskbar_bottom_label: pick("TT_TASKBAR_BOTTOM_LABEL", "Bottom"),
+        taskbar_top_label: pick("TT_TASKBAR_TOP_LABEL", "Top"),
+        taskbar_left_label: pick("TT_TASKBAR_LEFT_LABEL", "Left"),
+        taskbar_right_label: pick("TT_TASKBAR_RIGHT_LABEL", "Right"),
+        auto_launch_label: pick("SETTINGS_GENERAL_STARTUP", "Launch at startup"),
+        linked_brightness_label: pick("PANEL_BUTTON_LINK_LEVELS", "Link levels"),
+        show_percentage_label: pick("TT_SHOW_PERCENTAGE_LABEL", "Show numeric percentage"),
+        compact_panel_label: pick("TT_COMPACT_PANEL_LABEL", "Compact panel layout"),
+        hide_closed_lid_label: pick("TT_HIDE_CLOSED_LID_LABEL", "Hide closed laptop lid"),
+        hardware_rendering_label: pick("TT_HARDWARE_RENDERING_LABEL", "Hardware rendering (GPU)"),
+        use_mock_label: pick("TT_USE_MOCK_LABEL", "Use mock monitors"),
+        scroll_step_label: pick("TT_SCROLL_STEP_LABEL", "Scroll step (%)"),
         feat_contrast_title: pick("PANEL_LABEL_CONTRAST", "Contrast"),
         feat_contrast_desc: pick(
             "TT_FEAT_CONTRAST_DESC",
             "Show expandable contrast slider for external displays",
         ),
-        feat_volume_title: pick("GENERIC_VOLUME", "Volume"),
+        feat_volume_title: pick("PANEL_LABEL_VOLUME", "Volume"),
         feat_volume_desc: pick(
             "TT_FEAT_VOLUME_DESC",
             "Control monitor speaker volume and mute toggle",
         ),
-        feat_input_title: pick("GENERIC_INPUT", "Input sources"),
+        feat_input_title: pick("PANEL_LABEL_INPUTS", "Inputs"),
         feat_input_desc: pick(
             "TT_FEAT_INPUT_DESC",
             "Show HDMI, DisplayPort, and USB-C input selector pills",
         ),
-        feat_power_title: pick("GENERIC_TURN_OFF_DISPLAYS", "Power & Sleep"),
+        feat_power_title: pick("PANEL_BUTTON_TURN_OFF_DISPLAYS", "Turn off displays"),
         feat_power_desc: pick(
             "TT_FEAT_POWER_DESC",
             "Show per-monitor and footer power-off buttons",
         ),
-        sun_sunrise_label: pick("TT_SUN_SUNRISE", "Sunrise"),
-        sun_sunset_label: pick("TT_SUN_SUNSET", "Sunset"),
-        sun_golden_hour_label: pick("TT_SUN_GOLDEN_HOUR", "Golden hr"),
-        sun_dusk_label: pick("TT_SUN_DUSK", "Dusk"),
+        sun_sunrise_label: pick("TT_SUN_SUNRISE_LABEL", "Sunrise"),
+        sun_sunset_label: pick("TT_SUN_SUNSET_LABEL", "Sunset"),
+        sun_golden_hour_label: pick("TT_SUN_GOLDEN_HOUR_LABEL", "Golden hr"),
+        sun_dusk_label: pick("TT_SUN_DUSK_LABEL", "Dusk"),
         default_hotkeys_title: pick("TT_DEFAULT_HOTKEYS_TITLE", "Default Global Hotkeys"),
         default_hotkeys_desc: pick(
             "TT_DEFAULT_HOTKEYS_DESC",
             "Adjusts all visible monitors with compact overlay",
         ),
-        sensor_poll_label: pick("TT_SENSOR_POLL", "Poll"),
-        mem_ui_label: pick("TT_MEM_UI", "App interface"),
-        mem_worker_label: pick("TT_MEM_WORKER", "Display service"),
-        mem_total_label: pick("TT_MEM_TOTAL", "Total"),
-        mem_ws_unit: pick("TT_MEM_WS_UNIT", "MB active"),
-        mem_private_unit: pick("TT_MEM_PRIV_UNIT", "MB private"),
-        worker_mock_label: pick("TT_WORKER_MOCK", "simulated"),
-        worker_connecting_label: pick("TT_WORKER_OFFLINE", "offline"),
+        sensor_poll_label: pick("TT_SENSOR_POLL_LABEL", "Poll"),
+        mem_ui_label: pick("TT_MEM_UI_LABEL", "App interface"),
+        mem_worker_label: pick("TT_MEM_WORKER_LABEL", "Monitor service"),
+        mem_total_label: pick("TT_MEM_TOTAL_LABEL", "Total"),
+        mem_ws_unit: pick("TT_MEM_ACTIVE_UNIT", "MB active"),
+        mem_private_unit: pick("TT_MEM_PRIVATE_UNIT", "MB private"),
+        worker_mock_label: pick("TT_WORKER_MOCK_LABEL", "fallback"),
+        worker_connecting_label: pick("TT_WORKER_CONNECTING_LABEL", "offline"),
         generate_report_label: pick("SETTINGS_GENERAL_REPORT_TITLE", "Generate Report"),
-        reenable_ddc_label: pick("TT_REENABLE_DDC", "Re-enable display control"),
-        dismiss_label: pick("TT_DISMISS", "Dismiss"),
-        language_label: pick("TT_LANGUAGE", "Language"),
+        reenable_ddc_label: pick("TT_REENABLE_DDC_LABEL", "Re-enable DDC/CI"),
+        dismiss_label: pick("GENERIC_DISMISS", "Dismiss"),
+        language_label: pick("SETTINGS_GENERAL_LANGUAGE_TITLE", "Language"),
         language_system_label: pick("TT_LANGUAGE_SYSTEM", "System language"),
         confirm_reset_label: pick("TT_CONFIRM_RESET", "Confirm reset"),
-        cancel_label: pick("TT_CANCEL", "Cancel"),
+        cancel_label: pick("GENERIC_CANCEL", "Cancel"),
         intro_title: pick("INTRO_TITLE", "Hello, Twinkle Tray!"),
         intro_instructions: pick(
             "INTRO_INSTRUCTIONS",
@@ -3857,11 +4359,66 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
             "DDC/CI Troubleshooting Guide",
         ),
         about_show_intro_label: pick("TT_ABOUT_SHOW_INTRO", "Show Intro Guide"),
+        time_transition_label: pick("TT_TIME_TRANSITION_LABEL", "Transition"),
+        speed_instant_label: pick("GENERIC_SPEED_INSTANT", "Instant"),
+        speed_slow_label: pick("GENERIC_SPEED_SLOW", "Slow"),
+        speed_medium_label: pick("GENERIC_SPEED_NORMAL", "Normal"),
+        speed_fast_label: pick("GENERIC_SPEED_FAST", "Fast"),
+        speed_very_fast_label: pick("GENERIC_SPEED_VERY_FAST", "Very fast"),
+        time_animate_label: pick("SETTINGS_TIME_ANIMATE_TITLE", "Animate between times"),
+        time_sensor_mode_label: pick("TT_TIME_SENSOR_MODE_LABEL", "Sensor Mode"),
+        time_priority_sensor_fallback_label: pick(
+            "TT_TIME_PRIORITY_SENSOR_FALLBACK",
+            "Sensor + Fallback",
+        ),
+        time_priority_schedule_first_label: pick(
+            "TT_TIME_PRIORITY_SCHEDULE_FIRST",
+            "Schedule First",
+        ),
+        time_priority_schedule_caps_label: pick(
+            "TT_TIME_PRIORITY_SCHEDULE_CAPS",
+            "Schedule Caps",
+        ),
+        time_wake_catchup_label: pick("TT_TIME_WAKE_CATCHUP_LABEL", "Wake Catch-up"),
+        hotkey_action_up_label: pick("TT_HOTKEY_ACTION_UP", "Brightness +"),
+        hotkey_action_down_label: pick("TT_HOTKEY_ACTION_DOWN", "Brightness −"),
+        hotkey_action_set_label: pick("TT_HOTKEY_ACTION_SET", "Set Level"),
+        hotkey_action_cycle_label: pick("TT_HOTKEY_ACTION_CYCLE", "Cycle Presets"),
+        hotkey_action_toggle_panel_label: pick("TT_HOTKEY_ACTION_TOGGLE_PANEL", "Toggle Panel"),
+        hotkey_action_displays_off_label: pick("TT_HOTKEY_ACTION_DISPLAYS_OFF", "Displays Off"),
+        hotkey_esc_cancel_label: pick("TT_HOTKEY_ESC_CANCEL", "Esc to cancel"),
+        hotkey_press_keys_hint: pick("SETTINGS_HOTKEYS_PRESS_KEYS_HINT", "Press keys here"),
+        hotkey_click_to_bind_label: pick("TT_HOTKEY_CLICK_TO_BIND", "Click to bind"),
+        all_displays_label: pick("GENERIC_ALL_DISPLAYS", "All Displays"),
+        sensor_err_unavailable: pick(
+            "SETTINGS_LIGHT_SENSOR_WINDOWS_NOT_FOUND",
+            "No Windows ambient light sensors found",
+        ),
+        sensor_err_permission_denied: pick(
+            "TT_SENSOR_ERR_PERMISSION_DENIED",
+            "Sensor access blocked by privacy settings",
+        ),
+        sensor_err_disconnected: pick(
+            "TT_SENSOR_ERR_DISCONNECTED",
+            "Ambient light sensor disconnected",
+        ),
+        sensor_err_invalid_reading: pick(
+            "TT_SENSOR_ERR_INVALID_READING",
+            "Sensor returned an invalid light reading",
+        ),
+        sensor_err_read_failed: pick(
+            "TT_SENSOR_ERR_READ_FAILED",
+            "Unable to read ambient light sensor",
+        ),
     }
 }
 
 fn build_tray_labels(catalog: &Catalog) -> TrayMenuLabels {
     let pick = |key: &str, fallback: &str| -> String {
+        debug_assert!(
+            UI_I18N_KEYS.contains(&key),
+            "translation key {key} must be listed in UI_I18N_KEYS"
+        );
         let s = catalog.t(key);
         if !s.is_empty() {
             s.to_string()
@@ -3872,10 +4429,10 @@ fn build_tray_labels(catalog: &Catalog) -> TrayMenuLabels {
     TrayMenuLabels {
         show_panel: pick("TT_TRAY_SHOW_PANEL", "Show Brightness Panel"),
         hide_panel: pick("TT_TRAY_HIDE_PANEL", "Hide Brightness Panel"),
-        refresh: pick("GENERIC_REFRESH", "Refresh Monitors"),
-        sleep_monitors: pick("GENERIC_TURN_OFF_DISPLAYS", "Turn Off Displays"),
-        settings: pick("SETTINGS_TITLE", "Settings..."),
-        quit: pick("GENERIC_QUIT", "Quit Twinkle Tray"),
+        refresh: pick("GENERIC_REFRESH_DISPLAYS", "Refresh displays"),
+        sleep_monitors: pick("PANEL_BUTTON_TURN_OFF_DISPLAYS", "Turn off displays"),
+        settings: pick("SETTINGS_TITLE", "Settings"),
+        quit: pick("GENERIC_QUIT", "Quit"),
     }
 }
 
@@ -3923,19 +4480,14 @@ fn register_configured_hotkeys(
         }
     }
 
-    if bindings.is_empty() {
+    let (register_default_up, register_default_down) = default_hotkeys_to_register(bindings);
+    if register_default_up {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
                 hwnd,
                 HOTKEY_UP_ID,
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 VK_UP.0 as u32,
-            );
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
-                hwnd,
-                HOTKEY_DOWN_ID,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                VK_DOWN.0 as u32,
             );
         }
         registered.push(RegisteredHotkey {
@@ -3946,6 +4498,16 @@ fn register_configured_hotkeys(
             brightness_value: 50,
             cycle_presets: Vec::new(),
         });
+    }
+    if register_default_down {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
+                hwnd,
+                HOTKEY_DOWN_ID,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                VK_DOWN.0 as u32,
+            );
+        }
         registered.push(RegisteredHotkey {
             id: HOTKEY_DOWN_ID,
             binding_id: "default_down".into(),
@@ -4274,16 +4836,25 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 }
             }
             DeferredAction::SyncAutomationTimer => {
-                let params = state
-                    .try_borrow()
-                    .ok()
-                    .map(|s| (s.panel_hwnd, s.has_active_automation()));
-                if let Some((hwnd, active)) = params {
+                let params = state.try_borrow().ok().map(|s| {
+                    (
+                        s.panel_hwnd,
+                        s.has_active_schedule(),
+                        s.has_active_light_sensor(),
+                        effective_light_sensor_polling_ms(s.settings.light_sensor.polling_ms),
+                    )
+                });
+                if let Some((hwnd, schedule_active, sensor_active, sensor_ms)) = params {
                     unsafe {
-                        if active {
+                        if schedule_active {
                             let _ = SetTimer(hwnd, TIMER_AUTOMATION, 30_000, None);
                         } else {
                             let _ = KillTimer(hwnd, TIMER_AUTOMATION);
+                        }
+                        if sensor_active {
+                            let _ = SetTimer(hwnd, TIMER_LIGHT_SENSOR, sensor_ms, None);
+                        } else {
+                            let _ = KillTimer(hwnd, TIMER_LIGHT_SENSOR);
                         }
                     }
                 }
@@ -4510,6 +5081,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             settings_writer: None,
             settings_save_rx: None,
             light_sensor_worker: None,
+            autolaunch_tx: None,
             autolaunch_rx: None,
             worker_status: if opts.mock_mode {
                 WorkerStatus::Mock
@@ -4546,6 +5118,10 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             self_mem: current_process_memory(),
             worker_mem: None,
             current_lux: None,
+            current_sensor_error: None,
+            lux_smoother: LuxSmoother::new(SENSOR_SMOOTHING_WINDOW),
+            last_sensor_target: HashMap::new(),
+            manual_sensor_overrides: HashMap::new(),
             last_toggle_time: Instant::now() - Duration::from_secs(1),
             scheduler: initial_scheduler,
             startup_schedule_checked: false,
@@ -4575,6 +5151,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             report_rx: None,
             settings_load_warning,
             settings_save_warning: None,
+            autolaunch_warning: None,
             settings_save_blocked,
             reset_confirm_pending: false,
         }));
@@ -4722,6 +5299,13 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             s.light_sensor_worker = Some(LightSensorWorker::start(Some(Box::new(move || {
                 post_app_message(panel_hwnd_raw, WM_APP_LIGHT_SENSOR);
             }))));
+            let (al_tx, al_rx) = mpsc::channel();
+            s.autolaunch_tx = Some(al_tx);
+            s.autolaunch_rx = Some(al_rx);
+            s.spawn_autolaunch_reconcile();
+            if s.has_active_light_sensor() {
+                s.request_light_sensor_poll();
+            }
             s.ipc_reaper = Some(start_ipc_reaper());
             s.taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let initial_tip = s.panel_strings.title.to_string();
@@ -4810,6 +5394,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 writer.flush_and_shutdown();
             }
             s.settings_save_rx = None;
+            s.autolaunch_tx = None;
             s.autolaunch_rx = None;
             if let Some(ipc) = s.ipc.take() {
                 ipc.shutdown();
@@ -5454,6 +6039,12 @@ unsafe extern "system" fn panel_wnd_proc(
                         .map(|mut s| s.run_automation_tick())
                         .unwrap_or_default();
                     execute_actions(state, acts);
+                } else if wparam.0 == TIMER_LIGHT_SENSOR {
+                    if let Ok(s) = state.try_borrow() {
+                        if s.has_active_light_sensor() {
+                            s.request_light_sensor_poll();
+                        }
+                    }
                 } else if wparam.0 == TIMER_TRANSITION {
                     let acts = state
                         .try_borrow_mut()
@@ -6077,12 +6668,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         .try_borrow_mut()
                         .ok()
                         .map(|mut s| {
-                            if let Some(cap) = s.hotkey_capture.take() {
-                                if let Some(hk) = s.settings.hotkeys.get_mut(cap.index) {
-                                    hk.accelerator = accel;
-                                }
-                                s.settings_layout_cache.invalidate();
-                                s.save_settings();
+                            if s.commit_hotkey_capture(accel) {
                                 vec![
                                     DeferredAction::ReregisterHotkeys,
                                     DeferredAction::RenderSettings,
@@ -6392,7 +6978,7 @@ unsafe extern "system" fn intro_wnd_proc(
 fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredAction> {
     let mut acts = Vec::new();
     let mut changed = false;
-    if let Some(cap_idx) = s.hotkey_capture.as_ref().map(|c| c.index) {
+    if let Some(cap_idx) = s.hotkey_capture_row_index() {
         if !matches!(hit, SettingsHit::HotkeyBadge(i) if i == cap_idx)
             && !matches!(hit, SettingsHit::HotkeyAdd)
         {
@@ -6470,20 +7056,7 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         }
         SettingsHit::ToggleAutoLaunch => {
             let next = !s.settings.auto_launch;
-            let panel_hwnd_raw = s.panel_hwnd.0 as isize;
-            let (tx, rx) = mpsc::channel();
-            s.autolaunch_rx = Some(rx);
-            let _ = std::thread::Builder::new()
-                .name("tt-autolaunch".to_string())
-                .spawn(move || {
-                    let res = if next {
-                        autolaunch::enable_current_exe().map(|()| true)
-                    } else {
-                        autolaunch::disable().map(|()| false)
-                    };
-                    let _ = tx.send(res.map_err(|e| e.to_string()));
-                    post_app_message(panel_hwnd_raw, WM_APP_AUTOLAUNCH);
-                });
+            s.spawn_autolaunch_update(next);
         }
         SettingsHit::ToggleLinked => {
             s.settings.linked_levels = !s.settings.linked_levels;
@@ -6795,9 +7368,9 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         }
         SettingsHit::HotkeyBadge(i) => {
             if let Some(hk) = s.settings.hotkeys.get(i) {
-                let already_this = s.hotkey_capture.as_ref().is_some_and(|c| c.index == i);
+                let already_this = s.hotkey_capture_row_index() == Some(i);
                 if !already_this {
-                    s.hotkey_capture = Some(HotkeyCaptureState {
+                    s.hotkey_capture = Some(HotkeyCaptureState::Existing {
                         index: i,
                         previous_accelerator: hk.accelerator.clone(),
                     });
@@ -6983,20 +7556,15 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             {
                 next_num += 1;
             }
-            let new_idx = s.settings.hotkeys.len();
-            s.settings.hotkeys.push(HotkeyBinding {
+            let draft = HotkeyBinding {
                 id: format!("hk_{next_num}"),
                 name: format!("Shortcut {next_num}"),
                 accelerator: String::new(),
                 action: "toggle_panel".into(),
                 enabled: true,
                 ..Default::default()
-            });
-            s.hotkey_statuses.push(HotkeyRegStatus::Unset);
-            s.hotkey_capture = Some(HotkeyCaptureState {
-                index: new_idx,
-                previous_accelerator: String::new(),
-            });
+            };
+            s.hotkey_capture = Some(HotkeyCaptureState::NewDraft(draft));
             s.settings_layout_cache.invalidate();
             let max_scroll = s.settings_layout_cached().max_scroll;
             s.settings_scroll_y = max_scroll;
@@ -7005,15 +7573,27 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         }
         SettingsHit::ToggleLightSensor => {
             s.settings.light_sensor.enabled = !s.settings.light_sensor.enabled;
+            s.reset_light_sensor_runtime_state();
+            if s.settings.light_sensor.enabled {
+                s.request_light_sensor_poll();
+            }
             acts.push(DeferredAction::SyncAutomationTimer);
             changed = true;
         }
         SettingsHit::SensorSourceWindows => {
             s.settings.light_sensor.source = "windows".into();
+            s.reset_light_sensor_runtime_state();
+            if s.settings.light_sensor.enabled {
+                s.request_light_sensor_poll();
+            }
             changed = true;
         }
         SettingsHit::SensorSourceFake => {
             s.settings.light_sensor.source = "fake".into();
+            s.reset_light_sensor_runtime_state();
+            if s.settings.light_sensor.enabled {
+                s.request_light_sensor_poll();
+            }
             changed = true;
         }
         SettingsHit::SensorMinLuxMinus => {
@@ -7421,6 +8001,10 @@ struct RenameDialogStrings {
 
 fn build_rename_dialog_strings(catalog: &Catalog) -> RenameDialogStrings {
     let pick = |key: &str, fallback: &str| -> String {
+        debug_assert!(
+            UI_I18N_KEYS.contains(&key),
+            "translation key {key} must be listed in UI_I18N_KEYS"
+        );
         let s = catalog.t(key);
         if !s.is_empty() && s != key {
             s.to_string()
@@ -7433,7 +8017,7 @@ fn build_rename_dialog_strings(catalog: &Catalog) -> RenameDialogStrings {
         label: pick("SETTINGS_MONITORS_ENTER_NAME", "Display name:"),
         ok: pick("GENERIC_OK", "OK"),
         cancel: pick("GENERIC_CANCEL", "Cancel"),
-        reset: pick("GENERIC_RESET", "Reset"),
+        reset: pick("GENERIC_CLEAR", "Clear"),
     }
 }
 
@@ -8215,6 +8799,205 @@ mod tests {
         );
         assert!(unknown.contains("External Display"));
         assert!(!unknown.contains("UNKNOWN"));
+    }
+
+    #[test]
+    fn all_referenced_ui_i18n_keys_resolve_in_en_catalog() {
+        let en = Catalog::load("en");
+        for &key in UI_I18N_KEYS {
+            let val = en.t(key);
+            assert!(
+                !val.is_empty() && val != key,
+                "missing or empty en.json entry for translation key: {key}"
+            );
+        }
+        // Exercise builders to verify debug_assert! membership for every lookup.
+        let panel = build_panel_strings(&en);
+        let tray = build_tray_labels(&en);
+        let rename = build_rename_dialog_strings(&en);
+        assert!(!panel.time_animate_label.contains("LERP"));
+        assert_eq!(
+            panel.hotkey_press_keys_hint.as_ref(),
+            en.t("SETTINGS_HOTKEYS_PRESS_KEYS_HINT")
+        );
+        assert_eq!(
+            panel.all_displays_label.as_ref(),
+            en.t("GENERIC_ALL_DISPLAYS")
+        );
+        assert_eq!(tray.refresh, en.t("GENERIC_REFRESH_DISPLAYS"));
+        assert_eq!(rename.reset, en.t("GENERIC_CLEAR"));
+    }
+
+    #[test]
+    fn light_sensor_polling_clamps_to_safe_minimum() {
+        assert_eq!(effective_light_sensor_polling_ms(0), 500);
+        assert_eq!(effective_light_sensor_polling_ms(100), 500);
+        assert_eq!(effective_light_sensor_polling_ms(500), 500);
+        assert_eq!(effective_light_sensor_polling_ms(2000), 2000);
+    }
+
+    #[test]
+    fn sensor_hysteresis_and_manual_override_pause_and_resume() {
+        let t0 = Instant::now();
+        let mut last_applied: HashMap<String, u8> = HashMap::new();
+        let mut overrides: HashMap<String, ManualSensorOverride> = HashMap::new();
+
+        // First sensor write is allowed.
+        assert!(should_apply_sensor_target(
+            "m1",
+            60,
+            Some(200.0),
+            t0,
+            &last_applied,
+            &mut overrides
+        ));
+        last_applied.insert("m1".into(), 60);
+
+        // Steady lux / 1% jitter suppressed by hysteresis deadband.
+        assert!(!should_apply_sensor_target(
+            "m1",
+            61,
+            Some(202.0),
+            t0 + Duration::from_secs(2),
+            &last_applied,
+            &mut overrides
+        ));
+        // >= 2% change passes hysteresis.
+        assert!(should_apply_sensor_target(
+            "m1",
+            62,
+            Some(210.0),
+            t0 + Duration::from_secs(4),
+            &last_applied,
+            &mut overrides
+        ));
+
+        // Record manual override at 200 lux.
+        overrides.insert(
+            "m1".into(),
+            ManualSensorOverride {
+                lux_at_override: Some(200.0),
+                overridden_at: t0,
+            },
+        );
+        // Steady ambient light keeps sensor paused.
+        assert!(!should_apply_sensor_target(
+            "m1",
+            80,
+            Some(220.0),
+            t0 + Duration::from_secs(30),
+            &last_applied,
+            &mut overrides
+        ));
+        assert!(overrides.contains_key("m1"));
+
+        // Significant lux shift (>= 25% of 200 = 50 lux) clears override and resumes.
+        assert!(should_apply_sensor_target(
+            "m1",
+            80,
+            Some(260.0),
+            t0 + Duration::from_secs(40),
+            &last_applied,
+            &mut overrides
+        ));
+        assert!(!overrides.contains_key("m1"));
+
+        // Grace window expiry also clears override even if lux stayed steady.
+        overrides.insert(
+            "m1".into(),
+            ManualSensorOverride {
+                lux_at_override: Some(200.0),
+                overridden_at: t0,
+            },
+        );
+        assert!(should_apply_sensor_target(
+            "m1",
+            80,
+            Some(200.0),
+            t0 + MANUAL_OVERRIDE_GRACE_WINDOW,
+            &last_applied,
+            &mut overrides
+        ));
+        assert!(!overrides.contains_key("m1"));
+    }
+
+    #[test]
+    fn default_hotkeys_preserved_unless_claimed_by_enabled_binding() {
+        // Empty list => both defaults active.
+        assert_eq!(default_hotkeys_to_register(&[]), (true, true));
+
+        // Unset / empty accelerator binding => both defaults remain active.
+        let unset = HotkeyBinding {
+            id: "hk_1".into(),
+            accelerator: String::new(),
+            action: "toggle_panel".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(default_hotkeys_to_register(&[unset]), (true, true));
+
+        // Custom binding on a different combo => both defaults remain active.
+        let custom = HotkeyBinding {
+            id: "hk_2".into(),
+            accelerator: "Ctrl+Alt+T".into(),
+            action: "toggle_panel".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            default_hotkeys_to_register(std::slice::from_ref(&custom)),
+            (true, true)
+        );
+
+        // Disabled binding on Ctrl+Alt+Up => default Up still active.
+        let disabled_up = HotkeyBinding {
+            id: "hk_3".into(),
+            accelerator: "Ctrl+Alt+Up".into(),
+            action: "toggle_panel".into(),
+            enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            default_hotkeys_to_register(&[custom.clone(), disabled_up]),
+            (true, true)
+        );
+
+        // Enabled binding on Ctrl+Alt+Up => only default Down remains active.
+        let enabled_up = HotkeyBinding {
+            id: "hk_4".into(),
+            accelerator: "Ctrl+Alt+Up".into(),
+            action: "toggle_panel".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            default_hotkeys_to_register(&[custom, enabled_up]),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn autolaunch_reconcile_decision_detects_missing_and_stale_paths() {
+        let expected = "\"C:\\Apps\\TwinkleTray\\twinkle-tray.exe\"";
+        assert_eq!(
+            decide_autolaunch_reconcile(None, expected),
+            AutolaunchReconcileAction::SyncDisabled
+        );
+        assert_eq!(
+            decide_autolaunch_reconcile(Some(expected), expected),
+            AutolaunchReconcileAction::UpToDate
+        );
+        assert_eq!(
+            decide_autolaunch_reconcile(
+                Some("\"c:\\apps\\twinkletray\\twinkle-tray.exe\""),
+                expected
+            ),
+            AutolaunchReconcileAction::UpToDate
+        );
+        assert_eq!(
+            decide_autolaunch_reconcile(Some("\"D:\\OldPath\\twinkle-tray.exe\""), expected),
+            AutolaunchReconcileAction::RefreshPath
+        );
     }
 
     #[test]
