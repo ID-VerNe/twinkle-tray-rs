@@ -356,6 +356,31 @@ impl HotkeyCycleState {
     }
 }
 
+/// Returns `true` for continuous ramp hotkey actions that should repeat smoothly
+/// while held (omitting Win32 `MOD_NOREPEAT`), and `false` for discrete actions
+/// that must fire once per keypress (setting `MOD_NOREPEAT`).
+pub fn hotkey_action_allows_repeat(action: &str) -> bool {
+    matches!(
+        action,
+        "brightness_up"
+            | "brightness_down"
+            | "contrast_up"
+            | "contrast_down"
+            | "volume_up"
+            | "volume_down"
+    )
+}
+
+/// Applies the action-aware `MOD_NOREPEAT` policy to a Win32 modifier bitmask.
+pub fn modifiers_for_action(modifiers: u32, action: &str) -> u32 {
+    let base = modifiers & !MOD_NOREPEAT;
+    if hotkey_action_allows_repeat(action) {
+        base
+    } else {
+        base | MOD_NOREPEAT
+    }
+}
+
 pub fn register_hotkey(hwnd: isize, id: i32, combo: HotkeyCombo) -> Result<(), PlatformError> {
     unsafe {
         RegisterHotKey(
@@ -371,4 +396,49 @@ pub fn register_hotkey(hwnd: isize, id: i32, combo: HotkeyCombo) -> Result<(), P
 pub fn unregister_hotkey(hwnd: isize, id: i32) -> Result<(), PlatformError> {
     unsafe { UnregisterHotKey(HWND(hwnd as *mut _), id) }
         .map_err(|e| PlatformError::win32("UnregisterHotKey", e.code().0 as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_ramp_actions_omit_mod_norepeat() {
+        let base = MOD_CONTROL | MOD_ALT;
+        for action in [
+            "brightness_up",
+            "brightness_down",
+            "contrast_up",
+            "contrast_down",
+            "volume_up",
+            "volume_down",
+        ] {
+            assert!(
+                hotkey_action_allows_repeat(action),
+                "{action} should allow key repeat"
+            );
+            assert_eq!(modifiers_for_action(base | MOD_NOREPEAT, action), base);
+        }
+    }
+
+    #[test]
+    fn discrete_actions_set_mod_norepeat() {
+        let base = MOD_CONTROL | MOD_ALT;
+        for action in [
+            "toggle_panel",
+            "turn_off_displays",
+            "set_brightness",
+            "cycle_brightness",
+            "toggle_mute",
+            "set_input",
+            "cycle_input",
+            "set_vcp",
+        ] {
+            assert!(
+                !hotkey_action_allows_repeat(action),
+                "{action} should disable key repeat"
+            );
+            assert_eq!(modifiers_for_action(base, action), base | MOD_NOREPEAT);
+        }
+    }
 }

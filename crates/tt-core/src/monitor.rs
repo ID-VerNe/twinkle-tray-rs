@@ -70,6 +70,7 @@ pub struct MonitorInfo {
     pub disabled: bool,
     pub position_x: Option<i32>,
     pub position_y: Option<i32>,
+    pub gdi_device_name: Option<String>,
     pub features: BTreeMap<u8, (u32, u32)>,
 }
 
@@ -107,6 +108,7 @@ impl Default for MonitorInfo {
             disabled: false,
             position_x: None,
             position_y: None,
+            gdi_device_name: None,
             features: BTreeMap::new(),
         }
     }
@@ -181,6 +183,7 @@ impl MonitorInfo {
                 disabled: false,
                 position_x: Some(0),
                 position_y: Some(0),
+                gdi_device_name: Some("\\\\.\\DISPLAY1".to_string()),
                 features: dell_features,
             },
             Self {
@@ -219,6 +222,7 @@ impl MonitorInfo {
                 disabled: false,
                 position_x: Some(1920),
                 position_y: Some(0),
+                gdi_device_name: Some("\\\\.\\DISPLAY2".to_string()),
                 features: BTreeMap::new(),
             },
         ]

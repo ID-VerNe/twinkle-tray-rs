@@ -12,9 +12,10 @@ use tt_automation::light_sensor::{
     evaluate_light_sensor_curve, LightSensorWorker, LuxSmoother, SensorError, SensorKind,
 };
 use tt_automation::power::{
-    decode_device_change, decode_power_broadcast, decode_session_change, DeviceNotificationGuard,
-    LidState, LifecycleEvent, LifecycleState, PowerEvent, PowerNotificationGuard,
-    SessionNotificationGuard,
+    decode_device_change, decode_power_broadcast, decode_session_change, query_fullscreen_active,
+    query_idle_duration_ms, query_windows_location, DeviceNotificationGuard, IdleDimmingAction,
+    IdleDimmingController, LidState, LifecycleEvent, LifecycleState, MediaPlaybackMonitor,
+    PowerEvent, PowerNotificationGuard, SessionNotificationGuard,
 };
 use tt_automation::scheduler::{
     arbitrate_automation_target, compute_transition_step, AdjustmentEvent, AdjustmentSpeed,
@@ -38,8 +39,8 @@ use tt_i18n::Catalog;
 use tt_platform::autolaunch;
 use tt_platform::cli::{BrightnessOp, CliArgs};
 use tt_platform::hotkey::{
-    apply_offset, format_accelerator, is_modifier_vk, parse_accelerator, register_hotkey,
-    unregister_hotkey, HotkeyCombo, HotkeyCycleState, MOD_ALT as HK_MOD_ALT,
+    apply_offset, format_accelerator, is_modifier_vk, modifiers_for_action, parse_accelerator,
+    register_hotkey, unregister_hotkey, HotkeyCombo, HotkeyCycleState, MOD_ALT as HK_MOD_ALT,
     MOD_CONTROL as HK_MOD_CONTROL, MOD_SHIFT as HK_MOD_SHIFT, MOD_WIN as HK_MOD_WIN,
 };
 use tt_platform::pipe::{NamedPipeServer, PipeRequest};
@@ -67,8 +68,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
     MonitorFromPoint, MonitorFromWindow, ScreenToClient, ValidateRect, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -78,32 +79,33 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PeekMessageW,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
-    SendMessageW, SendNotifyMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, BS_DEFPUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    GWLP_USERDATA, HTCLIENT, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
-    LWA_ALPHA, MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE,
-    WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_GETOBJECT, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
-    WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_LAYOUTRTL,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW,
+    LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SendMessageW, SendNotifyMessageW, SetCursor, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, BS_DEFPUSHBUTTON,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, HTCLIENT, HWND_BROADCAST,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, LWA_ALPHA, MINMAXINFO, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_GETOBJECT, WM_HOTKEY,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 use crate::a11y_tree::{
@@ -129,8 +131,8 @@ use crate::renderer::{
     IntroHit, IntroLayout, IntroRenderState, PanelBanner, PanelHit, PanelLayout, PanelLayoutCache,
     PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsLayout,
     SettingsLayoutCache, SettingsRenderState, SettingsTab, SliderKind, UpdateViewState,
-    GITHUB_REPO_URL, MIN_SETTINGS_HEIGHT_DIP, MIN_SETTINGS_WIDTH_DIP, MIN_TARGET_SIZE_DIP,
-    SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP, TROUBLESHOOTING_GUIDE_URL,
+    ACTIVE_MONITOR_TARGET, GITHUB_REPO_URL, MIN_SETTINGS_HEIGHT_DIP, MIN_SETTINGS_WIDTH_DIP,
+    MIN_TARGET_SIZE_DIP, SETTINGS_HEIGHT_DIP, SETTINGS_WIDTH_DIP, TROUBLESHOOTING_GUIDE_URL,
 };
 use crate::theme::{
     apply_dwm_styling, build_high_contrast_palette, build_palette, is_high_contrast_active,
@@ -271,6 +273,9 @@ const TIMER_WAKE_RETRY: usize = 5;
 const TIMER_TRAY_FLUSH: usize = 6;
 const TIMER_LIGHT_SENSOR: usize = 7;
 const TIMER_SLEEP_DISPLAYS: usize = 8;
+const TIMER_IDLE: usize = 9;
+const IDLE_POLL_INTERVAL_MS: u32 = 1000;
+const COMMON_INPUT_CODES: &[u16] = &[0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x1B, 0x01, 0x03];
 const SLEEP_DISPLAYS_DELAY_MS: u32 = 400;
 const MIN_LIGHT_SENSOR_POLLING_MS: u64 = 500;
 const SENSOR_SMOOTHING_WINDOW: usize = 4;
@@ -404,6 +409,9 @@ enum DeferredAction {
     SuspendHotkeys,
     ReregisterHotkeys,
     PromptMonitorRename { index: usize },
+    PromptSolarCoords,
+    PromptTimeRuleTime { index: usize },
+    PromptHotkeyVcp { index: usize },
 }
 
 #[derive(Default)]
@@ -443,6 +451,161 @@ struct RegisteredHotkey {
     target_monitor: Option<String>,
     brightness_value: u8,
     cycle_presets: Vec<u8>,
+    vcp_code: Option<u8>,
+    vcp_value: Option<u16>,
+    input_code: Option<u16>,
+}
+
+fn should_suppress_overlay(disable_overlay: bool, fullscreen_active: bool) -> bool {
+    disable_overlay || fullscreen_active
+}
+
+fn parse_solar_coordinates(lat_str: &str, lon_str: &str) -> Result<(f64, f64), &'static str> {
+    let lat = lat_str
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "Enter valid decimal numbers for latitude and longitude.")?;
+    let lon = lon_str
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "Enter valid decimal numbers for latitude and longitude.")?;
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err("Latitude must be between -90.0 and 90.0.");
+    }
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err("Longitude must be between -180.0 and 180.0.");
+    }
+    Ok((lat, lon))
+}
+
+fn parse_exact_24h_time(input: &str) -> Result<String, &'static str> {
+    let trimmed = input.trim();
+    let Some((h_str, m_str)) = trimmed.split_once(':') else {
+        return Err("Use 24-hour HH:MM format (e.g. 07:30 or 21:15).");
+    };
+    if h_str.is_empty() || h_str.len() > 2 || m_str.len() != 2 {
+        return Err("Use 24-hour HH:MM format (e.g. 07:30 or 21:15).");
+    }
+    let hour = h_str
+        .parse::<u8>()
+        .map_err(|_| "Hour must be between 00 and 23.")?;
+    let min = m_str
+        .parse::<u8>()
+        .map_err(|_| "Minute must be between 00 and 59.")?;
+    if hour > 23 || min > 59 {
+        return Err("Time must be between 00:00 and 23:59.");
+    }
+    Ok(format!("{hour:02}:{min:02}"))
+}
+
+fn parse_vcp_code_value(
+    code_str: &str,
+    val_str: &str,
+    allow_arbitrary_vcp: bool,
+) -> Result<(u8, u16), &'static str> {
+    let c_trimmed = code_str.trim();
+    let code = if let Some(hex) = c_trimmed
+        .strip_prefix("0x")
+        .or_else(|| c_trimmed.strip_prefix("0X"))
+    {
+        u8::from_str_radix(hex, 16).map_err(|_| "VCP code must be hex (e.g. 0x12).")?
+    } else {
+        c_trimmed
+            .parse::<u8>()
+            .or_else(|_| u8::from_str_radix(c_trimmed, 16))
+            .map_err(|_| "VCP code must be hex (e.g. 0x12) or 0–255.")?
+    };
+    if !is_vcp_code_allowed(code, allow_arbitrary_vcp) {
+        return Err("That VCP code is blocked for display safety.");
+    }
+    let v_trimmed = val_str.trim();
+    let val = if let Some(hex) = v_trimmed
+        .strip_prefix("0x")
+        .or_else(|| v_trimmed.strip_prefix("0X"))
+    {
+        u16::from_str_radix(hex, 16).map_err(|_| "Value must be a number (0–65535).")?
+    } else {
+        v_trimmed
+            .parse::<u16>()
+            .map_err(|_| "Value must be a number (0–65535).")?
+    };
+    Ok((code, val))
+}
+
+fn step_input_code(current: u16, delta: isize) -> u16 {
+    let cur_idx = COMMON_INPUT_CODES
+        .iter()
+        .position(|&c| c == current)
+        .unwrap_or(2) as isize;
+    let next_idx = (cur_idx + delta).rem_euclid(COMMON_INPUT_CODES.len() as isize) as usize;
+    COMMON_INPUT_CODES[next_idx]
+}
+
+fn match_monitor_by_gdi_name(monitors: &[MonitorInfo], gdi_name: &str) -> Option<usize> {
+    let needle = gdi_name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    monitors.iter().position(|m| {
+        m.gdi_device_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(needle))
+    })
+}
+
+fn hmonitor_gdi_device_name(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<String> {
+    if hmon.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let ok = unsafe {
+        GetMonitorInfoW(
+            hmon,
+            (&mut info.monitorInfo as *mut MONITORINFO).cast::<MONITORINFO>(),
+        )
+        .as_bool()
+    };
+    if !ok {
+        return None;
+    }
+    let len = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    let name = String::from_utf16_lossy(&info.szDevice[..len]);
+    (!name.is_empty()).then_some(name)
+}
+
+fn resolve_active_monitor_index(monitors: &[MonitorInfo]) -> Option<usize> {
+    unsafe {
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_ok() {
+            let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            if let Some(name) = hmonitor_gdi_device_name(hmon) {
+                if let Some(idx) = match_monitor_by_gdi_name(monitors, &name) {
+                    return Some(idx);
+                }
+            }
+        }
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if let Some(name) = hmonitor_gdi_device_name(hmon) {
+                if let Some(idx) = match_monitor_by_gdi_name(monitors, &name) {
+                    return Some(idx);
+                }
+            }
+        }
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if let Some(name) = hmonitor_gdi_device_name(hmon) {
+            if let Some(idx) = match_monitor_by_gdi_name(monitors, &name) {
+                return Some(idx);
+            }
+        }
+    }
+    monitors.iter().position(|m| !m.disabled)
 }
 
 #[derive(Debug, Clone)]
@@ -584,6 +747,9 @@ struct AppState {
     worker_status: WorkerStatus,
     monitors: Vec<MonitorInfo>,
     expanded_features: HashSet<String>,
+    expanded_time_rules: HashSet<usize>,
+    idle_controller: IdleDimmingController,
+    media_monitor: Option<MediaPlaybackMonitor>,
 
     panel_hover: PanelHit,
     panel_focus: PanelHit,
@@ -844,6 +1010,114 @@ impl AppState {
             && self.settings.light_sensor.enabled
     }
 
+    fn has_active_idle(&self) -> bool {
+        !self
+            .lifecycle
+            .is_automation_paused(self.settings.disable_on_lock_screen)
+            && self.settings.idle_detection_enabled
+    }
+
+    fn is_automation_paused_now(&self) -> bool {
+        self.lifecycle
+            .is_automation_paused(self.settings.disable_on_lock_screen)
+            || (self.settings.pause_automation_in_fullscreen && query_fullscreen_active())
+    }
+
+    fn sync_media_monitor(&mut self) {
+        if self.settings.idle_detection_enabled && self.settings.idle_block_media {
+            if self.media_monitor.is_none() {
+                self.media_monitor = Some(MediaPlaybackMonitor::start());
+            }
+        } else {
+            self.media_monitor = None;
+        }
+    }
+
+    fn sync_idle_controller_config(&mut self) -> Vec<DeferredAction> {
+        if !self.settings.idle_detection_enabled && self.idle_controller.is_dimmed() {
+            if let IdleDimmingAction::Restore(saved) = self.idle_controller.poll(
+                0,
+                false,
+                self.settings.idle_timeout_minutes,
+                false,
+                &[],
+                self.settings.idle_brightness,
+            ) {
+                return self.restore_idle_brightness_snapshot(&saved);
+            }
+        }
+        Vec::new()
+    }
+
+    fn restore_idle_brightness_snapshot(&mut self, saved: &[(String, u8)]) -> Vec<DeferredAction> {
+        let mut changed = false;
+        for (id, level) in saved {
+            if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
+                if !self.monitors[idx].disabled && self.dispatch_brightness_route(idx, *level, true)
+                {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.update_tray_tooltip();
+            vec![DeferredAction::RenderPanel, DeferredAction::RenderSettings]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn poll_idle_dimming(&mut self) -> Vec<DeferredAction> {
+        if !self.has_active_idle() {
+            return Vec::new();
+        }
+        let idle_ms = query_idle_duration_ms().unwrap_or(0);
+        let fullscreen_blocked = self.settings.idle_block_fullscreen && query_fullscreen_active();
+        let media_blocked = self.settings.idle_block_media
+            && self
+                .media_monitor
+                .as_ref()
+                .is_some_and(MediaPlaybackMonitor::is_media_playing);
+        let blocked = fullscreen_blocked || media_blocked;
+        let snapshot: Vec<(String, u8)> = self
+            .monitors
+            .iter()
+            .filter(|m| !m.disabled)
+            .map(|m| (m.id.clone(), m.brightness))
+            .collect();
+        match self.idle_controller.poll(
+            idle_ms,
+            self.settings.idle_detection_enabled,
+            self.settings.idle_timeout_minutes,
+            blocked,
+            &snapshot,
+            self.settings.idle_brightness,
+        ) {
+            IdleDimmingAction::None => Vec::new(),
+            IdleDimmingAction::DimTo(level) => {
+                let mut acts = Vec::new();
+                if self.cancel_all_transitions() {
+                    acts.push(DeferredAction::SyncTransitionTimer);
+                }
+                let mut changed = false;
+                for idx in 0..self.monitors.len() {
+                    if !self.monitors[idx].disabled
+                        && self.dispatch_brightness_route(idx, level, true)
+                    {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.update_tray_tooltip();
+                    acts.push(DeferredAction::RenderPanel);
+                    acts.push(DeferredAction::RenderSettings);
+                }
+                acts
+            }
+            IdleDimmingAction::Restore(saved) => self.restore_idle_brightness_snapshot(&saved),
+        }
+    }
+
     fn reload_localization(&mut self) {
         self.catalog = Catalog::load_for_setting(&self.settings.language);
         self.is_rtl = self.catalog.is_rtl();
@@ -935,6 +1209,7 @@ impl AppState {
     }
 
     fn record_manual_brightness_override(&mut self, monitor_id: &str) {
+        self.idle_controller.on_manual_brightness_change();
         if !self.settings.light_sensor.enabled {
             return;
         }
@@ -1340,14 +1615,18 @@ impl AppState {
             self.settings.hotkeys.len() + usize::from(self.pending_hotkey_draft().is_some());
         let monitors_empty_reason =
             classify_monitors_tab_empty_state(&self.monitors, &self.settings);
+        let expanded_rules: Vec<bool> = (0..self.settings.adjustment_times.len())
+            .map(|i| self.expanded_time_rules.contains(&i))
+            .collect();
         self.settings_layout_cache
-            .get_or_compute_with_sidebar_scroll(
+            .get_or_compute_with_expanded_rules(
                 w,
                 h,
                 self.settings_tab,
                 self.monitors.len(),
                 monitors_empty_reason,
                 self.settings.adjustment_times.len(),
+                &expanded_rules,
                 hotkey_count,
                 &conflicts,
                 self.settings_scroll_y,
@@ -1615,15 +1894,19 @@ impl AppState {
         let capturing_hotkey = self.hotkey_capture_row_index();
         let monitors_empty_reason =
             classify_monitors_tab_empty_state(&self.monitors, &self.settings);
+        let expanded_rules: Vec<bool> = (0..self.settings.adjustment_times.len())
+            .map(|i| self.expanded_time_rules.contains(&i))
+            .collect();
         let layout = self
             .settings_layout_cache
-            .get_or_compute_with_sidebar_scroll(
+            .get_or_compute_with_expanded_rules(
                 sw,
                 sh,
                 self.settings_tab,
                 self.monitors.len(),
                 monitors_empty_reason,
                 self.settings.adjustment_times.len(),
+                &expanded_rules,
                 hotkey_count,
                 &conflicts,
                 self.settings_scroll_y,
@@ -1803,6 +2086,9 @@ impl AppState {
     }
 
     fn compute_overlay_rect(&self) -> Option<(HWND, i32, i32, i32, i32, u32)> {
+        if should_suppress_overlay(self.settings.disable_overlay, query_fullscreen_active()) {
+            return None;
+        }
         let visible = self.panel_visible_monitors();
         if visible.is_empty() {
             return None;
@@ -3355,9 +3641,24 @@ impl AppState {
     }
 
     fn find_monitor_index_by_target(&self, target: &str) -> Option<usize> {
+        if target == ACTIVE_MONITOR_TARGET {
+            return resolve_active_monitor_index(&self.monitors);
+        }
         self.monitors
             .iter()
             .position(|m| m.key == target || m.id == target)
+    }
+
+    fn target_monitor_indices(&self, target_monitor: Option<&str>) -> Vec<usize> {
+        if let Some(target) = target_monitor {
+            self.find_monitor_index_by_target(target)
+                .into_iter()
+                .collect()
+        } else {
+            (0..self.monitors.len())
+                .filter(|&i| !self.monitors[i].disabled)
+                .collect()
+        }
     }
 
     fn handle_hotkey_delta_target(
@@ -3501,6 +3802,188 @@ impl AppState {
         Vec::new()
     }
 
+    fn handle_hotkey_contrast_delta(
+        &mut self,
+        sign: i32,
+        target_monitor: Option<&str>,
+    ) -> Vec<DeferredAction> {
+        let step = self.settings.hotkey_percent.clamp(1, 50) as i32 * sign;
+        let indices = self.target_monitor_indices(target_monitor);
+        let mut changed = false;
+        for idx in indices {
+            let Some(m) = self.monitors.get_mut(idx) else {
+                continue;
+            };
+            if m.disabled || !m.supports_contrast {
+                continue;
+            }
+            let next = (m.contrast as i32 + step).clamp(0, 100) as u8;
+            if next != m.contrast {
+                m.contrast = next;
+                let id = m.id.clone();
+                if let Some(ipc) = self.ipc.as_ref() {
+                    ipc.set_contrast(id, next);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            vec![DeferredAction::RenderPanel]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn handle_hotkey_volume_delta(
+        &mut self,
+        sign: i32,
+        target_monitor: Option<&str>,
+    ) -> Vec<DeferredAction> {
+        let step = self.settings.hotkey_percent.clamp(1, 50) as i32 * sign;
+        let indices = self.target_monitor_indices(target_monitor);
+        let mut changed = false;
+        for idx in indices {
+            let Some(m) = self.monitors.get_mut(idx) else {
+                continue;
+            };
+            if m.disabled || !m.supports_volume {
+                continue;
+            }
+            let next = (m.volume as i32 + step).clamp(0, 100) as u8;
+            if next != m.volume {
+                m.volume = next;
+                let id = m.id.clone();
+                if let Some(ipc) = self.ipc.as_ref() {
+                    ipc.set_volume(id, next);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            vec![DeferredAction::RenderPanel]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn handle_hotkey_toggle_mute(&mut self, target_monitor: Option<&str>) -> Vec<DeferredAction> {
+        let indices = self.target_monitor_indices(target_monitor);
+        let mut changed = false;
+        for idx in indices {
+            let Some(m) = self.monitors.get_mut(idx) else {
+                continue;
+            };
+            if m.disabled || (!m.supports_mute && !m.supports_volume) {
+                continue;
+            }
+            let next = !m.muted;
+            m.muted = next;
+            let id = m.id.clone();
+            if let Some(ipc) = self.ipc.as_ref() {
+                ipc.set_mute(id, next);
+            }
+            changed = true;
+        }
+        if changed {
+            vec![DeferredAction::RenderPanel]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn handle_hotkey_set_input(
+        &mut self,
+        input_code: u16,
+        target_monitor: Option<&str>,
+    ) -> Vec<DeferredAction> {
+        let indices = self.target_monitor_indices(target_monitor);
+        let mut changed = false;
+        for idx in indices {
+            let Some(m) = self.monitors.get_mut(idx) else {
+                continue;
+            };
+            if m.disabled || m.is_internal {
+                continue;
+            }
+            if !m.inputs.is_empty() && !m.inputs.iter().any(|inp| inp.code == input_code) {
+                continue;
+            }
+            m.current_input = Some(input_code);
+            let id = m.id.clone();
+            if let Some(ipc) = self.ipc.as_ref() {
+                ipc.set_input(id, input_code);
+            }
+            changed = true;
+        }
+        if changed {
+            vec![DeferredAction::RenderPanel]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn handle_hotkey_cycle_input(&mut self, target_monitor: Option<&str>) -> Vec<DeferredAction> {
+        let indices = self.target_monitor_indices(target_monitor);
+        let mut changed = false;
+        for idx in indices {
+            let Some(m) = self.monitors.get_mut(idx) else {
+                continue;
+            };
+            if m.disabled || m.inputs.is_empty() {
+                continue;
+            }
+            let next_idx = m
+                .current_input
+                .and_then(|cur| m.inputs.iter().position(|inp| inp.code == cur))
+                .map(|pos| (pos + 1) % m.inputs.len())
+                .unwrap_or(0);
+            let next_code = m.inputs[next_idx].code;
+            m.current_input = Some(next_code);
+            let id = m.id.clone();
+            if let Some(ipc) = self.ipc.as_ref() {
+                ipc.set_input(id, next_code);
+            }
+            changed = true;
+        }
+        if changed {
+            vec![DeferredAction::RenderPanel]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn handle_hotkey_set_vcp(
+        &mut self,
+        vcp_code: Option<u8>,
+        vcp_value: Option<u16>,
+        target_monitor: Option<&str>,
+    ) -> Vec<DeferredAction> {
+        let allow_arbitrary = self.settings.allow_arbitrary_vcp;
+        let Some(code) = vcp_code.filter(|&c| is_vcp_code_allowed(c, allow_arbitrary)) else {
+            return Vec::new();
+        };
+        let val = vcp_value.unwrap_or(50);
+        let indices = self.target_monitor_indices(target_monitor);
+        let mut sent = false;
+        for idx in indices {
+            let Some(m) = self.monitors.get(idx) else {
+                continue;
+            };
+            if m.disabled || m.is_internal {
+                continue;
+            }
+            if let Some(ipc) = self.ipc.as_ref() {
+                ipc.set_vcp_feature(m.id.clone(), code, val);
+                sent = true;
+            }
+        }
+        if sent {
+            vec![DeferredAction::RenderPanel]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn handle_hotkey_action(&mut self, hk: &RegisteredHotkey) -> Vec<DeferredAction> {
         match hk.action.as_str() {
             "brightness_up" => self.handle_hotkey_delta_target(1, hk.target_monitor.as_deref()),
@@ -3515,6 +3998,19 @@ impl AppState {
             ),
             "turn_off_displays" => {
                 self.handle_hotkey_turn_off_displays(hk.target_monitor.as_deref())
+            }
+            "contrast_up" => self.handle_hotkey_contrast_delta(1, hk.target_monitor.as_deref()),
+            "contrast_down" => self.handle_hotkey_contrast_delta(-1, hk.target_monitor.as_deref()),
+            "volume_up" => self.handle_hotkey_volume_delta(1, hk.target_monitor.as_deref()),
+            "volume_down" => self.handle_hotkey_volume_delta(-1, hk.target_monitor.as_deref()),
+            "toggle_mute" => self.handle_hotkey_toggle_mute(hk.target_monitor.as_deref()),
+            "set_input" => self.handle_hotkey_set_input(
+                hk.input_code.unwrap_or(0x11),
+                hk.target_monitor.as_deref(),
+            ),
+            "cycle_input" => self.handle_hotkey_cycle_input(hk.target_monitor.as_deref()),
+            "set_vcp" => {
+                self.handle_hotkey_set_vcp(hk.vcp_code, hk.vcp_value, hk.target_monitor.as_deref())
             }
             _ => Vec::new(),
         }
@@ -3738,8 +4234,8 @@ impl AppState {
             TickOptions {
                 force: true,
                 instant: true,
-                paused: false,
-                user_idle_dimmed: false,
+                paused: self.is_automation_paused_now(),
+                user_idle_dimmed: self.idle_controller.is_dimmed(),
             },
         ) {
             self.apply_scheduled_action(&action)
@@ -3858,6 +4354,17 @@ impl AppState {
     }
 
     fn apply_automation_arbitration(&mut self, sensor_target: Option<u8>) -> Vec<DeferredAction> {
+        let paused = self.is_automation_paused_now();
+        let user_idle_dimmed = self.idle_controller.is_dimmed();
+        if paused || user_idle_dimmed {
+            return Vec::new();
+        }
+        let tick_opts = TickOptions {
+            force: false,
+            instant: false,
+            paused,
+            user_idle_dimmed,
+        };
         let has_schedule = self.settings.adjustment_times.iter().any(|r| r.enabled);
         let snap = windows_local_time_snapshot();
         let mode = to_arbitration_mode(self.settings.automation_priority);
@@ -3886,7 +4393,7 @@ impl AppState {
                     if let Some(action) = self.scheduler.evaluate_tick_with_tz(
                         &snap,
                         windows_utc_offset_minutes,
-                        TickOptions::default(),
+                        tick_opts,
                     ) {
                         self.apply_scheduled_action(&action)
                     } else {
@@ -3901,7 +4408,7 @@ impl AppState {
                     if let Some(action) = self.scheduler.evaluate_tick_with_tz(
                         &snap,
                         windows_utc_offset_minutes,
-                        TickOptions::default(),
+                        tick_opts,
                     ) {
                         self.apply_scheduled_action(&action)
                     } else {
@@ -4484,6 +4991,15 @@ const UI_I18N_KEYS: &[&str] = &[
     "TT_TRAY_MIDDLE_SLEEP_LABEL",
     "TT_TRAY_MIDDLE_REFRESH_LABEL",
     "TT_SORT_BY_LAYOUT_LABEL",
+    "SETTINGS_GENERAL_DIS_OVERLAY_TITLE",
+    "SETTINGS_TIME_STARTUP_TITLE",
+    "SETTINGS_TIME_SUN_GET",
+    "SETTINGS_TIME_IDLE_TITLE",
+    "SETTINGS_TIME_IDLE_FS_TITLE",
+    "SETTINGS_TIME_IDLE_MEDIA_TITLE",
+    "SETTINGS_TIME_LAT",
+    "SETTINGS_TIME_LONG",
+    "GENERIC_SAVE",
 ];
 
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
@@ -4605,6 +5121,7 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         taskbar_scroll_tray_label: pick("TT_TASKBAR_SCROLL_TRAY_LABEL", "Tray icon"),
         taskbar_scroll_full_label: pick("TT_TASKBAR_SCROLL_FULL_LABEL", "Taskbar"),
         invert_scroll_label: pick("TT_INVERT_SCROLL_LABEL", "Invert scroll direction"),
+        disable_overlay_label: pick("SETTINGS_GENERAL_DIS_OVERLAY_TITLE", "Disable overlay"),
         tray_middle_click_label: pick("TT_TRAY_MIDDLE_CLICK_LABEL", "Tray middle-click"),
         tray_middle_none_label: pick("TT_TRAY_MIDDLE_NONE_LABEL", "None"),
         tray_middle_toggle_label: pick("TT_TRAY_MIDDLE_TOGGLE_LABEL", "Toggle panel"),
@@ -4694,7 +5211,10 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         speed_fast_label: pick("GENERIC_SPEED_FAST", "Fast"),
         speed_very_fast_label: pick("GENERIC_SPEED_VERY_FAST", "Very fast"),
         time_animate_label: pick("SETTINGS_TIME_ANIMATE_TITLE", "Animate between times"),
+        time_animate_hint: Cow::Borrowed("Smoothly blends brightness between scheduled rules"),
+        time_startup_check_label: pick("SETTINGS_TIME_STARTUP_TITLE", "Check at app startup"),
         time_sensor_mode_label: pick("TT_TIME_SENSOR_MODE_LABEL", "Sensor Mode"),
+        time_priority_hint: Cow::Borrowed("Choose how ambient light sensor and schedule combine"),
         time_priority_sensor_fallback_label: pick(
             "TT_TIME_PRIORITY_SENSOR_FALLBACK",
             "Sensor + Fallback",
@@ -4708,12 +5228,41 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
             "Schedule Caps",
         ),
         time_wake_catchup_label: pick("TT_TIME_WAKE_CATCHUP_LABEL", "Wake Catch-up"),
+        time_wake_window_label: Cow::Borrowed("Wake Window"),
+        time_monitors_label: Cow::Borrowed("Monitors"),
+        time_offset_label: Cow::Borrowed("Offset"),
+        time_edit_label: Cow::Borrowed("Edit time"),
+        sun_coords_edit_label: Cow::Borrowed("Edit solar coordinates"),
+        sun_get_location_label: pick("SETTINGS_TIME_SUN_GET", "Get coordinates"),
+        time_idle_title: pick("SETTINGS_TIME_IDLE_TITLE", "Idle Detection"),
+        time_idle_enable_label: Cow::Borrowed("Dim displays when idle"),
+        time_idle_timeout_label: Cow::Borrowed("Idle timeout"),
+        time_idle_bright_label: Cow::Borrowed("Idle brightness"),
+        time_idle_fs_label: pick(
+            "SETTINGS_TIME_IDLE_FS_TITLE",
+            "Fullscreen apps block idle detection",
+        ),
+        time_idle_media_label: pick(
+            "SETTINGS_TIME_IDLE_MEDIA_TITLE",
+            "Media blocks idle detection",
+        ),
+        time_pause_fs_label: Cow::Borrowed("Pause schedule in fullscreen"),
         hotkey_action_up_label: pick("TT_HOTKEY_ACTION_UP", "Brightness +"),
         hotkey_action_down_label: pick("TT_HOTKEY_ACTION_DOWN", "Brightness −"),
         hotkey_action_set_label: pick("TT_HOTKEY_ACTION_SET", "Set Level"),
         hotkey_action_cycle_label: pick("TT_HOTKEY_ACTION_CYCLE", "Cycle Presets"),
         hotkey_action_toggle_panel_label: pick("TT_HOTKEY_ACTION_TOGGLE_PANEL", "Toggle Panel"),
         hotkey_action_displays_off_label: pick("TT_HOTKEY_ACTION_DISPLAYS_OFF", "Displays Off"),
+        hotkey_action_contrast_up_label: Cow::Borrowed("Contrast +"),
+        hotkey_action_contrast_down_label: Cow::Borrowed("Contrast −"),
+        hotkey_action_volume_up_label: Cow::Borrowed("Volume +"),
+        hotkey_action_volume_down_label: Cow::Borrowed("Volume −"),
+        hotkey_action_toggle_mute_label: Cow::Borrowed("Toggle Mute"),
+        hotkey_action_set_input_label: Cow::Borrowed("Set Input"),
+        hotkey_action_cycle_input_label: Cow::Borrowed("Cycle Input"),
+        hotkey_action_set_vcp_label: Cow::Borrowed("Set VCP"),
+        hotkey_vcp_edit_label: Cow::Borrowed("Edit VCP code & value"),
+        active_monitor_label: Cow::Borrowed("Active Monitor"),
         hotkey_esc_cancel_label: pick("TT_HOTKEY_ESC_CANCEL", "Esc to cancel"),
         hotkey_press_keys_hint: pick("SETTINGS_HOTKEYS_PRESS_KEYS_HINT", "Press keys here"),
         hotkey_click_to_bind_label: pick("TT_HOTKEY_CLICK_TO_BIND", "Click to bind"),
@@ -4814,7 +5363,11 @@ fn register_configured_hotkeys(
             statuses.push(HotkeyRegStatus::Duplicate);
             continue;
         }
-        if register_hotkey(hwnd.0 as isize, next_id, combo).is_ok() {
+        let effective_combo = HotkeyCombo {
+            modifiers: modifiers_for_action(combo.modifiers, &b.action),
+            vk: combo.vk,
+        };
+        if register_hotkey(hwnd.0 as isize, next_id, effective_combo).is_ok() {
             registered.push(RegisteredHotkey {
                 id: next_id,
                 binding_id: b.id.clone(),
@@ -4822,6 +5375,9 @@ fn register_configured_hotkeys(
                 target_monitor: b.target_monitor.clone(),
                 brightness_value: b.brightness_value,
                 cycle_presets: b.cycle_presets.clone(),
+                vcp_code: b.vcp_code,
+                vcp_value: b.vcp_value,
+                input_code: b.input_code,
             });
             next_id += 1;
             statuses.push(HotkeyRegStatus::Registered);
@@ -4832,11 +5388,15 @@ fn register_configured_hotkeys(
 
     let (register_default_up, register_default_down) = default_hotkeys_to_register(bindings);
     if register_default_up {
+        let up_mods = HOT_KEY_MODIFIERS(modifiers_for_action(
+            (MOD_CONTROL | MOD_ALT).0,
+            "brightness_up",
+        ));
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
                 hwnd,
                 HOTKEY_UP_ID,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                up_mods,
                 VK_UP.0 as u32,
             );
         }
@@ -4847,14 +5407,21 @@ fn register_configured_hotkeys(
             target_monitor: None,
             brightness_value: 50,
             cycle_presets: Vec::new(),
+            vcp_code: None,
+            vcp_value: None,
+            input_code: None,
         });
     }
     if register_default_down {
+        let down_mods = HOT_KEY_MODIFIERS(modifiers_for_action(
+            (MOD_CONTROL | MOD_ALT).0,
+            "brightness_down",
+        ));
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
                 hwnd,
                 HOTKEY_DOWN_ID,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                down_mods,
                 VK_DOWN.0 as u32,
             );
         }
@@ -4865,6 +5432,9 @@ fn register_configured_hotkeys(
             target_monitor: None,
             brightness_value: 50,
             cycle_presets: Vec::new(),
+            vcp_code: None,
+            vcp_value: None,
+            input_code: None,
         });
     }
 
@@ -5204,15 +5774,20 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 }
             }
             DeferredAction::SyncAutomationTimer => {
-                let params = state.try_borrow().ok().map(|s| {
+                let mut followups = Vec::new();
+                let params = state.try_borrow_mut().ok().map(|mut s| {
+                    s.sync_media_monitor();
+                    followups = s.sync_idle_controller_config();
                     (
                         s.panel_hwnd,
                         s.has_active_schedule(),
                         s.has_active_light_sensor(),
+                        s.has_active_idle(),
                         effective_light_sensor_polling_ms(s.settings.light_sensor.polling_ms),
                     )
                 });
-                if let Some((hwnd, schedule_active, sensor_active, sensor_ms)) = params {
+                if let Some((hwnd, schedule_active, sensor_active, idle_active, sensor_ms)) = params
+                {
                     unsafe {
                         if schedule_active {
                             let _ = SetTimer(hwnd, TIMER_AUTOMATION, 30_000, None);
@@ -5224,7 +5799,15 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         } else {
                             let _ = KillTimer(hwnd, TIMER_LIGHT_SENSOR);
                         }
+                        if idle_active {
+                            let _ = SetTimer(hwnd, TIMER_IDLE, IDLE_POLL_INTERVAL_MS, None);
+                        } else {
+                            let _ = KillTimer(hwnd, TIMER_IDLE);
+                        }
                     }
+                }
+                if !followups.is_empty() {
+                    execute_actions(state, followups);
                 }
             }
             DeferredAction::SyncWakeRetryTimer(delay_ms) => {
@@ -5334,6 +5917,163 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         s.save_settings();
                         s.render_settings();
                         s.render_panel();
+                    }
+                }
+            }
+            DeferredAction::PromptSolarCoords => {
+                let info = state.try_borrow().ok().map(|s| {
+                    (
+                        s.settings_hwnd,
+                        s.settings.suncalc_lat,
+                        s.settings.suncalc_lon,
+                        s.panel_strings.sun_coords_edit_label.to_string(),
+                        s.panel_strings.sun_get_location_label.to_string(),
+                        s.catalog.t("SETTINGS_TIME_LAT").to_string(),
+                        s.catalog.t("SETTINGS_TIME_LONG").to_string(),
+                        s.catalog.t("GENERIC_SAVE").to_string(),
+                        s.panel_strings.cancel_label.to_string(),
+                        s.is_rtl,
+                        s.text_scale,
+                    )
+                });
+                let Some((
+                    owner,
+                    lat,
+                    lon,
+                    title,
+                    get_loc_lbl,
+                    lat_lbl,
+                    lon_lbl,
+                    save_lbl,
+                    cancel_lbl,
+                    is_rtl,
+                    text_scale,
+                )) = info
+                else {
+                    continue;
+                };
+                if let Some((new_lat, new_lon)) = prompt_coordinates_dialog(
+                    owner,
+                    lat,
+                    lon,
+                    &title,
+                    &get_loc_lbl,
+                    &lat_lbl,
+                    &lon_lbl,
+                    &save_lbl,
+                    &cancel_lbl,
+                    is_rtl,
+                    text_scale,
+                ) {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.settings.suncalc_lat = new_lat;
+                        s.settings.suncalc_lon = new_lon;
+                        s.sync_scheduler_config();
+                        s.save_settings();
+                        s.render_settings();
+                    }
+                }
+            }
+            DeferredAction::PromptTimeRuleTime { index } => {
+                let info = state.try_borrow().ok().and_then(|s| {
+                    let rule = s.settings.adjustment_times.get(index)?;
+                    if rule.sun_event.is_some() {
+                        return None;
+                    }
+                    Some((
+                        s.settings_hwnd,
+                        rule.time.clone(),
+                        s.panel_strings.time_edit_label.to_string(),
+                        s.catalog.t("GENERIC_SAVE").to_string(),
+                        s.panel_strings.cancel_label.to_string(),
+                        s.is_rtl,
+                        s.text_scale,
+                    ))
+                });
+                let Some((owner, current_time, title, save_lbl, cancel_lbl, is_rtl, text_scale)) =
+                    info
+                else {
+                    continue;
+                };
+                if let Some(new_time) = prompt_time_dialog(
+                    owner,
+                    &current_time,
+                    &title,
+                    &save_lbl,
+                    &cancel_lbl,
+                    is_rtl,
+                    text_scale,
+                ) {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        if let Some(rule) = s.settings.adjustment_times.get_mut(index) {
+                            rule.time = new_time;
+                            s.sync_scheduler_config();
+                            s.save_settings();
+                            s.render_settings();
+                        }
+                    }
+                }
+            }
+            DeferredAction::PromptHotkeyVcp { index } => {
+                let info = state.try_borrow().ok().and_then(|s| {
+                    let hk = s.settings.hotkeys.get(index)?;
+                    if hk.action != "set_vcp" {
+                        return None;
+                    }
+                    Some((
+                        s.settings_hwnd,
+                        hk.vcp_code.unwrap_or(0x12),
+                        hk.vcp_value.unwrap_or(50),
+                        s.settings.allow_arbitrary_vcp,
+                        s.panel_strings.hotkey_vcp_edit_label.to_string(),
+                        s.catalog.t("GENERIC_SAVE").to_string(),
+                        s.panel_strings.cancel_label.to_string(),
+                        s.is_rtl,
+                        s.text_scale,
+                    ))
+                });
+                let Some((
+                    owner,
+                    code,
+                    val,
+                    allow_arbitrary_vcp,
+                    title,
+                    save_lbl,
+                    cancel_lbl,
+                    is_rtl,
+                    text_scale,
+                )) = info
+                else {
+                    continue;
+                };
+                if let Some((new_code, new_val)) = prompt_vcp_dialog(
+                    owner,
+                    code,
+                    val,
+                    allow_arbitrary_vcp,
+                    &title,
+                    &save_lbl,
+                    &cancel_lbl,
+                    is_rtl,
+                    text_scale,
+                ) {
+                    let mut rereg = false;
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        if let Some(hk) = s.settings.hotkeys.get_mut(index) {
+                            hk.vcp_code = Some(new_code);
+                            hk.vcp_value = Some(new_val);
+                            s.save_settings();
+                            rereg = true;
+                        }
+                    }
+                    if rereg {
+                        execute_actions(
+                            state,
+                            vec![
+                                DeferredAction::ReregisterHotkeys,
+                                DeferredAction::RenderSettings,
+                            ],
+                        );
                     }
                 }
             }
@@ -5465,6 +6205,9 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             },
             monitors: initial_monitors,
             expanded_features: HashSet::new(),
+            expanded_time_rules: HashSet::new(),
+            idle_controller: IdleDimmingController::new(),
+            media_monitor: None,
             panel_hover: PanelHit::None,
             panel_focus: PanelHit::None,
             panel_tooltip_dismissed_for: None,
@@ -6481,6 +7224,13 @@ unsafe extern "system" fn panel_wnd_proc(
                         .try_borrow_mut()
                         .ok()
                         .map(|mut s| s.handle_wake_retry_timer())
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                } else if wparam.0 == TIMER_IDLE {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.poll_idle_dimming())
                         .unwrap_or_default();
                     execute_actions(state, acts);
                 }
@@ -7657,6 +8407,13 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             s.settings.invert_scroll = !s.settings.invert_scroll;
             changed = true;
         }
+        SettingsHit::ToggleDisableOverlay => {
+            s.settings.disable_overlay = !s.settings.disable_overlay;
+            if s.settings.disable_overlay {
+                acts.push(DeferredAction::HideOverlay);
+            }
+            changed = true;
+        }
         SettingsHit::TrayMiddleClickCycle => {
             s.settings.tray_middle_click_action = match s.settings.tray_middle_click_action {
                 TrayMiddleClickAction::None => TrayMiddleClickAction::TogglePanel,
@@ -7787,20 +8544,76 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         }
         SettingsHit::TimeRuleTimeMinus(i) => {
             if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
-                let next = (mins + 1440 - 30) % 1440;
-                r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                if r.sun_event.is_some() {
+                    r.offset_minutes = (r.offset_minutes - 5).clamp(-120, 120);
+                } else {
+                    let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
+                    let next = (mins + 1440 - 5) % 1440;
+                    r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                }
                 s.sync_scheduler_config();
                 changed = true;
             }
         }
+        SettingsHit::TimeRuleEditTime(i) => {
+            if s.settings
+                .adjustment_times
+                .get(i)
+                .is_some_and(|r| r.sun_event.is_none())
+            {
+                acts.push(DeferredAction::PromptTimeRuleTime { index: i });
+            }
+        }
         SettingsHit::TimeRuleTimePlus(i) => {
             if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
-                let next = (mins + 30) % 1440;
-                r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                if r.sun_event.is_some() {
+                    r.offset_minutes = (r.offset_minutes + 5).clamp(-120, 120);
+                } else {
+                    let mins = tt_automation::scheduler::parse_time(&r.time).unwrap_or(480);
+                    let next = (mins + 5) % 1440;
+                    r.time = format!("{:02}:{:02}", next / 60, next % 60);
+                }
                 s.sync_scheduler_config();
                 changed = true;
+            }
+        }
+        SettingsHit::TimeRuleMonitorsToggle(i) => {
+            if i < s.settings.adjustment_times.len() {
+                if !s.expanded_time_rules.remove(&i) {
+                    s.expanded_time_rules.insert(i);
+                }
+                s.settings_layout_cache.invalidate();
+                acts.push(DeferredAction::RenderSettings);
+            }
+        }
+        SettingsHit::TimeRuleMonitorMinus(i, mi) => {
+            if let Some(key) = s.monitors.get(mi).map(|m| m.key.clone()) {
+                if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                    let cur = r
+                        .individual_monitors
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(r.brightness);
+                    let next = cur.saturating_sub(5);
+                    r.individual_monitors.insert(key, next);
+                    s.sync_scheduler_config();
+                    changed = true;
+                }
+            }
+        }
+        SettingsHit::TimeRuleMonitorPlus(i, mi) => {
+            if let Some(key) = s.monitors.get(mi).map(|m| m.key.clone()) {
+                if let Some(r) = s.settings.adjustment_times.get_mut(i) {
+                    let cur = r
+                        .individual_monitors
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(r.brightness);
+                    let next = (cur + 5).min(100);
+                    r.individual_monitors.insert(key, next);
+                    s.sync_scheduler_config();
+                    changed = true;
+                }
             }
         }
         SettingsHit::TimeRuleBrightMinus(i) => {
@@ -7820,6 +8633,20 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         SettingsHit::TimeRuleRemove(i) => {
             if i < s.settings.adjustment_times.len() {
                 s.settings.adjustment_times.remove(i);
+                s.expanded_time_rules = s
+                    .expanded_time_rules
+                    .iter()
+                    .filter_map(|&idx| {
+                        if idx == i {
+                            None
+                        } else if idx > i {
+                            Some(idx - 1)
+                        } else {
+                            Some(idx)
+                        }
+                    })
+                    .collect();
+                s.settings_layout_cache.invalidate();
                 s.sync_scheduler_config();
                 acts.push(DeferredAction::SyncAutomationTimer);
                 changed = true;
@@ -7993,8 +8820,27 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
                     "set_brightness" => "cycle_brightness".into(),
                     "cycle_brightness" => "toggle_panel".into(),
                     "toggle_panel" => "turn_off_displays".into(),
+                    "turn_off_displays" => "contrast_up".into(),
+                    "contrast_up" => "contrast_down".into(),
+                    "contrast_down" => "volume_up".into(),
+                    "volume_up" => "volume_down".into(),
+                    "volume_down" => "toggle_mute".into(),
+                    "toggle_mute" => "set_input".into(),
+                    "set_input" => "cycle_input".into(),
+                    "cycle_input" => "set_vcp".into(),
                     _ => "brightness_up".into(),
                 };
+                if hk.action == "set_input" && hk.input_code.is_none() {
+                    hk.input_code = Some(0x11);
+                }
+                if hk.action == "set_vcp" {
+                    if hk.vcp_code.is_none() {
+                        hk.vcp_code = Some(0x12);
+                    }
+                    if hk.vcp_value.is_none() {
+                        hk.vcp_value = Some(50);
+                    }
+                }
                 acts.push(DeferredAction::ReregisterHotkeys);
                 changed = true;
             }
@@ -8004,7 +8850,8 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             if let Some(hk) = s.settings.hotkeys.get_mut(i) {
                 if hotkey_action_has_target(&hk.action) {
                     hk.target_monitor = match hk.target_monitor.as_deref() {
-                        None => monitor_keys.first().cloned(),
+                        None => Some(ACTIVE_MONITOR_TARGET.to_string()),
+                        Some(ACTIVE_MONITOR_TARGET) => monitor_keys.first().cloned(),
                         Some(cur) => {
                             if let Some(pos) = monitor_keys.iter().position(|k| k == cur) {
                                 monitor_keys.get(pos + 1).cloned()
@@ -8021,23 +8868,54 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         SettingsHit::HotkeyPresetMinus(i) => {
             if let Some(hk) = s.settings.hotkeys.get_mut(i) {
                 if hotkey_action_has_preset(&hk.action) {
-                    if hk.action == "set_brightness" {
-                        hk.brightness_value = hk.brightness_value.saturating_sub(5);
-                    } else {
-                        hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, -1);
+                    match hk.action.as_str() {
+                        "set_brightness" => {
+                            hk.brightness_value = hk.brightness_value.saturating_sub(5);
+                        }
+                        "set_input" => {
+                            let cur = hk.input_code.unwrap_or(0x11);
+                            hk.input_code = Some(step_input_code(cur, -1));
+                        }
+                        "set_vcp" => {
+                            let cur = hk.vcp_value.unwrap_or(50);
+                            hk.vcp_value = Some(cur.saturating_sub(5));
+                        }
+                        _ => {
+                            hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, -1);
+                        }
                     }
                     acts.push(DeferredAction::ReregisterHotkeys);
                     changed = true;
                 }
             }
         }
+        SettingsHit::HotkeyEditVcp(i) => {
+            if s.settings
+                .hotkeys
+                .get(i)
+                .is_some_and(|hk| hk.action == "set_vcp")
+            {
+                acts.push(DeferredAction::PromptHotkeyVcp { index: i });
+            }
+        }
         SettingsHit::HotkeyPresetPlus(i) => {
             if let Some(hk) = s.settings.hotkeys.get_mut(i) {
                 if hotkey_action_has_preset(&hk.action) {
-                    if hk.action == "set_brightness" {
-                        hk.brightness_value = (hk.brightness_value + 5).min(100);
-                    } else {
-                        hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, 1);
+                    match hk.action.as_str() {
+                        "set_brightness" => {
+                            hk.brightness_value = (hk.brightness_value + 5).min(100);
+                        }
+                        "set_input" => {
+                            let cur = hk.input_code.unwrap_or(0x11);
+                            hk.input_code = Some(step_input_code(cur, 1));
+                        }
+                        "set_vcp" => {
+                            let cur = hk.vcp_value.unwrap_or(50);
+                            hk.vcp_value = Some(cur.saturating_add(5).min(100));
+                        }
+                        _ => {
+                            hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, 1);
+                        }
                     }
                     acts.push(DeferredAction::ReregisterHotkeys);
                     changed = true;
@@ -8085,6 +8963,9 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             s.sync_scheduler_config();
             changed = true;
         }
+        SettingsHit::SunCalcEditCoords => {
+            acts.push(DeferredAction::PromptSolarCoords);
+        }
         SettingsHit::TimeSpeedCycle => {
             s.settings.adjustment_time_speed = match s.settings.adjustment_time_speed {
                 ScheduleTransitionSpeed::Instant => ScheduleTransitionSpeed::Slow,
@@ -8101,10 +8982,28 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             s.sync_scheduler_config();
             changed = true;
         }
+        SettingsHit::TimeToggleStartupCheck => {
+            s.settings.check_time_at_startup = !s.settings.check_time_at_startup;
+            s.sync_scheduler_config();
+            changed = true;
+        }
         SettingsHit::TimeToggleWakeCatchup => {
             s.settings.check_time_at_startup_after_sleep =
                 !s.settings.check_time_at_startup_after_sleep;
             s.sync_scheduler_config();
+            changed = true;
+        }
+        SettingsHit::TimeWakeWindowMinus => {
+            s.settings.wake_catchup_window_minutes = s
+                .settings
+                .wake_catchup_window_minutes
+                .saturating_sub(15)
+                .max(15);
+            changed = true;
+        }
+        SettingsHit::TimeWakeWindowPlus => {
+            s.settings.wake_catchup_window_minutes =
+                (s.settings.wake_catchup_window_minutes + 15).min(240);
             changed = true;
         }
         SettingsHit::TimePriorityCycle => {
@@ -8119,6 +9018,43 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
                     AutomationPriority::LightSensorWithScheduleFallback
                 }
             };
+            changed = true;
+        }
+        SettingsHit::TimeToggleIdleDetection => {
+            s.settings.idle_detection_enabled = !s.settings.idle_detection_enabled;
+            acts.push(DeferredAction::SyncAutomationTimer);
+            changed = true;
+        }
+        SettingsHit::TimeIdleTimeoutMinus => {
+            s.settings.idle_timeout_minutes =
+                s.settings.idle_timeout_minutes.saturating_sub(1).max(1);
+            acts.push(DeferredAction::SyncAutomationTimer);
+            changed = true;
+        }
+        SettingsHit::TimeIdleTimeoutPlus => {
+            s.settings.idle_timeout_minutes = (s.settings.idle_timeout_minutes + 1).min(120);
+            acts.push(DeferredAction::SyncAutomationTimer);
+            changed = true;
+        }
+        SettingsHit::TimeIdleBrightnessMinus => {
+            s.settings.idle_brightness = s.settings.idle_brightness.saturating_sub(5);
+            changed = true;
+        }
+        SettingsHit::TimeIdleBrightnessPlus => {
+            s.settings.idle_brightness = (s.settings.idle_brightness + 5).min(100);
+            changed = true;
+        }
+        SettingsHit::TimeToggleIdleBlockFullscreen => {
+            s.settings.idle_block_fullscreen = !s.settings.idle_block_fullscreen;
+            changed = true;
+        }
+        SettingsHit::TimeToggleIdleBlockMedia => {
+            s.settings.idle_block_media = !s.settings.idle_block_media;
+            acts.push(DeferredAction::SyncAutomationTimer);
+            changed = true;
+        }
+        SettingsHit::TimeTogglePauseFullscreen => {
+            s.settings.pause_automation_in_fullscreen = !s.settings.pause_automation_in_fullscreen;
             changed = true;
         }
         SettingsHit::HotkeyStepMinus => {
@@ -8311,8 +9247,12 @@ fn apply_spinbutton_value_to_settings(
         }
         SettingsHit::TimeRuleTimeMinus(i) | SettingsHit::TimeRuleTimePlus(i) => {
             if let Some(r) = settings.adjustment_times.get_mut(i) {
-                let mins = (value.round().clamp(0.0, 1439.0) as u16) % 1440;
-                r.time = format!("{:02}:{:02}", mins / 60, mins % 60);
+                if r.sun_event.is_some() {
+                    r.offset_minutes = value.round().clamp(-120.0, 120.0) as i32;
+                } else {
+                    let mins = (value.round().clamp(0.0, 1439.0) as u16) % 1440;
+                    r.time = format!("{:02}:{:02}", mins / 60, mins % 60);
+                }
                 true
             } else {
                 false
@@ -8326,6 +9266,19 @@ fn apply_spinbutton_value_to_settings(
                 false
             }
         }
+        SettingsHit::TimeRuleMonitorMinus(i, mi) | SettingsHit::TimeRuleMonitorPlus(i, mi) => {
+            if let Some(m) = monitors.get(mi) {
+                if let Some(r) = settings.adjustment_times.get_mut(i) {
+                    r.individual_monitors
+                        .insert(m.key.clone(), value.round().clamp(0.0, 100.0) as u8);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
         SettingsHit::SunCalcLatMinus | SettingsHit::SunCalcLatPlus => {
             settings.suncalc_lat = value.clamp(-90.0, 90.0);
             true
@@ -8334,17 +9287,38 @@ fn apply_spinbutton_value_to_settings(
             settings.suncalc_lon = value.clamp(-180.0, 180.0);
             true
         }
+        SettingsHit::TimeWakeWindowMinus | SettingsHit::TimeWakeWindowPlus => {
+            settings.wake_catchup_window_minutes = value.round().clamp(15.0, 240.0) as u32;
+            true
+        }
+        SettingsHit::TimeIdleTimeoutMinus | SettingsHit::TimeIdleTimeoutPlus => {
+            settings.idle_timeout_minutes = value.round().clamp(1.0, 120.0) as u32;
+            true
+        }
+        SettingsHit::TimeIdleBrightnessMinus | SettingsHit::TimeIdleBrightnessPlus => {
+            settings.idle_brightness = value.round().clamp(0.0, 100.0) as u8;
+            true
+        }
         SettingsHit::HotkeyPresetMinus(i) | SettingsHit::HotkeyPresetPlus(i) => {
             if let Some(hk) = settings.hotkeys.get_mut(i) {
                 if hotkey_action_has_preset(&hk.action) {
-                    if hk.action == "set_brightness" {
-                        hk.brightness_value = value.round().clamp(0.0, 100.0) as u8;
-                    } else {
-                        let idx = value
-                            .round()
-                            .clamp(0.0, (HOTKEY_CYCLE_PROFILES.len() - 1) as f64)
-                            as usize;
-                        hk.cycle_presets = HOTKEY_CYCLE_PROFILES[idx].to_vec();
+                    match hk.action.as_str() {
+                        "set_brightness" => {
+                            hk.brightness_value = value.round().clamp(0.0, 100.0) as u8;
+                        }
+                        "set_input" => {
+                            hk.input_code = Some(value.round().clamp(1.0, 255.0) as u16);
+                        }
+                        "set_vcp" => {
+                            hk.vcp_value = Some(value.round().clamp(0.0, 65535.0) as u16);
+                        }
+                        _ => {
+                            let idx = value
+                                .round()
+                                .clamp(0.0, (HOTKEY_CYCLE_PROFILES.len() - 1) as f64)
+                                as usize;
+                            hk.cycle_presets = HOTKEY_CYCLE_PROFILES[idx].to_vec();
+                        }
                     }
                     true
                 } else {
@@ -8404,11 +9378,16 @@ fn apply_settings_spinbutton_value(
         | SettingsHit::TimeRuleTimePlus(_)
         | SettingsHit::TimeRuleBrightMinus(_)
         | SettingsHit::TimeRuleBrightPlus(_)
+        | SettingsHit::TimeRuleMonitorMinus(_, _)
+        | SettingsHit::TimeRuleMonitorPlus(_, _)
         | SettingsHit::SunCalcLatMinus
         | SettingsHit::SunCalcLatPlus
         | SettingsHit::SunCalcLonMinus
         | SettingsHit::SunCalcLonPlus => {
             s.sync_scheduler_config();
+        }
+        SettingsHit::TimeIdleTimeoutMinus | SettingsHit::TimeIdleTimeoutPlus => {
+            acts.push(DeferredAction::SyncAutomationTimer);
         }
         SettingsHit::HotkeyPresetMinus(_) | SettingsHit::HotkeyPresetPlus(_) => {
             acts.push(DeferredAction::ReregisterHotkeys);
@@ -9197,6 +10176,882 @@ fn prompt_rename_dialog(
     }
 }
 
+const MODAL_OK_ID: usize = 1;
+const MODAL_CANCEL_ID: usize = 2;
+const MODAL_GET_LOC_ID: usize = 3;
+const MODAL_EDIT1_ID: usize = 2101;
+const MODAL_EDIT2_ID: usize = 2102;
+const MODAL_HINT_ID: usize = 2103;
+
+fn read_hwnd_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..len as usize])
+        .trim()
+        .to_string()
+}
+
+fn set_hwnd_text(hwnd: HWND, text: &str) {
+    if !hwnd.0.is_null() {
+        let wide = to_wide_null(text);
+        unsafe {
+            let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_modal_dialog_frame(
+    owner: HWND,
+    cls: PCWSTR,
+    wnd_proc: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
+    title: &str,
+    client_w_dip: f32,
+    client_h_dip: f32,
+    is_rtl: bool,
+    text_scale: f32,
+    create_param: *mut std::ffi::c_void,
+) -> Option<(HWND, HINSTANCE, HFONT, f32)> {
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: wnd_proc,
+            hInstance: hinstance,
+            hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let dpi = window_dpi(owner);
+        let scale = (dpi / 96.0) * text_scale.clamp(1.0, 2.0);
+        let cw = (client_w_dip * scale).round() as i32;
+        let ch = (client_h_dip * scale).round() as i32;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let mut ex_style = WS_EX_TOPMOST;
+        if is_rtl {
+            ex_style |= WS_EX_LAYOUTRTL;
+        }
+        let mut win_rc = RECT {
+            left: 0,
+            top: 0,
+            right: cw,
+            bottom: ch,
+        };
+        let _ = AdjustWindowRectExForDpi(&mut win_rc, style, false, ex_style, dpi as u32);
+        let mut w = (win_rc.right - win_rc.left).max(cw);
+        let mut h = (win_rc.bottom - win_rc.top).max(ch);
+
+        let mut owner_rect = RECT::default();
+        let _ = GetWindowRect(owner, &mut owner_rect);
+        let mut x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
+        let mut y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
+
+        let hmon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = mi.rcWork;
+            let work_w = (work.right - work.left).max(240);
+            let work_h = (work.bottom - work.top).max(160);
+            w = w.min(work_w);
+            h = h.min(work_h);
+            let max_x = (work.right - w).max(work.left);
+            let max_y = (work.bottom - h).max(work.top);
+            x = x.clamp(work.left, max_x);
+            y = y.clamp(work.top, max_y);
+        }
+
+        let title_w = to_wide_null(title);
+        let hwnd = CreateWindowExW(
+            ex_style,
+            cls,
+            PCWSTR(title_w.as_ptr()),
+            style,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            None,
+            hinstance,
+            Some(create_param),
+        )
+        .ok()?;
+
+        let font_h = -((13.0 * scale).round() as i32).max(12);
+        let font = CreateFontW(
+            font_h,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Segoe UI"),
+        );
+        Some((hwnd, hinstance, font, scale))
+    }
+}
+
+fn run_modal_message_loop(hwnd: HWND, focus_child: HWND, is_done: impl Fn() -> bool) {
+    unsafe {
+        let _ = SetFocus(focus_child);
+        let _ = SetForegroundWindow(hwnd);
+        let mut msg = MSG::default();
+        let mut received_quit: Option<i32> = None;
+        loop {
+            if is_done() {
+                break;
+            }
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 == 0 {
+                received_quit = Some(msg.wParam.0 as i32);
+                break;
+            }
+            if ret.0 == -1 {
+                break;
+            }
+            if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = DestroyWindow(hwnd);
+        if let Some(code) = received_quit {
+            PostQuitMessage(code);
+        }
+    }
+}
+
+struct CoordsDlgState {
+    lat_edit: HWND,
+    lon_edit: HWND,
+    hint_label: HWND,
+    result: Option<(f64, f64)>,
+    done: bool,
+}
+
+unsafe extern "system" fn coords_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return LRESULT(0);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CoordsDlgState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
+                MODAL_OK_ID => {
+                    let lat_s = read_hwnd_text(st.lat_edit);
+                    let lon_s = read_hwnd_text(st.lon_edit);
+                    match parse_solar_coordinates(&lat_s, &lon_s) {
+                        Ok(coords) => {
+                            st.result = Some(coords);
+                            st.done = true;
+                        }
+                        Err(err) => {
+                            set_hwnd_text(st.hint_label, err);
+                        }
+                    }
+                }
+                MODAL_GET_LOC_ID => match query_windows_location() {
+                    Some((lat, lon)) => {
+                        set_hwnd_text(st.lat_edit, &format!("{lat:.4}"));
+                        set_hwnd_text(st.lon_edit, &format!("{lon:.4}"));
+                        set_hwnd_text(st.hint_label, "Location detected from Windows.");
+                    }
+                    None => {
+                        set_hwnd_text(
+                            st.hint_label,
+                            "Windows location unavailable. Enter decimal coordinates.",
+                        );
+                    }
+                },
+                MODAL_CANCEL_ID => {
+                    st.result = None;
+                    st.done = true;
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            st.result = None;
+            st.done = true;
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_coordinates_dialog(
+    owner: HWND,
+    lat: f64,
+    lon: f64,
+    title: &str,
+    get_loc_lbl: &str,
+    lat_lbl: &str,
+    lon_lbl: &str,
+    save_lbl: &str,
+    cancel_lbl: &str,
+    is_rtl: bool,
+    text_scale: f32,
+) -> Option<(f64, f64)> {
+    unsafe {
+        if !owner.0.is_null() {
+            let _ = EnableWindow(owner, false);
+        }
+        let owner_guard = OwnerEnableGuard(owner);
+
+        let mut dlg_state = CoordsDlgState {
+            lat_edit: HWND::default(),
+            lon_edit: HWND::default(),
+            hint_label: HWND::default(),
+            result: None,
+            done: false,
+        };
+        let (hwnd, hinstance, font, sc) = create_modal_dialog_frame(
+            owner,
+            w!("TwinkleTrayRs.CoordsDlg"),
+            Some(coords_dlg_proc),
+            title,
+            340.0,
+            190.0,
+            is_rtl,
+            text_scale,
+            (&mut dlg_state as *mut CoordsDlgState).cast(),
+        )?;
+        let font_guard = FontGuard(font);
+        let apply_font = |child: HWND| {
+            if !font.0.is_null() {
+                let _ = SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            }
+        };
+        let px = |v: f32| (v * sc).round() as i32;
+        let child_ex = WINDOW_EX_STYLE::default();
+
+        let lat_lbl_w = to_wide_null(lat_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(lat_lbl_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(14.0),
+            px(14.0),
+            px(148.0),
+            px(18.0),
+            hwnd,
+            None,
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+        let lon_lbl_w = to_wide_null(lon_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(lon_lbl_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(178.0),
+            px(14.0),
+            px(148.0),
+            px(18.0),
+            hwnd,
+            None,
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let lat_init = to_wide_null(&format!("{lat:.4}"));
+        let lat_edit = CreateWindowExW(
+            child_ex,
+            w!("EDIT"),
+            PCWSTR(lat_init.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            px(14.0),
+            px(36.0),
+            px(148.0),
+            px(26.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT1_ID as *mut _),
+            hinstance,
+            None,
+        )
+        .ok()?;
+        apply_font(lat_edit);
+        dlg_state.lat_edit = lat_edit;
+
+        let lon_init = to_wide_null(&format!("{lon:.4}"));
+        let lon_edit = CreateWindowExW(
+            child_ex,
+            w!("EDIT"),
+            PCWSTR(lon_init.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            px(178.0),
+            px(36.0),
+            px(148.0),
+            px(26.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT2_ID as *mut _),
+            hinstance,
+            None,
+        )
+        .ok()?;
+        apply_font(lon_edit);
+        dlg_state.lon_edit = lon_edit;
+
+        let hint_init = to_wide_null("Range: Lat -90..90, Lon -180..180");
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(hint_init.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(14.0),
+            px(72.0),
+            px(312.0),
+            px(34.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_HINT_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+            dlg_state.hint_label = h;
+        }
+
+        let get_w = to_wide_null(get_loc_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("BUTTON"),
+            PCWSTR(get_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            px(14.0),
+            px(114.0),
+            px(150.0),
+            px(26.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_GET_LOC_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let cancel_w = to_wide_null(cancel_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("BUTTON"),
+            PCWSTR(cancel_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            px(164.0),
+            px(150.0),
+            px(76.0),
+            px(28.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_CANCEL_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let save_w = to_wide_null(save_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("BUTTON"),
+            PCWSTR(save_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            px(250.0),
+            px(150.0),
+            px(76.0),
+            px(28.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_OK_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let state_ptr = &dlg_state as *const CoordsDlgState;
+        run_modal_message_loop(hwnd, lat_edit, || (*state_ptr).done);
+        drop(font_guard);
+        drop(owner_guard);
+        if !owner.0.is_null() {
+            let _ = SetForegroundWindow(owner);
+        }
+        dlg_state.result
+    }
+}
+
+struct TimeDlgState {
+    edit: HWND,
+    hint_label: HWND,
+    result: Option<String>,
+    done: bool,
+}
+
+unsafe extern "system" fn time_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return LRESULT(0);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TimeDlgState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
+                MODAL_OK_ID => {
+                    let text = read_hwnd_text(st.edit);
+                    match parse_exact_24h_time(&text) {
+                        Ok(valid) => {
+                            st.result = Some(valid);
+                            st.done = true;
+                        }
+                        Err(err) => {
+                            set_hwnd_text(st.hint_label, err);
+                        }
+                    }
+                }
+                MODAL_CANCEL_ID => {
+                    st.result = None;
+                    st.done = true;
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            st.result = None;
+            st.done = true;
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn prompt_time_dialog(
+    owner: HWND,
+    current_time: &str,
+    title: &str,
+    save_lbl: &str,
+    cancel_lbl: &str,
+    is_rtl: bool,
+    text_scale: f32,
+) -> Option<String> {
+    unsafe {
+        if !owner.0.is_null() {
+            let _ = EnableWindow(owner, false);
+        }
+        let owner_guard = OwnerEnableGuard(owner);
+
+        let mut dlg_state = TimeDlgState {
+            edit: HWND::default(),
+            hint_label: HWND::default(),
+            result: None,
+            done: false,
+        };
+        let (hwnd, hinstance, font, sc) = create_modal_dialog_frame(
+            owner,
+            w!("TwinkleTrayRs.TimeDlg"),
+            Some(time_dlg_proc),
+            title,
+            300.0,
+            148.0,
+            is_rtl,
+            text_scale,
+            (&mut dlg_state as *mut TimeDlgState).cast(),
+        )?;
+        let font_guard = FontGuard(font);
+        let apply_font = |child: HWND| {
+            if !font.0.is_null() {
+                let _ = SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            }
+        };
+        let px = |v: f32| (v * sc).round() as i32;
+        let child_ex = WINDOW_EX_STYLE::default();
+
+        let lbl_w = to_wide_null("24-hour time (HH:MM):");
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(lbl_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(14.0),
+            px(14.0),
+            px(272.0),
+            px(18.0),
+            hwnd,
+            None,
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let init_w = to_wide_null(current_time);
+        let edit = CreateWindowExW(
+            child_ex,
+            w!("EDIT"),
+            PCWSTR(init_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            px(14.0),
+            px(36.0),
+            px(272.0),
+            px(26.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT1_ID as *mut _),
+            hinstance,
+            None,
+        )
+        .ok()?;
+        apply_font(edit);
+        dlg_state.edit = edit;
+
+        let hint_w = to_wide_null("Example: 07:30 or 21:45");
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(hint_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(14.0),
+            px(68.0),
+            px(272.0),
+            px(30.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_HINT_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+            dlg_state.hint_label = h;
+        }
+
+        let cancel_w = to_wide_null(cancel_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("BUTTON"),
+            PCWSTR(cancel_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            px(124.0),
+            px(108.0),
+            px(76.0),
+            px(28.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_CANCEL_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let save_w = to_wide_null(save_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("BUTTON"),
+            PCWSTR(save_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            px(210.0),
+            px(108.0),
+            px(76.0),
+            px(28.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_OK_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let state_ptr = &dlg_state as *const TimeDlgState;
+        run_modal_message_loop(hwnd, edit, || (*state_ptr).done);
+        drop(font_guard);
+        drop(owner_guard);
+        if !owner.0.is_null() {
+            let _ = SetForegroundWindow(owner);
+        }
+        dlg_state.result
+    }
+}
+
+struct VcpDlgState {
+    code_edit: HWND,
+    val_edit: HWND,
+    hint_label: HWND,
+    allow_arbitrary_vcp: bool,
+    result: Option<(u8, u16)>,
+    done: bool,
+}
+
+unsafe extern "system" fn vcp_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return LRESULT(0);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VcpDlgState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            match cmd {
+                MODAL_OK_ID => {
+                    let code_s = read_hwnd_text(st.code_edit);
+                    let val_s = read_hwnd_text(st.val_edit);
+                    match parse_vcp_code_value(&code_s, &val_s, st.allow_arbitrary_vcp) {
+                        Ok(pair) => {
+                            st.result = Some(pair);
+                            st.done = true;
+                        }
+                        Err(err) => {
+                            set_hwnd_text(st.hint_label, err);
+                        }
+                    }
+                }
+                MODAL_CANCEL_ID => {
+                    st.result = None;
+                    st.done = true;
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            st.result = None;
+            st.done = true;
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_vcp_dialog(
+    owner: HWND,
+    current_code: u8,
+    current_value: u16,
+    allow_arbitrary_vcp: bool,
+    title: &str,
+    save_lbl: &str,
+    cancel_lbl: &str,
+    is_rtl: bool,
+    text_scale: f32,
+) -> Option<(u8, u16)> {
+    unsafe {
+        if !owner.0.is_null() {
+            let _ = EnableWindow(owner, false);
+        }
+        let owner_guard = OwnerEnableGuard(owner);
+
+        let mut dlg_state = VcpDlgState {
+            code_edit: HWND::default(),
+            val_edit: HWND::default(),
+            hint_label: HWND::default(),
+            allow_arbitrary_vcp,
+            result: None,
+            done: false,
+        };
+        let (hwnd, hinstance, font, sc) = create_modal_dialog_frame(
+            owner,
+            w!("TwinkleTrayRs.VcpDlg"),
+            Some(vcp_dlg_proc),
+            title,
+            320.0,
+            154.0,
+            is_rtl,
+            text_scale,
+            (&mut dlg_state as *mut VcpDlgState).cast(),
+        )?;
+        let font_guard = FontGuard(font);
+        let apply_font = |child: HWND| {
+            if !font.0.is_null() {
+                let _ = SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            }
+        };
+        let px = |v: f32| (v * sc).round() as i32;
+        let child_ex = WINDOW_EX_STYLE::default();
+
+        let code_lbl_w = to_wide_null("VCP Code (hex):");
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(code_lbl_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(14.0),
+            px(14.0),
+            px(138.0),
+            px(18.0),
+            hwnd,
+            None,
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+        let val_lbl_w = to_wide_null("Value:");
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(val_lbl_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(168.0),
+            px(14.0),
+            px(138.0),
+            px(18.0),
+            hwnd,
+            None,
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let code_init = to_wide_null(&format!("0x{current_code:02X}"));
+        let code_edit = CreateWindowExW(
+            child_ex,
+            w!("EDIT"),
+            PCWSTR(code_init.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            px(14.0),
+            px(36.0),
+            px(138.0),
+            px(26.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT1_ID as *mut _),
+            hinstance,
+            None,
+        )
+        .ok()?;
+        apply_font(code_edit);
+        dlg_state.code_edit = code_edit;
+
+        let val_init = to_wide_null(&current_value.to_string());
+        let val_edit = CreateWindowExW(
+            child_ex,
+            w!("EDIT"),
+            PCWSTR(val_init.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            px(168.0),
+            px(36.0),
+            px(138.0),
+            px(26.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT2_ID as *mut _),
+            hinstance,
+            None,
+        )
+        .ok()?;
+        apply_font(val_edit);
+        dlg_state.val_edit = val_edit;
+
+        let hint_w = to_wide_null("Example: Code 0x12 (Contrast), Value 50");
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("STATIC"),
+            PCWSTR(hint_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(14.0),
+            px(70.0),
+            px(292.0),
+            px(32.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_HINT_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+            dlg_state.hint_label = h;
+        }
+
+        let cancel_w = to_wide_null(cancel_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("BUTTON"),
+            PCWSTR(cancel_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            px(144.0),
+            px(112.0),
+            px(76.0),
+            px(28.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_CANCEL_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let save_w = to_wide_null(save_lbl);
+        if let Ok(h) = CreateWindowExW(
+            child_ex,
+            w!("BUTTON"),
+            PCWSTR(save_w.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            px(230.0),
+            px(112.0),
+            px(76.0),
+            px(28.0),
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_OK_ID as *mut _),
+            hinstance,
+            None,
+        ) {
+            apply_font(h);
+        }
+
+        let state_ptr = &dlg_state as *const VcpDlgState;
+        run_modal_message_loop(hwnd, code_edit, || (*state_ptr).done);
+        drop(font_guard);
+        drop(owner_guard);
+        if !owner.0.is_null() {
+            let _ = SetForegroundWindow(owner);
+        }
+        dlg_state.result
+    }
+}
+
 fn window_dpi(hwnd: HWND) -> f32 {
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
@@ -9947,5 +11802,161 @@ mod tests {
         assert_eq!(settings.light_sensor.max_lux, 1200.0);
         assert_eq!(settings.light_sensor.min_brightness, 15);
         assert_eq!(settings.light_sensor.max_brightness, 90);
+    }
+
+    #[test]
+    fn parse_solar_coordinates_validates_decimal_ranges() {
+        let (lat, lon) = parse_solar_coordinates("37.7749", "-122.4194").unwrap();
+        assert!((lat - 37.7749).abs() < 1e-6);
+        assert!((lon + 122.4194).abs() < 1e-6);
+
+        assert!(parse_solar_coordinates("-90", "180").is_ok());
+        assert!(parse_solar_coordinates("90", "-180").is_ok());
+        assert!(parse_solar_coordinates("90.1", "0").is_err());
+        assert!(parse_solar_coordinates("0", "-180.5").is_err());
+        assert!(parse_solar_coordinates("NaN", "0").is_err());
+        assert!(parse_solar_coordinates("abc", "12").is_err());
+    }
+
+    #[test]
+    fn parse_exact_24h_time_validates_hh_mm() {
+        assert_eq!(parse_exact_24h_time("00:00").unwrap(), "00:00");
+        assert_eq!(parse_exact_24h_time("7:5").unwrap(), "07:05");
+        assert_eq!(parse_exact_24h_time("23:59").unwrap(), "23:59");
+        assert!(parse_exact_24h_time("24:00").is_err());
+        assert!(parse_exact_24h_time("12:60").is_err());
+        assert!(parse_exact_24h_time("12").is_err());
+        assert!(parse_exact_24h_time("ab:cd").is_err());
+    }
+
+    #[test]
+    fn parse_vcp_code_value_respects_allowlist_and_hex_formats() {
+        assert_eq!(
+            parse_vcp_code_value("0x12", "75", false).unwrap(),
+            (0x12, 75)
+        );
+        assert_eq!(parse_vcp_code_value("16", "0x32", false).unwrap(), (16, 50));
+        // Factory reset VCP 0x04 is blocked when allow_arbitrary_vcp is false
+        assert!(parse_vcp_code_value("0x04", "1", false).is_err());
+        assert_eq!(parse_vcp_code_value("0x04", "1", true).unwrap(), (0x04, 1));
+        assert!(parse_vcp_code_value("nothex", "10", false).is_err());
+        assert!(parse_vcp_code_value("0x12", "-5", false).is_err());
+    }
+
+    #[test]
+    fn match_monitor_by_gdi_name_matches_case_insensitively() {
+        let monitors = MonitorInfo::mock_monitors();
+        assert_eq!(
+            match_monitor_by_gdi_name(&monitors, "\\\\.\\display1"),
+            Some(0)
+        );
+        assert_eq!(
+            match_monitor_by_gdi_name(&monitors, "\\\\.\\DISPLAY2"),
+            Some(1)
+        );
+        assert_eq!(
+            match_monitor_by_gdi_name(&monitors, "\\\\.\\DISPLAY9"),
+            None
+        );
+    }
+
+    #[test]
+    fn should_suppress_overlay_when_disabled_or_fullscreen() {
+        assert!(!should_suppress_overlay(false, false));
+        assert!(should_suppress_overlay(true, false));
+        assert!(should_suppress_overlay(false, true));
+        assert!(should_suppress_overlay(true, true));
+    }
+
+    #[test]
+    fn step_input_code_cycles_common_inputs() {
+        let first = COMMON_INPUT_CODES[0];
+        let second = COMMON_INPUT_CODES[1];
+        let last = *COMMON_INPUT_CODES.last().unwrap();
+        assert_eq!(step_input_code(first, 1), second);
+        assert_eq!(step_input_code(first, -1), last);
+        assert_eq!(step_input_code(last, 1), first);
+    }
+
+    #[test]
+    fn apply_spinbutton_updates_new_scheduler_idle_and_vcp_controls() {
+        let monitors = MonitorInfo::mock_monitors();
+        let mut settings = AppSettings::default();
+        settings.adjustment_times.push(AdjustmentTimeRule {
+            brightness: 60,
+            time: "19:00".to_string(),
+            sun_event: Some("sunset".to_string()),
+            offset_minutes: 0,
+            enabled: true,
+            individual_monitors: std::collections::BTreeMap::new(),
+        });
+        settings.hotkeys.push(HotkeyBinding {
+            id: "hk-input".to_string(),
+            accelerator: "Ctrl+1".to_string(),
+            action: "set_input".to_string(),
+            input_code: Some(0x11),
+            ..Default::default()
+        });
+        settings.hotkeys.push(HotkeyBinding {
+            id: "hk-vcp".to_string(),
+            accelerator: "Ctrl+2".to_string(),
+            action: "set_vcp".to_string(),
+            vcp_code: Some(0x12),
+            vcp_value: Some(50),
+            ..Default::default()
+        });
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::TimeRuleTimeMinus(0),
+            -30.0
+        ));
+        assert_eq!(settings.adjustment_times[0].offset_minutes, -30);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::TimeRuleMonitorMinus(0, 0),
+            35.0
+        ));
+        assert_eq!(
+            settings.adjustment_times[0]
+                .individual_monitors
+                .get(&monitors[0].id),
+            Some(&35)
+        );
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::TimeWakeWindowMinus,
+            90.0
+        ));
+        assert_eq!(settings.wake_catchup_window_minutes, 90);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::TimeIdleTimeoutMinus,
+            25.0
+        ));
+        assert_eq!(settings.idle_timeout_minutes, 25);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::TimeIdleBrightnessMinus,
+            15.0
+        ));
+        assert_eq!(settings.idle_brightness, 15);
+
+        assert!(apply_spinbutton_value_to_settings(
+            &mut settings,
+            &monitors,
+            SettingsHit::HotkeyPresetMinus(1),
+            80.0
+        ));
+        assert_eq!(settings.hotkeys[1].vcp_value, Some(80));
     }
 }

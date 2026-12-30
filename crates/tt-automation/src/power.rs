@@ -1,6 +1,7 @@
 //! Power, sleep/resume, lid state, idle tracking, and Win32 notification helpers.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Laptop lid state reported by Windows `GUID_LIDSWITCH_STATE_CHANGE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -305,6 +306,14 @@ impl IdleTracker {
         self.is_idle
     }
 
+    pub fn set_threshold_ms(&mut self, threshold_ms: u32) {
+        self.threshold_ms = threshold_ms;
+    }
+
+    pub fn reset(&mut self) {
+        self.is_idle = false;
+    }
+
     /// Update tracker with current system idle duration (ms) and return any state transition.
     pub fn update(&mut self, idle_duration_ms: u32) -> Option<IdleTransition> {
         let now_idle = self.threshold_ms > 0 && idle_duration_ms >= self.threshold_ms;
@@ -318,6 +327,127 @@ impl IdleTracker {
             None
         }
     }
+}
+
+/// Action emitted by [`IdleDimmingController::poll`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleDimmingAction {
+    None,
+    /// Dim all active displays to the configured idle brightness level (`0..=100`).
+    DimTo(u8),
+    /// Restore previously captured `(monitor_id, brightness)` levels upon exiting idle.
+    Restore(Vec<(String, u8)>),
+}
+
+/// Pure-Rust idle dimming state machine coordinating [`IdleTracker`], pre-idle
+/// brightness snapshots, fullscreen/media blocking, and clean manual override exit.
+#[derive(Debug, Clone)]
+pub struct IdleDimmingController {
+    tracker: IdleTracker,
+    dimmed: bool,
+    saved_brightness: BTreeMap<String, u8>,
+}
+
+impl Default for IdleDimmingController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IdleDimmingController {
+    pub fn new() -> Self {
+        Self {
+            tracker: IdleTracker::new(0),
+            dimmed: false,
+            saved_brightness: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` while displays are currently dimmed due to user inactivity.
+    pub fn is_dimmed(&self) -> bool {
+        self.dimmed
+    }
+
+    /// Returns the saved pre-idle brightness snapshot, if any.
+    pub fn saved_snapshot(&self) -> &BTreeMap<String, u8> {
+        &self.saved_brightness
+    }
+
+    /// Exits idle-dimmed state cleanly when the user manually adjusts brightness
+    /// while dimmed, discarding the stale snapshot so the user's new brightness is preserved.
+    pub fn on_manual_brightness_change(&mut self) -> bool {
+        if !self.dimmed {
+            return false;
+        }
+        self.dimmed = false;
+        self.saved_brightness.clear();
+        self.tracker.reset();
+        true
+    }
+
+    /// Advances the idle dimming state machine given current idle duration (ms),
+    /// settings, fullscreen/media block flag, and active monitor `(id, brightness)` pairs.
+    pub fn poll(
+        &mut self,
+        idle_duration_ms: u32,
+        enabled: bool,
+        timeout_minutes: u32,
+        blocked: bool,
+        current_monitors: &[(String, u8)],
+        idle_brightness: u8,
+    ) -> IdleDimmingAction {
+        if !enabled {
+            self.tracker.reset();
+            if self.dimmed {
+                self.dimmed = false;
+                let restore: Vec<(String, u8)> = std::mem::take(&mut self.saved_brightness)
+                    .into_iter()
+                    .collect();
+                return IdleDimmingAction::Restore(restore);
+            }
+            return IdleDimmingAction::None;
+        }
+
+        let threshold_ms = timeout_minutes.max(1).saturating_mul(60_000);
+        self.tracker.set_threshold_ms(threshold_ms);
+
+        // If blocked (fullscreen/media) while not yet dimmed, suppress entering idle.
+        if blocked && !self.dimmed {
+            self.tracker.reset();
+            return IdleDimmingAction::None;
+        }
+
+        match self.tracker.update(idle_duration_ms) {
+            Some(IdleTransition::EnteredIdle) => {
+                if blocked || self.dimmed {
+                    return IdleDimmingAction::None;
+                }
+                self.saved_brightness.clear();
+                for (id, level) in current_monitors {
+                    self.saved_brightness.insert(id.clone(), (*level).min(100));
+                }
+                self.dimmed = true;
+                IdleDimmingAction::DimTo(idle_brightness.min(100))
+            }
+            Some(IdleTransition::ExitedIdle) => {
+                if !self.dimmed {
+                    return IdleDimmingAction::None;
+                }
+                self.dimmed = false;
+                let restore: Vec<(String, u8)> = std::mem::take(&mut self.saved_brightness)
+                    .into_iter()
+                    .collect();
+                IdleDimmingAction::Restore(restore)
+            }
+            None => IdleDimmingAction::None,
+        }
+    }
+}
+
+/// Pure helper classifying `QUERY_USER_NOTIFICATION_STATE` integer values as fullscreen/busy.
+/// Matches `QUNS_BUSY` (2), `QUNS_RUNNING_D3D_FULL_SCREEN` (3), and `QUNS_PRESENTATION_MODE` (4).
+pub const fn is_fullscreen_notification_state(state: i32) -> bool {
+    matches!(state, 2..=4)
 }
 
 #[cfg(windows)]
@@ -565,12 +695,199 @@ mod win32 {
             }
         }
     }
+
+    /// Queries Windows `SHQueryUserNotificationState` to detect fullscreen apps,
+    /// exclusive D3D games, or presentation mode. Falls back safely to `false` on error.
+    pub fn query_fullscreen_active() -> bool {
+        use windows::Win32::UI::Shell::SHQueryUserNotificationState;
+        unsafe {
+            match SHQueryUserNotificationState() {
+                Ok(state) => is_fullscreen_notification_state(state.0),
+                Err(_) => false,
+            }
+        }
+    }
+
+    /// Queries Windows Sensor API for a GPS/location sensor reading `(latitude, longitude)`.
+    /// Returns `None` if location services are unavailable, disabled, or denied.
+    pub fn query_windows_location() -> Option<(f64, f64)> {
+        use windows::Win32::Devices::Sensors::{
+            ISensorManager, SensorManager, SENSOR_CATEGORY_LOCATION,
+            SENSOR_DATA_TYPE_LATITUDE_DEGREES, SENSOR_DATA_TYPE_LONGITUDE_DEGREES,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::System::Variant::{VT_R4, VT_R8};
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = hr.is_ok();
+            let result = (|| -> Option<(f64, f64)> {
+                let manager: ISensorManager =
+                    CoCreateInstance(&SensorManager, None, CLSCTX_INPROC_SERVER).ok()?;
+                let collection = manager
+                    .GetSensorsByCategory(&SENSOR_CATEGORY_LOCATION)
+                    .ok()?;
+                let count = collection.GetCount().ok()?;
+                for idx in 0..count {
+                    let Ok(sensor) = collection.GetAt(idx) else {
+                        continue;
+                    };
+                    let Ok(report) = sensor.GetData() else {
+                        continue;
+                    };
+                    let Ok(lat_pv) = report.GetSensorValue(&SENSOR_DATA_TYPE_LATITUDE_DEGREES)
+                    else {
+                        continue;
+                    };
+                    let Ok(lon_pv) = report.GetSensorValue(&SENSOR_DATA_TYPE_LONGITUDE_DEGREES)
+                    else {
+                        continue;
+                    };
+                    let extract_f64 = |pv: &windows::core::PROPVARIANT| -> Option<f64> {
+                        let raw = &pv.as_raw().Anonymous.Anonymous;
+                        if raw.vt == VT_R8.0 {
+                            Some(raw.Anonymous.dblVal)
+                        } else if raw.vt == VT_R4.0 {
+                            Some(f64::from(raw.Anonymous.fltVal))
+                        } else {
+                            None
+                        }
+                    };
+                    if let (Some(lat), Some(lon)) = (extract_f64(&lat_pv), extract_f64(&lon_pv)) {
+                        if lat.is_finite()
+                            && lon.is_finite()
+                            && (-90.0..=90.0).contains(&lat)
+                            && (-180.0..=180.0).contains(&lon)
+                        {
+                            return Some((lat, lon));
+                        }
+                    }
+                }
+                None
+            })();
+            if should_uninit {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    /// Queries Windows audio sessions on the default multimedia render endpoint
+    /// and returns `true` if any audio session is currently active (playing media).
+    /// Intended to be called from a background thread, never on the UI thread.
+    fn query_active_audio_session() -> bool {
+        use windows::Win32::Media::Audio::{
+            eMultimedia, eRender, AudioSessionStateActive, IAudioSessionManager2,
+            IMMDeviceEnumerator, MMDeviceEnumerator,
+        };
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+        unsafe {
+            let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return false;
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+                return false;
+            };
+            let Ok(manager): windows::core::Result<IAudioSessionManager2> =
+                device.Activate(CLSCTX_ALL, None)
+            else {
+                return false;
+            };
+            let Ok(session_enum) = manager.GetSessionEnumerator() else {
+                return false;
+            };
+            let Ok(count) = session_enum.GetCount() else {
+                return false;
+            };
+            for i in 0..count {
+                if let Ok(session) = session_enum.GetSession(i) {
+                    if let Ok(state) = session.GetState() {
+                        if state == AudioSessionStateActive {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    /// Non-blocking background poller caching whether Windows reports active media playback.
+    /// Safe to query from the Win32 UI message loop without stalling.
+    pub struct MediaPlaybackMonitor {
+        playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MediaPlaybackMonitor {
+        pub fn start() -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            use std::time::Duration;
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+            };
+
+            let playing = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let playing_bg = Arc::clone(&playing);
+            let stop_bg = Arc::clone(&stop);
+
+            let handle = std::thread::Builder::new()
+                .name("tt-media-poller".into())
+                .spawn(move || unsafe {
+                    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let should_uninit = hr.is_ok();
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        let active = query_active_audio_session();
+                        playing_bg.store(active, Ordering::Relaxed);
+                        for _ in 0..20 {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                    if should_uninit {
+                        CoUninitialize();
+                    }
+                })
+                .ok();
+
+            Self {
+                playing,
+                stop,
+                handle,
+            }
+        }
+
+        pub fn is_media_playing(&self) -> bool {
+            self.playing.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for MediaPlaybackMonitor {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use win32::{
-    decode_device_change, decode_power_broadcast, decode_session_change, query_idle_duration_ms,
-    query_power_status, DeviceNotificationGuard, PowerNotificationGuard, SessionNotificationGuard,
+    decode_device_change, decode_power_broadcast, decode_session_change, query_fullscreen_active,
+    query_idle_duration_ms, query_power_status, query_windows_location, DeviceNotificationGuard,
+    MediaPlaybackMonitor, PowerNotificationGuard, SessionNotificationGuard,
 };
 
 #[cfg(test)]
@@ -742,5 +1059,111 @@ mod tests {
         let disp = state.handle_event(LifecycleEvent::DisplayChange, true, false);
         assert!(disp.trigger_refresh);
         assert_eq!(disp.schedule_wake_retry_ms, None);
+    }
+
+    #[test]
+    fn idle_dimming_controller_dims_captures_snapshot_and_restores_on_input() {
+        let mut ctrl = IdleDimmingController::new();
+        let monitors = vec![("m1".to_string(), 80), ("m2".to_string(), 55)];
+
+        // Below 5-minute threshold -> no action
+        assert_eq!(
+            ctrl.poll(299_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::None
+        );
+        assert!(!ctrl.is_dimmed());
+
+        // Crosses 5-minute threshold -> dims and snapshots pre-idle levels
+        assert_eq!(
+            ctrl.poll(300_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::DimTo(10)
+        );
+        assert!(ctrl.is_dimmed());
+        assert_eq!(ctrl.saved_snapshot().get("m1"), Some(&80));
+        assert_eq!(ctrl.saved_snapshot().get("m2"), Some(&55));
+
+        // Staying idle -> no repeat action
+        assert_eq!(
+            ctrl.poll(360_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::None
+        );
+
+        // User moves mouse (idle resets to 200ms) -> restores snapshot
+        assert_eq!(
+            ctrl.poll(200, true, 5, false, &monitors, 10),
+            IdleDimmingAction::Restore(vec![("m1".to_string(), 80), ("m2".to_string(), 55)])
+        );
+        assert!(!ctrl.is_dimmed());
+        assert!(ctrl.saved_snapshot().is_empty());
+    }
+
+    #[test]
+    fn idle_dimming_controller_blocks_when_fullscreen_or_media_active() {
+        let mut ctrl = IdleDimmingController::new();
+        let monitors = vec![("m1".to_string(), 70)];
+
+        // Exceeds timeout, but blocked by fullscreen or media
+        assert_eq!(
+            ctrl.poll(900_000, true, 5, true, &monitors, 15),
+            IdleDimmingAction::None
+        );
+        assert!(!ctrl.is_dimmed());
+
+        // Unblocked while still idle -> enters idle
+        assert_eq!(
+            ctrl.poll(905_000, true, 5, false, &monitors, 15),
+            IdleDimmingAction::DimTo(15)
+        );
+        assert!(ctrl.is_dimmed());
+    }
+
+    #[test]
+    fn idle_dimming_controller_manual_adjustment_exits_cleanly_without_restoring_stale_snapshot() {
+        let mut ctrl = IdleDimmingController::new();
+        let monitors = vec![("m1".to_string(), 80)];
+
+        assert_eq!(
+            ctrl.poll(300_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::DimTo(10)
+        );
+        assert!(ctrl.is_dimmed());
+
+        // User manually drags slider while dimmed
+        assert!(ctrl.on_manual_brightness_change());
+        assert!(!ctrl.is_dimmed());
+        assert!(ctrl.saved_snapshot().is_empty());
+
+        // Subsequent poll on input does NOT emit stale Restore
+        assert_eq!(
+            ctrl.poll(100, true, 5, false, &monitors, 10),
+            IdleDimmingAction::None
+        );
+    }
+
+    #[test]
+    fn idle_dimming_controller_disabling_while_dimmed_restores_previous_levels() {
+        let mut ctrl = IdleDimmingController::new();
+        let monitors = vec![("m1".to_string(), 65)];
+
+        assert_eq!(
+            ctrl.poll(300_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::DimTo(10)
+        );
+        assert_eq!(
+            ctrl.poll(305_000, false, 5, false, &monitors, 10),
+            IdleDimmingAction::Restore(vec![("m1".to_string(), 65)])
+        );
+        assert!(!ctrl.is_dimmed());
+    }
+
+    #[test]
+    fn fullscreen_notification_state_classification_matches_win32_quns() {
+        assert!(!is_fullscreen_notification_state(1)); // QUNS_NOT_PRESENT
+        assert!(is_fullscreen_notification_state(2)); // QUNS_BUSY
+        assert!(is_fullscreen_notification_state(3)); // QUNS_RUNNING_D3D_FULL_SCREEN
+        assert!(is_fullscreen_notification_state(4)); // QUNS_PRESENTATION_MODE
+        assert!(!is_fullscreen_notification_state(5)); // QUNS_ACCEPTS_NOTIFICATIONS
+        assert!(!is_fullscreen_notification_state(6)); // QUNS_QUIET_TIME
+        assert!(!is_fullscreen_notification_state(7)); // QUNS_APP
     }
 }

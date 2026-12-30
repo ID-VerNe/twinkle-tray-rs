@@ -21,13 +21,14 @@ pub use light_sensor::{
 };
 #[cfg(windows)]
 pub use power::{
-    decode_device_change, decode_power_broadcast, decode_session_change, query_idle_duration_ms,
-    query_power_status, DeviceNotificationGuard, PowerNotificationGuard, SessionNotificationGuard,
+    decode_device_change, decode_power_broadcast, decode_session_change, query_fullscreen_active,
+    query_idle_duration_ms, query_power_status, query_windows_location, DeviceNotificationGuard,
+    MediaPlaybackMonitor, PowerNotificationGuard, SessionNotificationGuard,
 };
 pub use power::{
-    DeviceEvent, DisplayState, IdleTracker, IdleTransition, LidState, LifecycleActions,
-    LifecycleEvent, LifecycleState, PowerEvent, PowerSource, PowerStatus, SessionEvent,
-    WAKE_RETRY_DELAYS_MS,
+    is_fullscreen_notification_state, DeviceEvent, DisplayState, IdleDimmingAction,
+    IdleDimmingController, IdleTracker, IdleTransition, LidState, LifecycleActions, LifecycleEvent,
+    LifecycleState, PowerEvent, PowerSource, PowerStatus, SessionEvent, WAKE_RETRY_DELAYS_MS,
 };
 pub use scheduler::{
     arbitrate_automation_target, compute_transition_step, parse_time, AdjustmentEvent,
