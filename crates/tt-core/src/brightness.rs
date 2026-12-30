@@ -106,7 +106,9 @@ fn uses_sdr_slider(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
             .any(|k| k == &monitor.id || k == &monitor.key)
 }
 
-fn effective_level(monitor: &MonitorInfo, settings: &AppSettings) -> u8 {
+/// Returns the effective brightness level (`0..=100`) for a monitor, accounting
+/// for HDR monitors configured with `sdr_as_main_slider`.
+pub fn effective_level(monitor: &MonitorInfo, settings: &AppSettings) -> u8 {
     if uses_sdr_slider(monitor, settings) {
         monitor
             .sdr_white_level_nits
@@ -118,12 +120,17 @@ fn effective_level(monitor: &MonitorInfo, settings: &AppSettings) -> u8 {
 }
 
 /// Computes brightness updates honoring hidden displays, HDR SDR-slider opt-ins,
-/// and linked-level invariants (including keeping all displays linked at `0%`).
-pub fn apply_linked_delta_with_settings(
+/// linked-level invariants, and an optional anchor monitor ID.
+///
+/// When `linked == true`, the reference level is taken from the visible monitor
+/// matching `anchor_id` (falling back to `visible[0]` when `anchor_id` is `None`
+/// or not among the visible monitors).
+pub fn apply_linked_delta_with_anchor(
     monitors: &[MonitorInfo],
     settings: &AppSettings,
     delta: i32,
     linked: bool,
+    anchor_id: Option<&str>,
 ) -> Vec<(String, u8)> {
     let visible: Vec<&MonitorInfo> = monitors
         .iter()
@@ -134,7 +141,10 @@ pub fn apply_linked_delta_with_settings(
     }
 
     if linked {
-        let reference = effective_level(visible[0], settings) as i32;
+        let anchor = anchor_id
+            .and_then(|id| visible.iter().copied().find(|m| m.id == id))
+            .unwrap_or(visible[0]);
+        let reference = effective_level(anchor, settings) as i32;
         let target = clamp_percent(reference + delta);
         visible
             .into_iter()
@@ -149,6 +159,17 @@ pub fn apply_linked_delta_with_settings(
             })
             .collect()
     }
+}
+
+/// Computes brightness updates honoring hidden displays, HDR SDR-slider opt-ins,
+/// and linked-level invariants (including keeping all displays linked at `0%`).
+pub fn apply_linked_delta_with_settings(
+    monitors: &[MonitorInfo],
+    settings: &AppSettings,
+    delta: i32,
+    linked: bool,
+) -> Vec<(String, u8)> {
+    apply_linked_delta_with_anchor(monitors, settings, delta, linked, None)
 }
 
 /// Computes brightness updates setting all enabled monitors to `target` (clamped `0..=100`).

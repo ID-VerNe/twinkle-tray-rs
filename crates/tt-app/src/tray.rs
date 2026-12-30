@@ -42,57 +42,171 @@ impl Default for TrayMenuLabels {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrayDiffState {
+    pub tooltip: String,
+    pub dark_taskbar: bool,
+    pub icon_style: String,
+    pub percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrayUpdatePlan {
+    pub update_tip: bool,
+    pub rebuild_icon: bool,
+    pub update_icon: bool,
+}
+
+impl TrayUpdatePlan {
+    pub(crate) fn any_shell_update(&self) -> bool {
+        self.update_tip || self.update_icon
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_flags(&self) -> u32 {
+        let mut flags = 0u32;
+        if self.update_tip {
+            flags |= NIF_TIP.0;
+        }
+        if self.update_icon {
+            flags |= NIF_ICON.0;
+        }
+        flags
+    }
+}
+
+impl TrayDiffState {
+    pub(crate) fn new(initial_tooltip: &str, dark_taskbar: bool) -> Self {
+        Self {
+            tooltip: initial_tooltip.to_string(),
+            dark_taskbar,
+            icon_style: "sun".to_string(),
+            percent: None,
+        }
+    }
+
+    /// Computes what changed relative to the last rendered/sent state and updates
+    /// the cached fields to the new target state.
+    pub(crate) fn plan_update(
+        &mut self,
+        tooltip: &str,
+        style: &str,
+        percent: Option<u8>,
+        dark_taskbar: bool,
+    ) -> TrayUpdatePlan {
+        let update_tip = self.tooltip != tooltip;
+        let icon_changed = if style == "percent" {
+            self.icon_style != style || self.dark_taskbar != dark_taskbar || self.percent != percent
+        } else {
+            self.icon_style != style || self.dark_taskbar != dark_taskbar
+        };
+
+        if update_tip {
+            self.tooltip = tooltip.to_string();
+        }
+        self.icon_style = style.to_string();
+        self.percent = percent;
+        self.dark_taskbar = dark_taskbar;
+
+        TrayUpdatePlan {
+            update_tip,
+            rebuild_icon: icon_changed,
+            update_icon: icon_changed,
+        }
+    }
+}
+
 pub struct TrayIcon {
     hwnd: HWND,
     icon: HICON,
     added: bool,
-    dark_taskbar: bool,
-    icon_style: String,
-    percent: Option<u8>,
+    state: TrayDiffState,
 }
 
 impl TrayIcon {
-    pub fn new(hwnd: HWND, dark_taskbar: bool) -> Self {
+    pub fn new(hwnd: HWND, dark_taskbar: bool, initial_tooltip: &str) -> Self {
         let icon = create_sun_icon(32, dark_taskbar);
         let mut tray = Self {
             hwnd,
             icon,
             added: false,
-            dark_taskbar,
-            icon_style: "sun".to_string(),
-            percent: None,
+            state: TrayDiffState::new(initial_tooltip, dark_taskbar),
         };
         tray.add();
         tray
     }
 
+    /// Re-registers the tray icon after Explorer restarts (`TaskbarCreated`),
+    /// preserving the latest tooltip and icon.
+    pub fn readd(&mut self) {
+        self.added = false;
+        self.add();
+    }
+
+    /// Updates only the taskbar theme (e.g. light/dark taskbar switch), flushing immediately
+    /// via the same dirty-checked single-RPC path.
     pub fn update_theme(&mut self, dark_taskbar: bool) {
-        if self.dark_taskbar == dark_taskbar {
-            return;
-        }
-        self.dark_taskbar = dark_taskbar;
-        self.rebuild_icon();
+        let tip = self.state.tooltip.clone();
+        let style = self.state.icon_style.clone();
+        let percent = self.state.percent;
+        self.update(&tip, &style, percent, dark_taskbar);
     }
 
-    pub fn update_style_and_percent(&mut self, style: &str, percent: Option<u8>) {
-        let changed = self.icon_style != style || self.percent != percent;
-        if !changed {
+    /// Dirty-checked single-RPC tray update for tooltip, icon style, percent, and taskbar theme.
+    ///
+    /// Skips GDI icon rebuilds when `style != "percent"` and `style`/`dark_taskbar` are unchanged,
+    /// and emits at most one `Shell_NotifyIconW(NIM_MODIFY, &nid)` call (or zero when unchanged).
+    pub fn update(&mut self, tooltip: &str, style: &str, percent: Option<u8>, dark_taskbar: bool) {
+        let plan = self
+            .state
+            .plan_update(tooltip, style, percent, dark_taskbar);
+        if !plan.any_shell_update() {
             return;
         }
-        self.icon_style = style.to_string();
-        self.percent = percent;
-        self.rebuild_icon();
+
+        let mut icon_ready = false;
+        if plan.rebuild_icon {
+            icon_ready = self.rebuild_icon();
+        }
+
+        if !self.added {
+            return;
+        }
+
+        let send_icon = plan.update_icon && icon_ready;
+        let mut flags = windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(0);
+        if plan.update_tip {
+            flags |= NIF_TIP;
+        }
+        if send_icon {
+            flags |= NIF_ICON;
+        }
+        if flags.0 == 0 {
+            return;
+        }
+
+        let mut nid = self.base_data();
+        nid.uFlags = flags;
+        if plan.update_tip {
+            write_tray_tip(&mut nid.szTip, &self.state.tooltip);
+        }
+        if send_icon {
+            nid.hIcon = self.icon;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 
-    fn rebuild_icon(&mut self) {
-        let new_icon = if self.icon_style == "percent" {
-            if let Some(p) = self.percent {
-                create_percent_icon(32, self.dark_taskbar, p)
+    fn rebuild_icon(&mut self) -> bool {
+        let new_icon = if self.state.icon_style == "percent" {
+            if let Some(p) = self.state.percent {
+                create_percent_icon(32, self.state.dark_taskbar, p)
             } else {
-                create_sun_icon(32, self.dark_taskbar)
+                create_sun_icon(32, self.state.dark_taskbar)
             }
         } else {
-            create_sun_icon(32, self.dark_taskbar)
+            create_sun_icon(32, self.state.dark_taskbar)
         };
         if !new_icon.is_invalid() {
             if !self.icon.is_invalid() {
@@ -101,28 +215,9 @@ impl TrayIcon {
                 }
             }
             self.icon = new_icon;
-            if self.added {
-                let mut nid = self.base_data();
-                nid.uFlags = NIF_ICON;
-                nid.hIcon = self.icon;
-                unsafe {
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-                }
-            }
-        }
-    }
-
-    pub fn update_tooltip(&mut self, text: &str) {
-        if !self.added {
-            return;
-        }
-        let mut nid = self.base_data();
-        nid.uFlags = NIF_TIP;
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let copy_len = utf16.len().min(nid.szTip.len() - 1);
-        nid.szTip[..copy_len].copy_from_slice(&utf16[..copy_len]);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            true
+        } else {
+            false
         }
     }
 
@@ -184,10 +279,7 @@ impl TrayIcon {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = self.icon;
-        let tip = "Twinkle Tray (Native Rust)";
-        let utf16: Vec<u16> = tip.encode_utf16().collect();
-        let copy_len = utf16.len().min(nid.szTip.len() - 1);
-        nid.szTip[..copy_len].copy_from_slice(&utf16[..copy_len]);
+        write_tray_tip(&mut nid.szTip, &self.state.tooltip);
         unsafe {
             for attempt in 0..3 {
                 if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
@@ -297,10 +389,13 @@ fn create_sun_icon(size: i32, dark_taskbar: bool) -> HICON {
     create_hicon_from_bgra(size, &bgra)
 }
 
-/// Renders a crisp numeric brightness percentage (0..=100) directly inside a 32x32 taskbar icon.
-fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
-    let w = size as usize;
-    let h = size as usize;
+/// Pure BGRA rasterizer for the numeric brightness percentage (`0..=100`) tray icon.
+///
+/// Uses a condensed `scale = 2` layout with 1px digit gaps for 3-digit `"100"` so all
+/// three `4x7` glyphs fit cleanly inside the 32x32 canvas above the underline bar.
+pub(crate) fn render_percent_icon_bgra(size: i32, dark_taskbar: bool, percent: u8) -> Vec<u8> {
+    let w = size.max(1) as usize;
+    let h = size.max(1) as usize;
     let mut bgra = vec![0u8; w * h * 4];
 
     let (cr, cg, cb): (u8, u8, u8) = if dark_taskbar {
@@ -309,7 +404,6 @@ fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
         (24, 24, 24)
     };
 
-    // Subtle rounded badge border
     let mut plot = |x: i32, y: i32, a: f32| {
         if x < 0 || y < 0 || x >= size || y >= size {
             return;
@@ -323,17 +417,18 @@ fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
         bgra[idx + 3] = (255.0 * next_a) as u8;
     };
 
-    // 4x7 crisp bitmap digits scaled 2x or 3x to fill 32x32 legibly
-    let text = if percent >= 100 {
-        "99".to_string() // 2-digit fit for max legibility at 16px tray size
-    } else {
-        format!("{percent}")
-    };
+    let clamped = percent.min(100);
+    let text = format!("{clamped}");
     let digits: Vec<char> = text.chars().collect();
-    let scale: i32 = 3;
+    let (scale, gap): (i32, i32) = if digits.len() >= 3 {
+        (2, 1)
+    } else if digits.len() == 2 {
+        (3, 2)
+    } else {
+        (3, 0)
+    };
     let glyph_w = 4 * scale;
     let glyph_h = 7 * scale;
-    let gap = if digits.len() == 2 { 2 } else { 0 };
     let total_w = (digits.len() as i32) * glyph_w + ((digits.len() as i32 - 1) * gap);
     let start_x = (size - total_w) / 2;
     let start_y = (size - glyph_h) / 2;
@@ -360,7 +455,7 @@ fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
 
     // Subtle brightness underline bar along bottom edge
     let bar_max_w = size - 4;
-    let bar_w = ((percent.min(100) as i32) * bar_max_w) / 100;
+    let bar_w = ((clamped as i32) * bar_max_w) / 100;
     for y in (size - 4)..(size - 2) {
         for x in 2..(2 + bar_max_w) {
             let a = if x < 2 + bar_w { 0.95 } else { 0.25 };
@@ -368,7 +463,23 @@ fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
         }
     }
 
+    bgra
+}
+
+/// Renders a crisp numeric brightness percentage (0..=100) directly inside a 32x32 taskbar icon.
+fn create_percent_icon(size: i32, dark_taskbar: bool, percent: u8) -> HICON {
+    let bgra = render_percent_icon_bgra(size, dark_taskbar, percent);
     create_hicon_from_bgra(size, &bgra)
+}
+
+fn write_tray_tip(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    if dst.is_empty() {
+        return;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let copy_len = utf16.len().min(dst.len() - 1);
+    dst[..copy_len].copy_from_slice(&utf16[..copy_len]);
 }
 
 fn glyph_4x7(ch: char) -> [u8; 7] {
@@ -405,5 +516,111 @@ fn create_hicon_from_bgra(size: i32, bgra: &[u8]) -> HICON {
         let _ = DeleteObject(color_bmp);
         let _ = DeleteObject(mask_bmp);
         icon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opaque_pixel_bounds(
+        size: usize,
+        bgra: &[u8],
+        max_y: usize,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        let mut min_y = usize::MAX;
+        let mut hi_y = 0usize;
+        for y in 0..max_y.min(size) {
+            for x in 0..size {
+                let a = bgra[(y * size + x) * 4 + 3];
+                if a > 0 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    hi_y = hi_y.max(y);
+                }
+            }
+        }
+        if min_x <= max_x && min_y <= hi_y {
+            Some((min_x, min_y, max_x, hi_y))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn percent_icon_bgra_renders_0_50_99_100_within_bounds_and_distinguishes_99_vs_100() {
+        let size = 32usize;
+        for pct in [0u8, 50, 99, 100] {
+            let buf = render_percent_icon_bgra(size as i32, true, pct);
+            assert_eq!(buf.len(), size * size * 4);
+            // Digits must render inside [0, 32) x [0, 28) above the bottom underline bar.
+            let (min_x, min_y, max_x, max_y) =
+                opaque_pixel_bounds(size, &buf, size - 4).expect("digits should draw pixels");
+            assert!(
+                min_x >= 1 && max_x < size - 1,
+                "pct={pct}: x=({min_x}..={max_x})"
+            );
+            assert!(
+                min_y >= 1 && max_y < size - 4,
+                "pct={pct}: y=({min_y}..={max_y})"
+            );
+        }
+
+        let buf99 = render_percent_icon_bgra(size as i32, true, 99);
+        let buf100 = render_percent_icon_bgra(size as i32, true, 100);
+        // Compare digit area specifically (above the underline bar) so we prove "100" != "99".
+        let digit_bytes = (size - 4) * size * 4;
+        assert_ne!(
+            &buf99[..digit_bytes],
+            &buf100[..digit_bytes],
+            "100% icon must render '100' rather than substituting '99'"
+        );
+    }
+
+    #[test]
+    fn tray_diff_state_skips_unchanged_and_sun_percent_rebuilds_and_combines_flags() {
+        let mut st = TrayDiffState::new("Twinkle Tray", true);
+
+        // Identical tooltip + sun style + dark taskbar => zero shell updates.
+        let p0 = st.plan_update("Twinkle Tray", "sun", Some(50), true);
+        assert!(!p0.any_shell_update());
+        assert!(!p0.rebuild_icon);
+        assert_eq!(p0.notify_flags(), 0);
+
+        // Changing brightness in "sun" style updates only tooltip (zero icon rebuilds!).
+        let p1 = st.plan_update("Display 1: 60%", "sun", Some(60), true);
+        assert!(p1.update_tip);
+        assert!(!p1.rebuild_icon);
+        assert!(!p1.update_icon);
+        assert_eq!(p1.notify_flags(), NIF_TIP.0);
+
+        // Repeating the exact same sun state => zero shell updates.
+        let p2 = st.plan_update("Display 1: 60%", "sun", Some(60), true);
+        assert!(!p2.any_shell_update());
+        assert_eq!(p2.notify_flags(), 0);
+
+        // Switching to "percent" style AND changing tooltip => single combined NIF_TIP | NIF_ICON.
+        let p3 = st.plan_update("Display 1: 99%", "percent", Some(99), true);
+        assert!(p3.update_tip);
+        assert!(p3.rebuild_icon);
+        assert!(p3.update_icon);
+        assert_eq!(p3.notify_flags(), NIF_TIP.0 | NIF_ICON.0);
+
+        // In "percent" style, 99 -> 100 marks icon dirty as well as tooltip.
+        let p4 = st.plan_update("Display 1: 100%", "percent", Some(100), true);
+        assert!(p4.update_tip);
+        assert!(p4.rebuild_icon);
+        assert!(p4.update_icon);
+        assert_eq!(p4.notify_flags(), NIF_TIP.0 | NIF_ICON.0);
+
+        // Theme change alone rebuilds icon without resending tooltip.
+        let p5 = st.plan_update("Display 1: 100%", "percent", Some(100), false);
+        assert!(!p5.update_tip);
+        assert!(p5.rebuild_icon);
+        assert!(p5.update_icon);
+        assert_eq!(p5.notify_flags(), NIF_ICON.0);
     }
 }

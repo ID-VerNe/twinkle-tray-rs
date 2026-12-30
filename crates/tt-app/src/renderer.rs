@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use tt_core::{
     percent_to_sdr_nits, resolve_remap, uses_gamma_slider, AppSettings, AutomationPriority,
@@ -148,11 +150,21 @@ pub fn mirror_point(p: D2D_POINT_2F, container_width: f32, is_rtl: bool) -> D2D_
 }
 
 /// Shared overlay window dimensions `(width_dip, height_dip)` for live windows and PNG previews.
-pub fn overlay_dimensions(monitor_count: usize, classic: bool) -> (f32, f32) {
+///
+/// Preserves exact baseline geometry at `text_scale == 1.0` while scaling value boxes,
+/// rows, and columns proportionally for Windows text scale factors up to `2.25`.
+pub fn overlay_dimensions(monitor_count: usize, classic: bool, text_scale: f32) -> (f32, f32) {
+    let ts = text_scale.clamp(1.0, 2.25);
     if classic {
-        ((26.0 + 40.0 * monitor_count as f32).max(110.0), 138.0)
+        let col_w = (40.0 * ts).ceil();
+        let val_h = (20.0 * ts).ceil();
+        let height = 138.0 + (val_h - 20.0);
+        ((26.0 + col_w * monitor_count as f32).max(110.0), height)
     } else {
-        (OVERLAY_WIDTH_DIP, 24.0 + monitor_count as f32 * 28.0)
+        let val_w = (30.0 * ts).ceil();
+        let row_h = (28.0 * ts).ceil();
+        let width = OVERLAY_WIDTH_DIP + (val_w - 30.0);
+        (width, 24.0 + monitor_count as f32 * row_h)
     }
 }
 
@@ -185,19 +197,22 @@ pub fn compute_classic_overlay_columns(
     monitor_count: usize,
     width: f32,
     height: f32,
+    text_scale: f32,
 ) -> Vec<ClassicOverlayColumn> {
     if monitor_count == 0 {
         return Vec::new();
     }
-    let col_w = 40.0;
+    let ts = text_scale.clamp(1.0, 2.25);
+    let col_w = (40.0 * ts).ceil();
+    let val_h = (20.0 * ts).ceil();
     let group_w = monitor_count as f32 * col_w;
     let start_x = (width - group_w) * 0.5;
     let icon_y = 22.0;
     let track_top = 36.0;
-    let track_bottom = (height - 34.0).max(track_top + 4.0);
-    let track_half_w = 2.0;
-    let val_top = height - 28.0;
     let val_bottom = height - 8.0;
+    let val_top = val_bottom - val_h;
+    let track_bottom = (val_top - 6.0).max(track_top + 4.0);
+    let track_half_w = 2.0;
 
     let mut cols = Vec::with_capacity(monitor_count);
     for i in 0..monitor_count {
@@ -309,6 +324,7 @@ pub struct PanelStrings {
     pub sun_fixed_label: Cow<'static, str>,
     // Phase 6 parity labels
     pub hotkey_step_label: Cow<'static, str>,
+    pub hotkeys_break_linked_label: Cow<'static, str>,
     pub overlay_timeout_label: Cow<'static, str>,
     pub taskbar_pos_label: Cow<'static, str>,
     pub lat_label: Cow<'static, str>,
@@ -458,6 +474,7 @@ impl Default for PanelStrings {
             vcp_auto_label: Cow::Borrowed("VCP: Auto"),
             sun_fixed_label: Cow::Borrowed("Fixed"),
             hotkey_step_label: Cow::Borrowed("Hotkey Step"),
+            hotkeys_break_linked_label: Cow::Borrowed("Hotkeys break linked levels"),
             overlay_timeout_label: Cow::Borrowed("Overlay"),
             taskbar_pos_label: Cow::Borrowed("Taskbar"),
             lat_label: Cow::Borrowed("Lat"),
@@ -727,6 +744,7 @@ pub enum SettingsHit {
     HotkeyAdd,
     HotkeyStepMinus,
     HotkeyStepPlus,
+    ToggleHotkeysBreakLinked,
     // Light Sensor
     ToggleLightSensor,
     SensorSourceWindows,
@@ -2108,6 +2126,7 @@ pub struct SettingsLayout {
     pub time_wake_toggle: D2D_RECT_F,
     pub time_priority_btn: D2D_RECT_F,
     // Hotkeys
+    pub toggle_hotkeys_break_linked: D2D_RECT_F,
     pub hotkey_rows: Vec<HotkeyRowLayout>,
     pub hotkey_add_btn: D2D_RECT_F,
     pub hotkey_step_minus: D2D_RECT_F,
@@ -2345,19 +2364,21 @@ impl SettingsLayout {
             rules_h + 6.0 + 30.0 + 10.0 + 74.0 + 12.0
         };
 
-        let total_hotkeys_h = if hotkeys_len == 0 {
-            84.0 * row_scale
-        } else {
-            let mut h = 8.0;
-            for i in 0..hotkeys_len {
-                let conflict = hotkey_conflicts.get(i).copied().unwrap_or(false);
-                h += if conflict { 84.0 } else { 64.0 };
-                if i + 1 < hotkeys_len {
-                    h += 8.0;
+        let hotkeys_toggle_block_h = (36.0 * row_scale).round();
+        let total_hotkeys_h = hotkeys_toggle_block_h
+            + if hotkeys_len == 0 {
+                84.0 * row_scale
+            } else {
+                let mut h = 8.0;
+                for i in 0..hotkeys_len {
+                    let conflict = hotkey_conflicts.get(i).copied().unwrap_or(false);
+                    h += if conflict { 84.0 } else { 64.0 };
+                    if i + 1 < hotkeys_len {
+                        h += 8.0;
+                    }
                 }
-            }
-            h + 8.0
-        };
+                h + 8.0
+            };
 
         let total_sensor_h = (220.0 * row_scale).round() + 24.0;
         let about_card_h = (146.0 * row_scale).round();
@@ -2761,8 +2782,10 @@ impl SettingsLayout {
         } else {
             0.0
         };
-        let mut hotkey_rows = Vec::with_capacity(hotkeys_len);
         let mut hy = viewport.top + 4.0 - hotkey_scroll;
+        let mut toggle_hotkeys_break_linked = rect(toggle_left, hy, content_right, hy + toggle_h);
+        hy += hotkeys_toggle_block_h;
+        let mut hotkey_rows = Vec::with_capacity(hotkeys_len);
         for i in 0..hotkeys_len {
             let has_conflict = hotkey_conflicts.get(i).copied().unwrap_or(false);
             let row_h = if has_conflict { 84.0 } else { 64.0 };
@@ -3052,6 +3075,7 @@ impl SettingsLayout {
                 row.toggle = m(row.toggle);
                 row.remove_btn = m(row.remove_btn);
             }
+            toggle_hotkeys_break_linked = m(toggle_hotkeys_break_linked);
             hotkey_add_btn = m(hotkey_add_btn);
             hotkey_step_minus = m(hotkey_step_minus);
             hotkey_step_plus = m(hotkey_step_plus);
@@ -3137,6 +3161,7 @@ impl SettingsLayout {
             time_animate_toggle,
             time_wake_toggle,
             time_priority_btn,
+            toggle_hotkeys_break_linked,
             hotkey_rows,
             hotkey_add_btn,
             hotkey_step_minus,
@@ -3424,6 +3449,9 @@ impl SettingsLayout {
                 if !hit_rect(self.viewport, x, y) {
                     return SettingsHit::None;
                 }
+                if hit_rect(self.toggle_hotkeys_break_linked, x, y) {
+                    return SettingsHit::ToggleHotkeysBreakLinked;
+                }
                 for (i, row) in self.hotkey_rows.iter().enumerate() {
                     if hit_rect(row.remove_btn, x, y) {
                         return SettingsHit::HotkeyRemove(i);
@@ -3622,6 +3650,10 @@ impl SettingsLayout {
                 items.push((SettingsHit::TimeToggleWakeCatchup, self.time_wake_toggle));
             }
             SettingsTab::Hotkeys => {
+                items.push((
+                    SettingsHit::ToggleHotkeysBreakLinked,
+                    self.toggle_hotkeys_break_linked,
+                ));
                 for (i, row) in self.hotkey_rows.iter().enumerate() {
                     items.push((SettingsHit::HotkeyBadge(i), row.badge_rect));
                     items.push((SettingsHit::HotkeyToggle(i), row.toggle));
@@ -3923,6 +3955,7 @@ struct PanelLayoutKey {
     has_banner: bool,
     banner_show_retry: bool,
     banner_has_quarantine: bool,
+    monitor_state_hash: u64,
 }
 
 impl PanelLayoutKey {
@@ -3939,6 +3972,51 @@ impl PanelLayoutKey {
         lid_closed: bool,
         banner: Option<&PanelBanner>,
     ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        monitors.len().hash(&mut hasher);
+        for m in monitors {
+            m.id.hash(&mut hasher);
+            m.key.hash(&mut hasher);
+            m.is_internal.hash(&mut hasher);
+            m.is_hdr.hash(&mut hasher);
+            std::mem::discriminant(&m.monitor_type).hash(&mut hasher);
+            m.disabled.hash(&mut hasher);
+            m.supports_contrast.hash(&mut hasher);
+            m.supports_volume.hash(&mut hasher);
+            m.supports_input.hash(&mut hasher);
+            m.supports_power.hash(&mut hasher);
+            m.inputs.len().hash(&mut hasher);
+            for inp in &m.inputs {
+                inp.code.hash(&mut hasher);
+                inp.label.hash(&mut hasher);
+            }
+            expanded_features.contains(&m.id).hash(&mut hasher);
+            settings
+                .hidden_displays
+                .iter()
+                .any(|h| h == &m.id || h == &m.key)
+                .hash(&mut hasher);
+            m.gamma_brightness.is_some().hash(&mut hasher);
+            m.sdr_white_level_nits.is_some().hash(&mut hasher);
+            settings
+                .gamma_as_main_slider
+                .iter()
+                .any(|k| k == &m.id || k == &m.key)
+                .hash(&mut hasher);
+            settings
+                .sdr_as_main_slider
+                .iter()
+                .any(|k| k == &m.id || k == &m.key)
+                .hash(&mut hasher);
+            settings
+                .disabled_ddc_displays
+                .iter()
+                .any(|k| k == &m.id || k == &m.key)
+                .hash(&mut hasher);
+            monitor_badge_text(m, settings).hash(&mut hasher);
+        }
+        let monitor_state_hash = hasher.finish();
+
         Self {
             width_bits: width.to_bits(),
             text_scale_bits: text_scale.to_bits(),
@@ -3961,6 +4039,7 @@ impl PanelLayoutKey {
             has_banner: banner.is_some(),
             banner_show_retry: banner.is_some_and(|b| b.show_retry),
             banner_has_quarantine: banner.is_some_and(|b| !b.quarantined_monitor_ids.is_empty()),
+            monitor_state_hash,
         }
     }
 }
@@ -5720,9 +5799,10 @@ pub fn draw_overlay(
     width: f32,
     height: f32,
     classic: bool,
+    text_scale: f32,
 ) {
     draw_overlay_with_rtl(
-        rt, res, brushes, palette, monitors, width, height, classic, res.is_rtl,
+        rt, res, brushes, palette, monitors, width, height, classic, res.is_rtl, text_scale,
     );
 }
 
@@ -5737,6 +5817,7 @@ pub fn draw_overlay_with_rtl(
     height: f32,
     classic: bool,
     is_rtl: bool,
+    text_scale: f32,
 ) {
     unsafe {
         let clear = D2D1_COLOR_F {
@@ -5783,8 +5864,10 @@ pub fn draw_overlay_with_rtl(
             None => return,
         };
 
+        let ts = text_scale.clamp(1.0, 2.25);
+
         if classic {
-            let cols = compute_classic_overlay_columns(monitors.len(), width, height);
+            let cols = compute_classic_overlay_columns(monitors.len(), width, height, ts);
             for (m, col) in monitors.iter().zip(cols.iter()) {
                 let icon = if m.is_internal || m.monitor_type == MonitorType::Wmi {
                     IconKind::Laptop
@@ -5811,11 +5894,17 @@ pub fn draw_overlay_with_rtl(
             return;
         }
 
+        let val_w = (30.0 * ts).ceil();
+        let row_h = (28.0 * ts).ceil();
+        let val_right = width - 14.0;
+        let val_left = val_right - val_w;
+        let bar_right = val_left - 4.0;
+
         let mut y = 12.0;
         let track_half = 2.0;
         let track_r = 2.0;
         for m in monitors {
-            let cy = y + 14.0;
+            let cy = y + row_h * 0.5;
             let icon = if m.is_internal || m.monitor_type == MonitorType::Wmi {
                 IconKind::Laptop
             } else {
@@ -5825,7 +5914,7 @@ pub fn draw_overlay_with_rtl(
             draw_vector_icon(rt, res, icon_pt, 6.5, icon, &sec_brush);
 
             let bar_r = mirror_rect(
-                rect(40.0, cy - track_half, width - 48.0, cy + track_half),
+                rect(40.0, cy - track_half, bar_right, cy + track_half),
                 width,
                 is_rtl,
             );
@@ -5850,8 +5939,7 @@ pub fn draw_overlay_with_rtl(
             };
             rt.FillRoundedRectangle(&fr, &fill_brush);
 
-            let val_rect =
-                mirror_rect(rect(width - 44.0, y, width - 14.0, y + 28.0), width, is_rtl);
+            let val_rect = mirror_rect(rect(val_left, y, val_right, y + row_h), width, is_rtl);
             draw_text(
                 rt,
                 res,
@@ -5860,7 +5948,7 @@ pub fn draw_overlay_with_rtl(
                 &val_rect,
                 &text_brush,
             );
-            y += 28.0;
+            y += row_h;
         }
     }
 }
@@ -7718,12 +7806,41 @@ unsafe fn draw_tab_hotkeys(
 
     rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
+    draw_text(
+        rt,
+        res,
+        &s.hotkeys_break_linked_label,
+        &res.fmt_body,
+        &row_label_rect(
+            layout.content_left,
+            layout.content_right,
+            layout.toggle_hotkeys_break_linked,
+            layout.is_rtl,
+            3.0,
+        ),
+        text_brush,
+    );
+    draw_toggle(
+        rt,
+        brushes,
+        palette,
+        layout.toggle_hotkeys_break_linked,
+        state.settings.hotkeys_break_linked_levels,
+        state.hovered == SettingsHit::ToggleHotkeysBreakLinked,
+    );
+
     if state.settings.hotkeys.is_empty() {
+        let empty_top = layout.toggle_hotkeys_break_linked.bottom + 14.0;
         draw_card_bg(
             rt,
             brushes,
             palette,
-            rect(layout.content_left, 76.0, layout.content_right, 152.0),
+            rect(
+                layout.content_left,
+                empty_top,
+                layout.content_right,
+                empty_top + 76.0,
+            ),
         );
         draw_text(
             rt,
@@ -7732,9 +7849,9 @@ unsafe fn draw_tab_hotkeys(
             &res.fmt_body_semibold,
             &rect(
                 layout.content_left + 14.0,
-                88.0,
+                empty_top + 12.0,
                 layout.content_right - 14.0,
-                112.0,
+                empty_top + 36.0,
             ),
             text_brush,
         );
@@ -7745,9 +7862,9 @@ unsafe fn draw_tab_hotkeys(
             &res.fmt_caption,
             &rect(
                 layout.content_left + 14.0,
-                112.0,
+                empty_top + 36.0,
                 layout.content_right - 14.0,
-                146.0,
+                empty_top + 70.0,
             ),
             muted_brush,
         );
@@ -10094,25 +10211,77 @@ mod tests {
     #[test]
     fn overlay_dimensions_match_win11_and_classic_specs() {
         for count in [1usize, 2, 3, 6] {
-            let (w11, h11) = overlay_dimensions(count, false);
+            let (w11, h11) = overlay_dimensions(count, false, 1.0);
             assert_eq!(w11, OVERLAY_WIDTH_DIP);
             assert_eq!(h11, 24.0 + count as f32 * 28.0);
 
-            let (wc, hc) = overlay_dimensions(count, true);
+            let (wc, hc) = overlay_dimensions(count, true, 1.0);
             assert_eq!(wc, (26.0 + 40.0 * count as f32).max(110.0));
             assert_eq!(hc, 138.0);
         }
-        assert_eq!(overlay_dimensions(1, true), (110.0, 138.0));
-        assert_eq!(overlay_dimensions(2, true), (110.0, 138.0));
-        assert_eq!(overlay_dimensions(3, true), (146.0, 138.0));
-        assert_eq!(overlay_dimensions(6, true), (266.0, 138.0));
+        assert_eq!(overlay_dimensions(1, true, 1.0), (110.0, 138.0));
+        assert_eq!(overlay_dimensions(2, true, 1.0), (110.0, 138.0));
+        assert_eq!(overlay_dimensions(3, true, 1.0), (146.0, 138.0));
+        assert_eq!(overlay_dimensions(6, true, 1.0), (266.0, 138.0));
+    }
+
+    #[test]
+    fn overlay_dimensions_and_classic_columns_scale_with_text_scale() {
+        // Clamping below 1.0 and above 2.25.
+        assert_eq!(
+            overlay_dimensions(2, false, 0.5),
+            overlay_dimensions(2, false, 1.0)
+        );
+        assert_eq!(
+            overlay_dimensions(2, false, 3.0),
+            overlay_dimensions(2, false, 2.25)
+        );
+
+        let scales = [1.0f32, 1.25, 1.5, 2.0, 2.25];
+        for count in [1usize, 2, 4] {
+            let mut prev_w11 = 0.0f32;
+            let mut prev_h11 = 0.0f32;
+            let mut prev_wc = 0.0f32;
+            let mut prev_hc = 0.0f32;
+
+            for &ts in &scales {
+                let (w11, h11) = overlay_dimensions(count, false, ts);
+                assert!(w11 >= prev_w11);
+                assert!(h11 >= prev_h11);
+                prev_w11 = w11;
+                prev_h11 = h11;
+
+                let (wc, hc) = overlay_dimensions(count, true, ts);
+                assert!(wc >= prev_wc);
+                assert!(hc >= prev_hc);
+                prev_wc = wc;
+                prev_hc = hc;
+
+                let cols = compute_classic_overlay_columns(count, wc, hc, ts);
+                assert_eq!(cols.len(), count);
+                for (i, col) in cols.iter().enumerate() {
+                    assert!(col.value_rect.left >= 0.0 && col.value_rect.right <= wc);
+                    assert!(col.value_rect.top > col.track_rect.bottom);
+                    assert!(col.value_rect.bottom <= hc);
+                    assert!(
+                        col.value_rect.bottom - col.value_rect.top >= (20.0 * ts).floor(),
+                        "value box height should grow for ts={ts}"
+                    );
+                    if i > 0 {
+                        assert!(col.value_rect.left >= cols[i - 1].value_rect.right - 1e-4);
+                    }
+                }
+            }
+            assert!(prev_w11 > OVERLAY_WIDTH_DIP);
+            assert!(prev_hc > 138.0);
+        }
     }
 
     #[test]
     fn classic_overlay_column_geometry_bounds_centering_and_clamping() {
         for count in [1usize, 2, 3, 6] {
-            let (w, h) = overlay_dimensions(count, true);
-            let cols = compute_classic_overlay_columns(count, w, h);
+            let (w, h) = overlay_dimensions(count, true, 1.0);
+            let cols = compute_classic_overlay_columns(count, w, h, 1.0);
             assert_eq!(cols.len(), count);
 
             // Group is horizontally centered within [0, w].
@@ -10176,7 +10345,8 @@ mod tests {
 
     #[test]
     fn panel_layout_cache_reuses_and_invalidates_on_state_changes() {
-        let monitors = MonitorInfo::mock_monitors();
+        let mut monitors = MonitorInfo::mock_monitors();
+        monitors[0].gamma_brightness = Some(60);
         let mut settings = AppSettings::default();
         let mut expanded = HashSet::new();
         let mut cache = PanelLayoutCache::new();
@@ -10206,6 +10376,25 @@ mod tests {
         );
         assert_eq!(cache.recompute_count, 1);
 
+        // Live slider value changes (brightness, contrast, volume, muted, gamma) must keep hitting the cache.
+        monitors[0].brightness = (monitors[0].brightness + 15) % 100;
+        monitors[0].contrast = 42;
+        monitors[0].volume = 77;
+        monitors[0].muted = true;
+        monitors[0].gamma_brightness = Some(75);
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(
+            cache.recompute_count, 1,
+            "live slider drags must not invalidate PanelLayoutCache"
+        );
+
         // Expanding features invalidates and recomputes.
         expanded.insert(monitors[0].id.clone());
         let _ = cache.get_or_compute(
@@ -10218,6 +10407,110 @@ mod tests {
         );
         assert_eq!(cache.recompute_count, 2);
 
+        // Swapping expanded monitor ID (same expanded.len()) must invalidate and recompute.
+        expanded.clear();
+        expanded.insert(monitors[1].id.clone());
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 3);
+
+        // Input discovery (new or renamed input labels) must invalidate and recompute.
+        monitors[1].supports_input = true;
+        monitors[1]
+            .inputs
+            .push(tt_core::InputSource::new(0x1B, "USB-C Dock Ultra"));
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 4);
+
+        // Swapping monitor order (same monitors.len()) must invalidate and recompute.
+        monitors.swap(0, 1);
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 5);
+
+        // Toggling gamma badge mode on an eligible DDC/CI monitor must change badge text and invalidate.
+        let gamma_idx = monitors
+            .iter()
+            .position(|m| !m.is_internal && !m.is_hdr && m.gamma_brightness.is_some())
+            .expect("expected eligible non-internal non-HDR monitor with gamma_brightness");
+        assert_eq!(
+            monitor_badge_text(&monitors[gamma_idx], &settings),
+            "DDC/CI"
+        );
+        settings
+            .gamma_as_main_slider
+            .push(monitors[gamma_idx].key.clone());
+        assert_eq!(monitor_badge_text(&monitors[gamma_idx], &settings), "GAMMA");
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 6);
+
+        // Toggling HDR/SDR slider mode must invalidate and recompute, while live SDR nits drags stay cached.
+        monitors[gamma_idx].is_hdr = true;
+        monitors[gamma_idx].sdr_white_level_nits = Some(240.0);
+        assert_eq!(monitor_badge_text(&monitors[gamma_idx], &settings), "HDR");
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 7);
+
+        settings
+            .sdr_as_main_slider
+            .push(monitors[gamma_idx].key.clone());
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 8);
+
+        monitors[gamma_idx].sdr_white_level_nits = Some(300.0);
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(
+            cache.recompute_count, 8,
+            "live SDR nits drags must not invalidate PanelLayoutCache"
+        );
+
         // Toggling compact panel invalidates and recomputes.
         settings.compact_panel = true;
         let _ = cache.get_or_compute(
@@ -10228,7 +10521,7 @@ mod tests {
             false,
             None,
         );
-        assert_eq!(cache.recompute_count, 3);
+        assert_eq!(cache.recompute_count, 9);
 
         // Showing a panel banner invalidates and recomputes.
         let banner = PanelBanner {
@@ -10245,7 +10538,7 @@ mod tests {
             false,
             Some(&banner),
         );
-        assert_eq!(cache.recompute_count, 4);
+        assert_eq!(cache.recompute_count, 10);
 
         // Explicit invalidate forces recompute even with identical inputs.
         cache.invalidate();
@@ -10257,7 +10550,7 @@ mod tests {
             false,
             Some(&banner),
         );
-        assert_eq!(cache.recompute_count, 5);
+        assert_eq!(cache.recompute_count, 11);
     }
 
     #[test]
