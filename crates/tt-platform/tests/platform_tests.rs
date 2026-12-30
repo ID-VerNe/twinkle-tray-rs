@@ -650,3 +650,45 @@ fn udp_command_server_enforces_optional_auth_token() {
 
     server.shutdown();
 }
+
+#[test]
+fn udp_wakeup_target_addr_maps_unspecified_addresses_to_loopback() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use tt_platform::udp::wakeup_target_addr;
+
+    assert_eq!(
+        wakeup_target_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 14715))),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 14715))
+    );
+    assert_eq!(
+        wakeup_target_addr(SocketAddr::from((Ipv6Addr::LOCALHOST, 14715))),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 14715))
+    );
+    assert_eq!(
+        wakeup_target_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 14715))),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 14715))
+    );
+    assert_eq!(
+        wakeup_target_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 14715))),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 14715))
+    );
+    let lan_addr = SocketAddr::from(([192, 168, 1, 50], 14715));
+    assert_eq!(wakeup_target_addr(lan_addr), lan_addr);
+}
+
+#[test]
+fn udp_command_server_shuts_down_promptly_on_unspecified_bind_addr() {
+    use std::time::{Duration, Instant};
+
+    let (mut server, _rx) = UdpCommandServer::start_with_options("0.0.0.0:0", 0, 0, None, true)
+        .expect("start udp server on 0.0.0.0:0");
+    assert!(server.local_addr().ip().is_unspecified());
+    assert_ne!(server.local_addr().port(), 0);
+
+    let start = Instant::now();
+    server.shutdown();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "shutdown on 0.0.0.0:0 should unblock recv_from promptly"
+    );
+}

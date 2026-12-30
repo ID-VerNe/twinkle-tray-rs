@@ -64,9 +64,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, MonitorFromWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    MonitorFromPoint, MonitorFromWindow, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -2325,65 +2325,43 @@ impl AppState {
         self.settings_focus = next;
     }
 
-    fn settings_live_status_text(&self) -> String {
-        if let Some(w) = self.active_settings_warning() {
-            return w.to_string();
-        }
-        if let Some(r) = self.report_status.as_deref() {
-            return r.to_string();
-        }
-        match &self.update_status {
-            UpdateStatus::Idle => String::new(),
-            UpdateStatus::Checking => self.catalog.t("TT_UPDATE_CHECKING").to_string(),
-            UpdateStatus::UpToDate { current } => {
-                format!("{} (v{current})", self.panel_strings.up_to_date_label)
-            }
-            UpdateStatus::Available { manifest } => format!(
-                "{} v{}",
-                self.panel_strings.update_available_label, manifest.version
-            ),
-            UpdateStatus::Downloading { version, percent } => {
-                let pct_s = percent.to_string();
-                self.catalog.t_fmt(
-                    "TT_UPDATE_DOWNLOADING",
-                    &[("version", version.as_str()), ("percent", pct_s.as_str())],
-                )
-            }
-            UpdateStatus::ReadyToInstall { version, .. } => self
-                .catalog
-                .t_fmt("TT_UPDATE_INSTALLING", &[("version", version.as_str())]),
-            UpdateStatus::Error(err) => self
-                .catalog
-                .t_fmt("TT_UPDATE_ERROR", &[("error", err.as_str())]),
-        }
-    }
-
     fn sync_panel_a11y(&mut self) -> Option<A11yQueuedEvents> {
-        let dpi = window_dpi(self.panel_hwnd);
-        let panel_w = panel_width_for_text_scale(self.text_scale);
-        let (_, layout) = self.panel_layout_cache.get_or_compute_with_options(
-            panel_w,
-            &self.monitors,
-            &self.expanded_features,
-            &self.settings,
-            self.lid_closed,
-            self.panel_banner.as_ref(),
-            self.text_scale,
-            self.panel_max_height_dip,
-            self.panel_scroll_y,
-            self.is_rtl,
-        );
-        let layout_clone = layout.clone();
+        if !should_sync_a11y(unsafe { IsWindowVisible(self.panel_hwnd).as_bool() }) {
+            return None;
+        }
+        let panel_hwnd = self.panel_hwnd;
+        let text_scale = self.text_scale;
+        let panel_layout_cache = &mut self.panel_layout_cache;
         let monitors = &self.monitors;
+        let expanded_features = &self.expanded_features;
         let settings = &self.settings;
+        let lid_closed = self.lid_closed;
+        let panel_banner = self.panel_banner.as_ref();
+        let panel_max_height_dip = self.panel_max_height_dip;
+        let panel_scroll_y = self.panel_scroll_y;
+        let is_rtl = self.is_rtl;
         let worker_status = self.worker_status;
         let focused = &self.panel_focus;
         let strings = &self.panel_strings;
-        let mut new_map: Option<HashMap<NodeId, PanelHit>> = None;
-        let queued = self.a11y_panel.as_mut().and_then(|adapter| {
+        let a11y_panel_map = &mut self.a11y_panel_map;
+        self.a11y_panel.as_mut().and_then(|adapter| {
             adapter.update_if_active(|| {
+                let dpi = window_dpi(panel_hwnd);
+                let panel_w = panel_width_for_text_scale(text_scale);
+                let (_, layout) = panel_layout_cache.get_or_compute_with_options(
+                    panel_w,
+                    monitors,
+                    expanded_features,
+                    settings,
+                    lid_closed,
+                    panel_banner,
+                    text_scale,
+                    panel_max_height_dip,
+                    panel_scroll_y,
+                    is_rtl,
+                );
                 let (update, map) = build_panel_tree_update(
-                    &layout_clone,
+                    layout,
                     monitors,
                     settings,
                     worker_status,
@@ -2391,53 +2369,95 @@ impl AppState {
                     strings,
                     dpi,
                 );
-                new_map = Some(map);
+                *a11y_panel_map = map;
                 update
             })
-        });
-        if let Some(map) = new_map {
-            self.a11y_panel_map = map;
-        }
-        queued
+        })
     }
 
     fn sync_settings_a11y(&mut self) -> Option<A11yQueuedEvents> {
-        let dpi = window_dpi(self.settings_hwnd);
-        let (sw, sh) = self.settings_client_dip();
-        let has_warning = self.active_settings_warning().is_some();
-        let conflicts = self.hotkey_conflict_flags();
-        let monitors_empty_reason =
-            classify_monitors_tab_empty_state(&self.monitors, &self.settings);
-        let layout_clone = self
-            .settings_layout_cache
-            .get_or_compute_with_empty_reason(
-                sw,
-                sh,
-                self.settings_tab,
-                self.monitors.len(),
-                monitors_empty_reason,
-                self.settings.adjustment_times.len(),
-                self.settings.hotkeys.len(),
-                &conflicts,
-                self.settings_scroll_y,
-                self.reset_confirm_pending,
-                has_warning,
-                self.text_scale,
-                self.is_rtl,
-                self.language_dropdown_open,
-            )
-            .clone();
-        let live_status = self.settings_live_status_text();
+        if !should_sync_a11y(unsafe { IsWindowVisible(self.settings_hwnd).as_bool() }) {
+            return None;
+        }
+        let settings_hwnd = self.settings_hwnd;
+        let settings_layout_cache = &mut self.settings_layout_cache;
         let active_tab = self.settings_tab;
         let settings = &self.settings;
         let monitors = &self.monitors;
+        let hotkey_capture = self.hotkey_capture.as_ref();
+        let hotkey_statuses = &self.hotkey_statuses;
+        let settings_scroll_y = self.settings_scroll_y;
+        let reset_confirm_pending = self.reset_confirm_pending;
+        let settings_save_warning = self.settings_save_warning.as_deref();
+        let settings_load_warning = self.settings_load_warning.as_deref();
+        let autolaunch_warning = self.autolaunch_warning.as_deref();
+        let report_status = self.report_status.as_deref();
+        let update_status = &self.update_status;
+        let catalog = &self.catalog;
+        let text_scale = self.text_scale;
+        let is_rtl = self.is_rtl;
+        let language_dropdown_open = self.language_dropdown_open;
         let focused = self.settings_focus;
         let strings = &self.panel_strings;
-        let mut new_map: Option<HashMap<NodeId, SettingsHit>> = None;
-        let queued = self.a11y_settings.as_mut().and_then(|adapter| {
+        let a11y_settings_map = &mut self.a11y_settings_map;
+        self.a11y_settings.as_mut().and_then(|adapter| {
             adapter.update_if_active(|| {
+                let dpi = window_dpi(settings_hwnd);
+                let (sw, sh) = settings_client_dip_for_hwnd(settings_hwnd);
+                let active_warning = settings_save_warning
+                    .or(settings_load_warning)
+                    .or(autolaunch_warning);
+                let has_warning = active_warning.is_some();
+                let (capturing, has_pending_draft) = match hotkey_capture {
+                    Some(HotkeyCaptureState::Existing { index, .. }) => (Some(*index), false),
+                    Some(HotkeyCaptureState::NewDraft(_)) => (Some(settings.hotkeys.len()), true),
+                    None => (None, false),
+                };
+                let mut conflicts: Vec<bool> = settings
+                    .hotkeys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        if capturing == Some(i) {
+                            false
+                        } else {
+                            hotkey_statuses
+                                .get(i)
+                                .copied()
+                                .is_some_and(HotkeyRegStatus::has_conflict)
+                        }
+                    })
+                    .collect();
+                if has_pending_draft {
+                    conflicts.push(false);
+                }
+                let hotkey_count = settings.hotkeys.len() + usize::from(has_pending_draft);
+                let monitors_empty_reason = classify_monitors_tab_empty_state(monitors, settings);
+                let layout = settings_layout_cache.get_or_compute_with_empty_reason(
+                    sw,
+                    sh,
+                    active_tab,
+                    monitors.len(),
+                    monitors_empty_reason,
+                    settings.adjustment_times.len(),
+                    hotkey_count,
+                    &conflicts,
+                    settings_scroll_y,
+                    reset_confirm_pending,
+                    has_warning,
+                    text_scale,
+                    is_rtl,
+                    language_dropdown_open,
+                );
+                let live_status = settings_live_status_text_for(
+                    active_warning,
+                    report_status,
+                    update_status,
+                    catalog,
+                    strings,
+                );
                 let (mut update, map) = build_settings_tree_update(
-                    &layout_clone,
+                    layout,
                     settings,
                     monitors,
                     focused,
@@ -2446,24 +2466,31 @@ impl AppState {
                     dpi,
                 );
                 settings_tab_selected_fixup(&mut update, active_tab);
-                new_map = Some(map);
+                *a11y_settings_map = map;
                 update
             })
-        });
-        if let Some(map) = new_map {
-            self.a11y_settings_map = map;
-        }
-        queued
+        })
     }
 
     fn sync_overlay_a11y(&mut self) -> Option<A11yQueuedEvents> {
-        let visible = self.panel_visible_monitors();
-        let dpi = window_dpi(self.overlay_hwnd);
-        let classic = self.settings.overlay_style == OverlayStyle::Classic;
-        let (width, height) = overlay_dimensions(visible.len(), classic, self.text_scale);
+        if !should_sync_a11y(unsafe { IsWindowVisible(self.overlay_hwnd).as_bool() }) {
+            return None;
+        }
+        let overlay_hwnd = self.overlay_hwnd;
+        let monitors = &self.monitors;
         let settings = &self.settings;
+        let lid_closed = self.lid_closed;
+        let text_scale = self.text_scale;
         self.a11y_overlay.as_mut().and_then(|adapter| {
             adapter.update_if_active(|| {
+                let visible: Vec<MonitorInfo> =
+                    filter_visible_monitor_indices(monitors, settings, lid_closed)
+                        .into_iter()
+                        .filter_map(|i| monitors.get(i).cloned())
+                        .collect();
+                let dpi = window_dpi(overlay_hwnd);
+                let classic = settings.overlay_style == OverlayStyle::Classic;
+                let (width, height) = overlay_dimensions(visible.len(), classic, text_scale);
                 build_overlay_tree_update(&visible, settings, width, height, dpi)
             })
         })
@@ -2784,22 +2811,25 @@ impl AppState {
     }
 
     fn sync_intro_a11y(&mut self) -> Option<A11yQueuedEvents> {
-        let dpi = window_dpi(self.intro_hwnd);
-        let layout = self.intro_layout();
+        if !should_sync_a11y(unsafe { IsWindowVisible(self.intro_hwnd).as_bool() }) {
+            return None;
+        }
+        let intro_hwnd = self.intro_hwnd;
+        let text_scale = self.text_scale;
+        let is_rtl = self.is_rtl;
         let strings = &self.panel_strings;
         let focused = self.intro_focus;
-        let mut new_map: Option<HashMap<NodeId, IntroHit>> = None;
-        let queued = self.a11y_intro.as_mut().and_then(|adapter| {
+        let a11y_intro_map = &mut self.a11y_intro_map;
+        self.a11y_intro.as_mut().and_then(|adapter| {
             adapter.update_if_active(|| {
+                let dpi = window_dpi(intro_hwnd);
+                let (w, h) = intro_client_dip_for_hwnd(intro_hwnd, text_scale);
+                let layout = IntroLayout::compute(w, h, text_scale, is_rtl);
                 let (update, map) = build_intro_tree_update(&layout, strings, focused, dpi);
-                new_map = Some(map);
+                *a11y_intro_map = map;
                 update
             })
-        });
-        if let Some(map) = new_map {
-            self.a11y_intro_map = map;
-        }
-        queued
+        })
     }
 
     fn dismiss_intro(&mut self) -> Vec<DeferredAction> {
@@ -7778,6 +7808,92 @@ fn post_update_wakeup(hwnd_val: isize) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum D2dPostDrawAction {
+    ValidateClientRegion,
+    ResetAndInvalidate,
+}
+
+fn post_d2d_end_draw_action(end_draw_ok: bool) -> D2dPostDrawAction {
+    if end_draw_ok {
+        D2dPostDrawAction::ValidateClientRegion
+    } else {
+        D2dPostDrawAction::ResetAndInvalidate
+    }
+}
+
+fn should_sync_a11y(window_visible: bool) -> bool {
+    window_visible
+}
+
+fn settings_client_dip_for_hwnd(settings_hwnd: HWND) -> (f32, f32) {
+    if settings_hwnd.0.is_null() {
+        return (SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP);
+    }
+    let mut rc = RECT::default();
+    let ok = unsafe { GetClientRect(settings_hwnd, &mut rc).is_ok() };
+    if !ok || rc.right <= rc.left || rc.bottom <= rc.top {
+        return (SETTINGS_WIDTH_DIP, SETTINGS_HEIGHT_DIP);
+    }
+    let scale = (window_dpi(settings_hwnd) / 96.0).max(0.5);
+    let w = ((rc.right - rc.left) as f32 / scale).max(MIN_SETTINGS_WIDTH_DIP);
+    let h = ((rc.bottom - rc.top) as f32 / scale).max(MIN_SETTINGS_HEIGHT_DIP);
+    (w, h)
+}
+
+fn intro_client_dip_for_hwnd(intro_hwnd: HWND, text_scale: f32) -> (f32, f32) {
+    let mut rc = RECT::default();
+    let dpi = window_dpi(intro_hwnd);
+    let scale = (dpi / 96.0).max(1.0);
+    unsafe {
+        let _ = GetClientRect(intro_hwnd, &mut rc);
+    }
+    let w = (rc.right - rc.left) as f32 / scale;
+    let h = (rc.bottom - rc.top) as f32 / scale;
+    let (def_w, def_h) = intro_dimensions(text_scale);
+    (
+        if w > 100.0 { w } else { def_w },
+        if h > 100.0 { h } else { def_h },
+    )
+}
+
+fn settings_live_status_text_for(
+    active_warning: Option<&str>,
+    report_status: Option<&str>,
+    update_status: &UpdateStatus,
+    catalog: &Catalog,
+    panel_strings: &PanelStrings,
+) -> String {
+    if let Some(w) = active_warning {
+        return w.to_string();
+    }
+    if let Some(r) = report_status {
+        return r.to_string();
+    }
+    match update_status {
+        UpdateStatus::Idle => String::new(),
+        UpdateStatus::Checking => catalog.t("TT_UPDATE_CHECKING").to_string(),
+        UpdateStatus::UpToDate { current } => {
+            format!("{} (v{current})", panel_strings.up_to_date_label)
+        }
+        UpdateStatus::Available { manifest } => format!(
+            "{} v{}",
+            panel_strings.update_available_label, manifest.version
+        ),
+        UpdateStatus::Downloading { version, percent } => {
+            let pct_s = percent.to_string();
+            catalog.t_fmt(
+                "TT_UPDATE_DOWNLOADING",
+                &[("version", version.as_str()), ("percent", pct_s.as_str())],
+            )
+        }
+        UpdateStatus::ReadyToInstall { version, .. } => {
+            catalog.t_fmt("TT_UPDATE_INSTALLING", &[("version", version.as_str())])
+        }
+        UpdateStatus::Error(err) => catalog.t_fmt("TT_UPDATE_ERROR", &[("error", err.as_str())]),
+    }
+}
+
 unsafe fn draw_d2d_frame(
     slot: &mut RenderTargetSlot,
     res: &RenderResources,
@@ -7793,9 +7909,14 @@ unsafe fn draw_d2d_frame(
     if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
         draw(&base, &mut slot.brushes);
     }
-    if rt.EndDraw(None, None).is_err() {
-        slot.clear();
-        let _ = InvalidateRect(hwnd, None, false);
+    match post_d2d_end_draw_action(rt.EndDraw(None, None).is_ok()) {
+        D2dPostDrawAction::ValidateClientRegion => {
+            let _ = ValidateRect(hwnd, None);
+        }
+        D2dPostDrawAction::ResetAndInvalidate => {
+            slot.clear();
+            let _ = InvalidateRect(hwnd, None, false);
+        }
     }
 }
 
@@ -8877,5 +8998,23 @@ mod tests {
             decide_autolaunch_reconcile(Some("\"D:\\OldPath\\twinkle-tray.exe\""), expected),
             AutolaunchReconcileAction::RefreshPath
         );
+    }
+
+    #[test]
+    fn post_d2d_end_draw_action_validates_on_success_and_invalidates_on_error() {
+        assert_eq!(
+            post_d2d_end_draw_action(true),
+            D2dPostDrawAction::ValidateClientRegion
+        );
+        assert_eq!(
+            post_d2d_end_draw_action(false),
+            D2dPostDrawAction::ResetAndInvalidate
+        );
+    }
+
+    #[test]
+    fn should_sync_a11y_gates_on_window_visibility() {
+        assert!(!should_sync_a11y(false));
+        assert!(should_sync_a11y(true));
     }
 }
