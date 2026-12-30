@@ -5,7 +5,6 @@ mod wmi;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
-use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -418,9 +417,119 @@ impl MonitorWorker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnumJob {
     Enumerate { include_capabilities: bool },
     RefreshAll,
+}
+
+impl EnumJob {
+    fn strength(self) -> u8 {
+        match self {
+            EnumJob::Enumerate {
+                include_capabilities: false,
+            } => 1,
+            EnumJob::Enumerate {
+                include_capabilities: true,
+            } => 2,
+            EnumJob::RefreshAll => 3,
+        }
+    }
+
+    fn merge(existing: Option<Self>, incoming: Self) -> Self {
+        match existing {
+            Some(prev) if prev.strength() >= incoming.strength() => prev,
+            _ => incoming,
+        }
+    }
+}
+
+#[derive(Default)]
+struct EnumMailbox {
+    pending: Option<EnumJob>,
+    shutdown: Option<ShutdownMode>,
+}
+
+impl EnumMailbox {
+    fn push(&mut self, job: EnumJob) {
+        self.pending = Some(EnumJob::merge(self.pending, job));
+    }
+
+    fn pop(&mut self) -> Option<EnumJob> {
+        self.pending.take()
+    }
+}
+
+struct EnumWorker {
+    mailbox: Arc<(Mutex<EnumMailbox>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl EnumWorker {
+    fn spawn<W: Write + Send + 'static>(
+        backend: Arc<dyn MonitorBackend>,
+        out: Arc<Mutex<W>>,
+    ) -> Self {
+        let mailbox = Arc::new((Mutex::new(EnumMailbox::default()), Condvar::new()));
+        let mailbox_thread = mailbox.clone();
+        let handle = thread::Builder::new()
+            .name("tt-enum-worker".into())
+            .spawn(move || {
+                let (lock, cv) = &*mailbox_thread;
+                loop {
+                    let job = {
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if guard.shutdown == Some(ShutdownMode::Immediate) {
+                                return;
+                            }
+                            if let Some(job) = guard.pop() {
+                                break job;
+                            }
+                            if guard.shutdown == Some(ShutdownMode::Drain) {
+                                return;
+                            }
+                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                    };
+                    let monitors = match job {
+                        EnumJob::Enumerate {
+                            include_capabilities,
+                        } => backend.enumerate(include_capabilities),
+                        EnumJob::RefreshAll => backend.refresh_all(),
+                    };
+                    if write_response_locked(&out, &Response::Monitors(monitors)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("failed to spawn enumeration worker thread");
+
+        Self {
+            mailbox,
+            handle: Some(handle),
+        }
+    }
+
+    fn push(&self, job: EnumJob) {
+        let (lock, cv) = &*self.mailbox;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.push(job);
+        cv.notify_one();
+    }
+
+    fn signal_stop(&self, mode: ShutdownMode) {
+        let (lock, cv) = &*self.mailbox;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.shutdown = Some(mode);
+        cv.notify_all();
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn request_monitor_id(req: &Request) -> Option<&str> {
@@ -465,25 +574,7 @@ fn run_worker_with_io_and_events<R: BufRead, W: Write + Send + 'static>(
         write_event_locked(&out, ev)?;
     }
 
-    let (enum_tx, enum_rx) = mpsc::channel::<EnumJob>();
-    let enum_backend = backend.clone();
-    let enum_out = out.clone();
-    let enum_handle = thread::Builder::new()
-        .name("tt-enum-worker".into())
-        .spawn(move || {
-            while let Ok(job) = enum_rx.recv() {
-                let monitors = match job {
-                    EnumJob::Enumerate {
-                        include_capabilities,
-                    } => enum_backend.enumerate(include_capabilities),
-                    EnumJob::RefreshAll => enum_backend.refresh_all(),
-                };
-                if write_response_locked(&enum_out, &Response::Monitors(monitors)).is_err() {
-                    break;
-                }
-            }
-        })
-        .expect("failed to spawn enumeration worker thread");
+    let mut enum_worker = EnumWorker::spawn(backend.clone(), out.clone());
 
     let mut monitor_workers: HashMap<String, MonitorWorker> = HashMap::new();
     let mut shutdown_requested = false;
@@ -522,17 +613,17 @@ fn run_worker_with_io_and_events<R: BufRead, W: Write + Send + 'static>(
             }
             Request::ClearQuarantine { monitor_id } => {
                 backend.clear_quarantine(&monitor_id);
-                let _ = enum_tx.send(EnumJob::RefreshAll);
+                enum_worker.push(EnumJob::RefreshAll);
             }
             Request::Enumerate {
                 include_capabilities,
             } => {
-                let _ = enum_tx.send(EnumJob::Enumerate {
+                enum_worker.push(EnumJob::Enumerate {
                     include_capabilities,
                 });
             }
             Request::RefreshAll => {
-                let _ = enum_tx.send(EnumJob::RefreshAll);
+                enum_worker.push(EnumJob::RefreshAll);
             }
             Request::Shutdown => {
                 shutdown_requested = true;
@@ -554,14 +645,14 @@ fn run_worker_with_io_and_events<R: BufRead, W: Write + Send + 'static>(
     } else {
         ShutdownMode::Drain
     };
-    drop(enum_tx);
+    enum_worker.signal_stop(stop_mode);
     for worker in monitor_workers.values() {
         worker.signal_stop(stop_mode);
     }
     for worker in monitor_workers.values_mut() {
         worker.join();
     }
-    let _ = enum_handle.join();
+    enum_worker.join();
 
     if shutdown_requested {
         write_response_locked(&out, &Response::Pong)?;
@@ -587,12 +678,13 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use backend::{
-        input_code_label, parse_capabilities, parse_device_path,
+        fallback_input_sources, input_code_label, parse_capabilities, parse_device_path,
         parse_input_sources_from_capabilities, BackendError, HandleCache, LiveControlState,
         MonitorStateCache, StaticCapabilities,
     };
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use tt_core::{percent_to_raw, InputSource, MonitorInfo};
 
@@ -1368,12 +1460,318 @@ mod tests {
     }
 
     #[test]
-    fn refresh_all_clears_cache_and_repopulates() {
+    fn refresh_all_retains_static_caps_and_selective_invalidation() {
         let backend = MockBackend::new();
-        let _ = backend.enumerate(false);
+        let initial = backend.enumerate(false);
+        assert_eq!(initial.len(), 2);
         assert_eq!(backend.cached_monitor_count(), 2);
+        assert_eq!(backend.discovery_count(), 0);
+
+        // Full refresh keeps cached static capabilities for unchanged monitors.
         let refreshed = backend.refresh_all();
         assert_eq!(refreshed.len(), 2);
         assert_eq!(backend.cached_monitor_count(), 2);
+        assert_eq!(backend.discovery_count(), 0);
+
+        // Changing config for a single external monitor invalidates only that monitor.
+        let ext = initial.iter().find(|m| !m.is_internal).unwrap().clone();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(ext.key.clone(), 0x13);
+        backend.apply_config(tt_core::WorkerConfig {
+            user_vcp_overrides: overrides,
+            ..Default::default()
+        });
+        let _ = backend.refresh_all();
+        assert_eq!(backend.discovery_count(), 1);
+
+        // Quarantine + clear_quarantine re-discovers only that monitor.
+        backend.quarantine_monitor(&ext.id);
+        assert!(backend.clear_quarantine(&ext.id));
+        let _ = backend.refresh_all();
+        assert_eq!(backend.discovery_count(), 2);
+
+        // Disconnected monitors are pruned from state_cache.
+        backend.remove_monitor(&ext.id);
+        let after_disconnect = backend.refresh_all();
+        assert_eq!(after_disconnect.len(), 1);
+        assert_eq!(backend.cached_monitor_count(), 1);
+    }
+
+    #[test]
+    fn fallback_input_sources_lists_common_mccs_and_deduplicates_current() {
+        let std_list = fallback_input_sources(0x11);
+        let codes: Vec<u16> = std_list.iter().map(|i| i.code).collect();
+        assert_eq!(codes, vec![0x0F, 0x10, 0x11, 0x12, 0x1B, 0x03, 0x01]);
+        assert_eq!(std_list[0].label, "DisplayPort-1");
+        assert_eq!(std_list[2].label, "HDMI-1");
+
+        // Zero active code does not append a bogus entry.
+        let zero_list = fallback_input_sources(0);
+        assert_eq!(zero_list.len(), 7);
+
+        // Unknown non-zero active code is appended with its formatted label.
+        let custom_list = fallback_input_sources(0x2A);
+        assert_eq!(custom_list.len(), 8);
+        assert_eq!(custom_list[7].code, 0x2A);
+        assert_eq!(custom_list[7].label, input_code_label(0x2A));
+    }
+
+    #[test]
+    fn handle_cache_insert_remove_and_prune_inactive() {
+        let cache: HandleCache<usize> = HandleCache::new();
+        let opens = AtomicUsize::new(0);
+
+        // Seed handles directly (as probe_ddc_monitor does).
+        cache.insert("mon1", 101);
+        cache.insert("mon2", 202);
+        assert_eq!(cache.len(), 2);
+
+        // First interactive write hits seeded handle without calling open().
+        let val = cache
+            .with_handle(
+                "mon1",
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |h| Ok(*h),
+            )
+            .unwrap();
+        assert_eq!(val, 101);
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        // Replacing seeded handle updates the cached value.
+        cache.insert("mon1", 303);
+        let val2 = cache
+            .with_handle(
+                "mon1",
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |h| Ok(*h),
+            )
+            .unwrap();
+        assert_eq!(val2, 303);
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        // Prune inactive evicts mon2 while keeping mon1.
+        let mut active = BTreeSet::new();
+        active.insert("mon1".to_string());
+        cache.prune_inactive(&active);
+        assert_eq!(cache.len(), 1);
+
+        // Explicit remove evicts mon1 so next call must open().
+        cache.remove("mon1");
+        assert_eq!(cache.len(), 0);
+        let reopened = cache
+            .with_handle(
+                "mon1",
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |h| Ok(*h),
+            )
+            .unwrap();
+        assert_eq!(reopened, 1);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn enum_mailbox_coalesces_monotonically_and_respects_shutdown_modes() {
+        let mut mb = EnumMailbox::default();
+        mb.push(EnumJob::Enumerate {
+            include_capabilities: false,
+        });
+        mb.push(EnumJob::Enumerate {
+            include_capabilities: true,
+        });
+        mb.push(EnumJob::Enumerate {
+            include_capabilities: false,
+        });
+        assert_eq!(
+            mb.pop(),
+            Some(EnumJob::Enumerate {
+                include_capabilities: true
+            })
+        );
+        assert_eq!(mb.pop(), None);
+
+        mb.push(EnumJob::RefreshAll);
+        mb.push(EnumJob::Enumerate {
+            include_capabilities: true,
+        });
+        mb.push(EnumJob::Enumerate {
+            include_capabilities: false,
+        });
+        assert_eq!(mb.pop(), Some(EnumJob::RefreshAll));
+    }
+
+    struct SlowEnumBackend {
+        inner: MockBackend,
+        delay: Duration,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl MonitorBackend for SlowEnumBackend {
+        fn enumerate(&self, include_capabilities: bool) -> Vec<MonitorInfo> {
+            thread::sleep(self.delay);
+            self.calls
+                .lock()
+                .unwrap()
+                .push(if include_capabilities { "caps" } else { "fast" });
+            self.inner.enumerate(include_capabilities)
+        }
+
+        fn refresh_all(&self) -> Vec<MonitorInfo> {
+            thread::sleep(self.delay);
+            self.calls.lock().unwrap().push("refresh");
+            self.inner.refresh_all()
+        }
+
+        fn set_brightness(&self, id: &str, value: u8) -> Result<(u8, u32), BackendError> {
+            self.inner.set_brightness(id, value)
+        }
+        fn set_contrast(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
+            self.inner.set_contrast(id, value)
+        }
+        fn set_volume(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
+            self.inner.set_volume(id, value)
+        }
+        fn set_mute(&self, id: &str, muted: bool) -> Result<u32, BackendError> {
+            self.inner.set_mute(id, muted)
+        }
+        fn set_input(&self, id: &str, code: u16) -> Result<u32, BackendError> {
+            self.inner.set_input(id, code)
+        }
+        fn set_power(&self, id: &str, on: bool) -> Result<u32, BackendError> {
+            self.inner.set_power(id, on)
+        }
+        fn set_sdr_white_level(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
+            self.inner.set_sdr_white_level(id, percent)
+        }
+        fn set_gamma_brightness(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
+            self.inner.set_gamma_brightness(id, percent)
+        }
+        fn get_vcp_feature(&self, id: &str, code: u8) -> Result<(u32, u32), BackendError> {
+            self.inner.get_vcp_feature(id, code)
+        }
+        fn set_vcp_feature(
+            &self,
+            id: &str,
+            code: u8,
+            value: u16,
+        ) -> Result<(u32, u32), BackendError> {
+            self.inner.set_vcp_feature(id, code, value)
+        }
+    }
+
+    #[test]
+    fn enum_worker_coalesces_burst_to_at_most_two_passes_with_strongest_mode() {
+        let slow = Arc::new(SlowEnumBackend {
+            inner: MockBackend::new(),
+            delay: Duration::from_millis(60),
+            calls: Mutex::new(Vec::new()),
+        });
+        let backend: Arc<dyn MonitorBackend> = slow.clone();
+        let (resp_tx, _resp_rx) = mpsc::channel::<String>();
+        let writer = ChannelWriter {
+            tx: resp_tx,
+            buf: String::new(),
+        };
+
+        let mut input = String::new();
+        for _ in 0..4 {
+            input.push_str(
+                &encode_json_line(&Request::Enumerate {
+                    include_capabilities: false,
+                })
+                .unwrap(),
+            );
+        }
+        input.push_str(
+            &encode_json_line(&Request::Enumerate {
+                include_capabilities: true,
+            })
+            .unwrap(),
+        );
+        input.push_str(&encode_json_line(&Request::RefreshAll).unwrap());
+        for _ in 0..4 {
+            input.push_str(
+                &encode_json_line(&Request::Enumerate {
+                    include_capabilities: false,
+                })
+                .unwrap(),
+            );
+        }
+
+        // EOF triggers ShutdownMode::Drain so the coalesced trailing pass completes.
+        run_worker_with_io(backend, io::Cursor::new(input.into_bytes()), writer).unwrap();
+
+        let calls = slow.calls.lock().unwrap().clone();
+        assert!(
+            !calls.is_empty() && calls.len() <= 2,
+            "expected at most 2 coalesced passes for 10 burst requests, got {calls:?}"
+        );
+        assert_eq!(
+            calls.last().copied(),
+            Some("refresh"),
+            "trailing coalesced pass must run with strongest mode RefreshAll, got {calls:?}"
+        );
+    }
+
+    #[test]
+    fn ddc_sentinel_guards_both_cache_miss_and_cache_hit_operations() {
+        let dir = std::env::temp_dir().join(format!(
+            "tt_monitor_sentinel_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel = DdcSentinel::new(dir.join("ddc-unstable.json"));
+        let cache: HandleCache<usize> = HandleCache::new();
+
+        // Cache miss: sentinel must be active during open AND op, then cleared on return.
+        {
+            let _guard = sentinel.guard("mon1", "set_brightness").unwrap();
+            let res = cache
+                .with_handle(
+                    "mon1",
+                    || {
+                        assert_eq!(sentinel.active_count(), 1);
+                        assert!(sentinel.was_previous_run_unstable().is_some());
+                        Ok(1usize)
+                    },
+                    |h| {
+                        assert_eq!(sentinel.active_count(), 1);
+                        assert!(sentinel.was_previous_run_unstable().is_some());
+                        Ok(*h)
+                    },
+                )
+                .unwrap();
+            assert_eq!(res, 1);
+        }
+        assert_eq!(sentinel.active_count(), 0);
+        assert!(sentinel.was_previous_run_unstable().is_none());
+
+        // Cache hit: sentinel must still be active while cached op runs, then cleared on return.
+        {
+            let _guard = sentinel.guard("mon1", "set_vcp_feature").unwrap();
+            let res = cache
+                .with_handle(
+                    "mon1",
+                    || panic!("cache hit must not reopen"),
+                    |h| {
+                        assert_eq!(sentinel.active_count(), 1);
+                        let state = sentinel
+                            .was_previous_run_unstable()
+                            .expect("active sentinel");
+                        assert_eq!(state.monitor_id, "mon1");
+                        assert_eq!(state.operation, "set_vcp_feature");
+                        Ok(*h)
+                    },
+                )
+                .unwrap();
+            assert_eq!(res, 1);
+        }
+        assert_eq!(sentinel.active_count(), 0);
+        assert!(sentinel.was_previous_run_unstable().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

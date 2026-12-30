@@ -577,7 +577,7 @@ pub struct PanelBanner {
     pub severity: BannerSeverity,
     pub message: String,
     pub show_retry: bool,
-    pub quarantined_monitor_id: Option<String>,
+    pub quarantined_monitor_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1119,7 +1119,7 @@ impl PanelLayout {
                 banner_retry_rect = Some(r);
                 bx = r.right + 6.0;
             }
-            if b.quarantined_monitor_id.is_some() {
+            if !b.quarantined_monitor_ids.is_empty() {
                 let r = rect(bx, btn_top, bx + 118.0, btn_bottom);
                 banner_reenable_rect = Some(r);
             }
@@ -3996,6 +3996,23 @@ impl PanelLayoutKey {
                 .iter()
                 .any(|h| h == &m.id || h == &m.key)
                 .hash(&mut hasher);
+            m.gamma_brightness.is_some().hash(&mut hasher);
+            m.sdr_white_level_nits.is_some().hash(&mut hasher);
+            settings
+                .gamma_as_main_slider
+                .iter()
+                .any(|k| k == &m.id || k == &m.key)
+                .hash(&mut hasher);
+            settings
+                .sdr_as_main_slider
+                .iter()
+                .any(|k| k == &m.id || k == &m.key)
+                .hash(&mut hasher);
+            settings
+                .disabled_ddc_displays
+                .iter()
+                .any(|k| k == &m.id || k == &m.key)
+                .hash(&mut hasher);
             monitor_badge_text(m, settings).hash(&mut hasher);
         }
         let monitor_state_hash = hasher.finish();
@@ -4021,7 +4038,7 @@ impl PanelLayoutKey {
                 && monitors.iter().all(|m| is_monitor_locked(m, settings)),
             has_banner: banner.is_some(),
             banner_show_retry: banner.is_some_and(|b| b.show_retry),
-            banner_has_quarantine: banner.is_some_and(|b| b.quarantined_monitor_id.is_some()),
+            banner_has_quarantine: banner.is_some_and(|b| !b.quarantined_monitor_ids.is_empty()),
             monitor_state_hash,
         }
     }
@@ -10329,6 +10346,7 @@ mod tests {
     #[test]
     fn panel_layout_cache_reuses_and_invalidates_on_state_changes() {
         let mut monitors = MonitorInfo::mock_monitors();
+        monitors[0].gamma_brightness = Some(60);
         let mut settings = AppSettings::default();
         let mut expanded = HashSet::new();
         let mut cache = PanelLayoutCache::new();
@@ -10358,11 +10376,12 @@ mod tests {
         );
         assert_eq!(cache.recompute_count, 1);
 
-        // Live slider value changes (brightness, contrast, volume, muted) must keep hitting the cache.
+        // Live slider value changes (brightness, contrast, volume, muted, gamma) must keep hitting the cache.
         monitors[0].brightness = (monitors[0].brightness + 15) % 100;
         monitors[0].contrast = 42;
         monitors[0].volume = 77;
         monitors[0].muted = true;
+        monitors[0].gamma_brightness = Some(75);
         let _ = cache.get_or_compute(
             PANEL_WIDTH_DIP,
             &monitors,
@@ -10428,13 +10447,19 @@ mod tests {
         );
         assert_eq!(cache.recompute_count, 5);
 
-        // Toggling gamma badge mode must invalidate and recompute.
-        let gamma_key = monitors
+        // Toggling gamma badge mode on an eligible DDC/CI monitor must change badge text and invalidate.
+        let gamma_idx = monitors
             .iter()
-            .find(|m| !m.is_hdr)
-            .map(|m| m.key.clone())
-            .unwrap();
-        settings.gamma_as_main_slider.push(gamma_key);
+            .position(|m| !m.is_internal && !m.is_hdr && m.gamma_brightness.is_some())
+            .expect("expected eligible non-internal non-HDR monitor with gamma_brightness");
+        assert_eq!(
+            monitor_badge_text(&monitors[gamma_idx], &settings),
+            "DDC/CI"
+        );
+        settings
+            .gamma_as_main_slider
+            .push(monitors[gamma_idx].key.clone());
+        assert_eq!(monitor_badge_text(&monitors[gamma_idx], &settings), "GAMMA");
         let _ = cache.get_or_compute(
             PANEL_WIDTH_DIP,
             &monitors,
@@ -10444,6 +10469,47 @@ mod tests {
             None,
         );
         assert_eq!(cache.recompute_count, 6);
+
+        // Toggling HDR/SDR slider mode must invalidate and recompute, while live SDR nits drags stay cached.
+        monitors[gamma_idx].is_hdr = true;
+        monitors[gamma_idx].sdr_white_level_nits = Some(240.0);
+        assert_eq!(monitor_badge_text(&monitors[gamma_idx], &settings), "HDR");
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 7);
+
+        settings
+            .sdr_as_main_slider
+            .push(monitors[gamma_idx].key.clone());
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(cache.recompute_count, 8);
+
+        monitors[gamma_idx].sdr_white_level_nits = Some(300.0);
+        let _ = cache.get_or_compute(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &expanded,
+            &settings,
+            false,
+            None,
+        );
+        assert_eq!(
+            cache.recompute_count, 8,
+            "live SDR nits drags must not invalidate PanelLayoutCache"
+        );
 
         // Toggling compact panel invalidates and recomputes.
         settings.compact_panel = true;
@@ -10455,14 +10521,14 @@ mod tests {
             false,
             None,
         );
-        assert_eq!(cache.recompute_count, 7);
+        assert_eq!(cache.recompute_count, 9);
 
         // Showing a panel banner invalidates and recomputes.
         let banner = PanelBanner {
             severity: BannerSeverity::Warning,
             message: "Test banner".to_string(),
             show_retry: false,
-            quarantined_monitor_id: None,
+            quarantined_monitor_ids: Vec::new(),
         };
         let _ = cache.get_or_compute(
             PANEL_WIDTH_DIP,
@@ -10472,7 +10538,7 @@ mod tests {
             false,
             Some(&banner),
         );
-        assert_eq!(cache.recompute_count, 8);
+        assert_eq!(cache.recompute_count, 10);
 
         // Explicit invalidate forces recompute even with identical inputs.
         cache.invalidate();
@@ -10484,7 +10550,7 @@ mod tests {
             false,
             Some(&banner),
         );
-        assert_eq!(cache.recompute_count, 9);
+        assert_eq!(cache.recompute_count, 11);
     }
 
     #[test]
@@ -10793,7 +10859,7 @@ mod tests {
             severity: BannerSeverity::Warning,
             message: "DDC/CI quarantined".to_string(),
             show_retry: true,
-            quarantined_monitor_id: Some(monitors[0].id.clone()),
+            quarantined_monitor_ids: vec![monitors[0].id.clone()],
         };
 
         for compact in [false, true] {

@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tt_core::{
-    decode_json_line, default_logger, encode_json_line, Event, InputSource, MonitorInfo, Request,
-    Response, WorkerConfig, WorkerMessage,
+    decode_json_line, default_logger, encode_json_line, Event, InputSource, MonitorInfo,
+    MonitorType, Request, Response, WorkerConfig, WorkerMessage,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -124,6 +124,32 @@ fn is_continuous_slider(req: &Request) -> bool {
     )
 }
 
+fn discovery_strength(req: &Request) -> Option<u8> {
+    match req {
+        Request::Enumerate {
+            include_capabilities: false,
+        } => Some(1),
+        Request::Enumerate {
+            include_capabilities: true,
+        } => Some(2),
+        Request::RefreshAll => Some(3),
+        _ => None,
+    }
+}
+
+fn should_probe_startup_capabilities(monitors: &[MonitorInfo]) -> bool {
+    monitors.iter().any(|m| {
+        !m.is_internal
+            && !m.disabled
+            && m.monitor_type == MonitorType::DdcCi
+            && !m.supports_contrast
+            && !m.supports_volume
+            && !m.supports_mute
+            && !m.supports_power
+            && !m.supports_input
+    })
+}
+
 impl PendingQueue {
     fn push(&mut self, req: Request) {
         let key = match &req {
@@ -162,14 +188,18 @@ impl PendingQueue {
                     return;
                 }
             }
-            // Avoid stacking duplicate RefreshAll requests while one is already queued.
-            if matches!(req, Request::RefreshAll)
-                && self
-                    .discrete
-                    .iter()
-                    .any(|r| matches!(r, Request::RefreshAll))
-            {
-                return;
+            // Coalesce consecutive discovery requests (Enumerate / RefreshAll) using monotonic
+            // strength ordering (RefreshAll > Enumerate(true) > Enumerate(false)), without
+            // collapsing across intervening ApplyWorkerConfig or ClearQuarantine requests.
+            if let Some(new_strength) = discovery_strength(&req) {
+                if let Some(last) = self.discrete.back_mut() {
+                    if let Some(prev_strength) = discovery_strength(last) {
+                        if new_strength > prev_strength {
+                            *last = req;
+                        }
+                        return;
+                    }
+                }
             }
             self.discrete.push_back(req);
         }
@@ -760,7 +790,16 @@ fn spawn_worker_shared(shared: WorkerShared) {
                         }
                         Response::Pong => {}
                         Response::Monitors(monitors) => {
+                            let is_first_monitors = !got_monitors;
                             got_monitors = true;
+                            if is_first_monitors
+                                && !use_mock
+                                && should_probe_startup_capabilities(&monitors)
+                            {
+                                outbox_reader.push(Request::Enumerate {
+                                    include_capabilities: true,
+                                });
+                            }
                             let new_status = if use_mock {
                                 WorkerStatus::Mock
                             } else {
@@ -1181,5 +1220,135 @@ mod tests {
 
         reaper.shutdown();
         assert_eq!(retired.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pending_queue_coalesces_consecutive_discovery_requests_monotonically() {
+        let mut q = PendingQueue::default();
+        let now = Instant::now();
+
+        q.push(Request::Enumerate {
+            include_capabilities: false,
+        });
+        q.push(Request::Enumerate {
+            include_capabilities: true,
+        });
+        q.push(Request::Enumerate {
+            include_capabilities: false,
+        });
+        assert_eq!(
+            q.pop(now),
+            Some(Request::Enumerate {
+                include_capabilities: true
+            })
+        );
+        assert!(q.is_empty());
+
+        q.push(Request::Enumerate {
+            include_capabilities: true,
+        });
+        q.push(Request::RefreshAll);
+        q.push(Request::Enumerate {
+            include_capabilities: true,
+        });
+        q.push(Request::Enumerate {
+            include_capabilities: false,
+        });
+        assert_eq!(q.pop(now), Some(Request::RefreshAll));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn pending_queue_does_not_coalesce_discovery_across_config_or_quarantine() {
+        let mut q = PendingQueue::default();
+        let now = Instant::now();
+        let cfg = WorkerConfig {
+            hide_closed_lid: true,
+            ..Default::default()
+        };
+
+        q.push(Request::Enumerate {
+            include_capabilities: false,
+        });
+        q.push(Request::ApplyWorkerConfig(cfg.clone()));
+        q.push(Request::Enumerate {
+            include_capabilities: true,
+        });
+        q.push(Request::ClearQuarantine {
+            monitor_id: "mon1".into(),
+        });
+        q.push(Request::Enumerate {
+            include_capabilities: false,
+        });
+
+        assert_eq!(
+            q.pop(now),
+            Some(Request::Enumerate {
+                include_capabilities: false
+            })
+        );
+        assert_eq!(q.pop(now), Some(Request::ApplyWorkerConfig(cfg)));
+        assert_eq!(
+            q.pop(now),
+            Some(Request::Enumerate {
+                include_capabilities: true
+            })
+        );
+        assert_eq!(
+            q.pop(now),
+            Some(Request::ClearQuarantine {
+                monitor_id: "mon1".into()
+            })
+        );
+        assert_eq!(
+            q.pop(now),
+            Some(Request::Enumerate {
+                include_capabilities: false
+            })
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn startup_capability_probe_targets_only_cold_external_ddcci_monitors() {
+        let internal_wmi = MonitorInfo {
+            id: "int1".into(),
+            is_internal: true,
+            monitor_type: MonitorType::Wmi,
+            ..Default::default()
+        };
+        assert!(!should_probe_startup_capabilities(std::slice::from_ref(
+            &internal_wmi
+        )));
+
+        let cold_ddc = MonitorInfo {
+            id: "ext1".into(),
+            is_internal: false,
+            disabled: false,
+            monitor_type: MonitorType::DdcCi,
+            ..Default::default()
+        };
+        assert!(should_probe_startup_capabilities(&[
+            internal_wmi.clone(),
+            cold_ddc.clone()
+        ]));
+
+        let populated_ddc = MonitorInfo {
+            supports_contrast: true,
+            ..cold_ddc.clone()
+        };
+        assert!(!should_probe_startup_capabilities(&[
+            internal_wmi.clone(),
+            populated_ddc
+        ]));
+
+        let disabled_ddc = MonitorInfo {
+            disabled: true,
+            ..cold_ddc
+        };
+        assert!(!should_probe_startup_capabilities(&[
+            internal_wmi,
+            disabled_ddc
+        ]));
     }
 }
