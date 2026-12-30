@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -15,7 +15,6 @@ pub const DEFAULT_UDP_PORT: u16 = 14715;
 
 const MAX_DATAGRAM_BYTES: usize = 16 * 1024;
 const MAX_TOKEN_BYTES: usize = 512;
-const READ_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Lightweight blocking UDP command server running on a dedicated `std::thread`.
 ///
@@ -64,9 +63,6 @@ impl UdpCommandServer {
         let resolved = resolve_bind_addr(bind_addr, allow_non_loopback)?;
         let socket = UdpSocket::bind(resolved)
             .map_err(|e| PlatformError::InvalidArgument(format!("udp bind {bind_addr}: {e}")))?;
-        socket
-            .set_read_timeout(Some(READ_TIMEOUT))
-            .map_err(|e| PlatformError::InvalidArgument(format!("udp timeout: {e}")))?;
         let local_addr = socket
             .local_addr()
             .map_err(|e| PlatformError::InvalidArgument(format!("udp local_addr: {e}")))?;
@@ -123,14 +119,11 @@ impl UdpCommandServer {
         if self.stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Wake recv_from immediately with a 1-byte loopback datagram.
-        let wake_bind = if self.local_addr.is_ipv6() {
-            "[::1]:0"
-        } else {
-            "127.0.0.1:0"
-        };
+        // Wake recv_from immediately with a 1-byte datagram.
+        let target = wakeup_target_addr(self.local_addr);
+        let wake_bind = wakeup_bind_addr(target);
         if let Ok(wake) = UdpSocket::bind(wake_bind) {
-            let _ = wake.send_to(&[0u8], self.local_addr);
+            let _ = wake.send_to(&[0u8], target);
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -141,6 +134,32 @@ impl UdpCommandServer {
 impl Drop for UdpCommandServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Maps a bound UDP socket address to a valid local wakeup target address.
+///
+/// On Windows, sending a datagram to an unspecified address (`0.0.0.0` or `::`)
+/// fails with `WSAEADDRNOTAVAIL`, so unspecified addresses are mapped to the
+/// corresponding loopback address (`127.0.0.1` or `::1`) while preserving the port.
+pub fn wakeup_target_addr(local_addr: SocketAddr) -> SocketAddr {
+    match local_addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port()))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port()))
+        }
+        other => other,
+    }
+}
+
+fn wakeup_bind_addr(target: SocketAddr) -> &'static str {
+    match target {
+        SocketAddr::V6(_) if target.ip().is_loopback() => "[::1]:0",
+        SocketAddr::V6(_) => "[::]:0",
+        SocketAddr::V4(_) if target.ip().is_loopback() => "127.0.0.1:0",
+        SocketAddr::V4(_) => "0.0.0.0:0",
     }
 }
 
