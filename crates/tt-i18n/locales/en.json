@@ -445,5 +445,16 @@
     "TT_OVERLAY_TITLE": "Brightness Overlay",
     "TT_DECREASE_LABEL": "Decrease",
     "TT_INCREASE_LABEL": "Increase",
-    "TT_RESET_CONFIRM_PROMPT": "Reset all settings to defaults? Activate Confirm reset or Cancel."
+    "TT_RESET_CONFIRM_PROMPT": "Reset all settings to defaults? Activate Confirm reset or Cancel.",
+    "TT_TASKBAR_SCROLL_LABEL": "Taskbar scroll",
+    "TT_TASKBAR_SCROLL_OFF_LABEL": "Off",
+    "TT_TASKBAR_SCROLL_TRAY_LABEL": "Tray icon",
+    "TT_TASKBAR_SCROLL_FULL_LABEL": "Taskbar",
+    "TT_INVERT_SCROLL_LABEL": "Invert scroll direction",
+    "TT_TRAY_MIDDLE_CLICK_LABEL": "Tray middle-click",
+    "TT_TRAY_MIDDLE_NONE_LABEL": "None",
+    "TT_TRAY_MIDDLE_TOGGLE_LABEL": "Toggle panel",
+    "TT_TRAY_MIDDLE_SLEEP_LABEL": "Turn off displays",
+    "TT_TRAY_MIDDLE_REFRESH_LABEL": "Refresh monitors",
+    "TT_SORT_BY_LAYOUT_LABEL": "Sort by Windows display layout"
 }

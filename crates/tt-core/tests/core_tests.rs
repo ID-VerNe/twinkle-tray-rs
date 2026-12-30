@@ -1151,3 +1151,137 @@ fn effective_level_and_anchored_linked_deltas() {
         vec![("mon1".to_string(), 20), ("mon2".to_string(), 40)]
     );
 }
+
+#[test]
+fn settings_wave2_defaults_and_legacy_display_order_migration() {
+    let defaults = AppSettings::default();
+    assert_eq!(
+        defaults.taskbar_scroll_mode,
+        tt_core::TaskbarScrollMode::TrayIconOnly
+    );
+    assert!(!defaults.invert_scroll);
+    assert_eq!(
+        defaults.tray_middle_click_action,
+        tt_core::TrayMiddleClickAction::None
+    );
+    assert!(defaults.sort_by_windows_layout);
+
+    // Fresh / legacy config without display_order keeps sort_by_windows_layout = true.
+    let empty_cfg = tt_core::parse_settings_json(r#"{"scroll_amount":4}"#).unwrap();
+    assert!(empty_cfg.sort_by_windows_layout);
+    assert_eq!(
+        empty_cfg.taskbar_scroll_mode,
+        tt_core::TaskbarScrollMode::TrayIconOnly
+    );
+    assert!(!empty_cfg.invert_scroll);
+    assert_eq!(
+        empty_cfg.tray_middle_click_action,
+        tt_core::TrayMiddleClickAction::None
+    );
+
+    // Legacy config with non-empty display_order and omitted sort_by_windows_layout migrates to false.
+    let legacy_custom =
+        tt_core::parse_settings_json(r#"{"display_order":["MON_B","MON_A"]}"#).unwrap();
+    assert!(!legacy_custom.sort_by_windows_layout);
+    assert_eq!(legacy_custom.display_order, vec!["MON_B", "MON_A"]);
+
+    // Explicit sort_by_windows_layout: true is respected even when display_order is non-empty.
+    let explicit_true = tt_core::parse_settings_json(
+        r#"{"display_order":["MON_B","MON_A"],"sort_by_windows_layout":true,"taskbar_scroll_mode":"full_taskbar","invert_scroll":true,"tray_middle_click_action":"sleep_displays"}"#,
+    )
+    .unwrap();
+    assert!(explicit_true.sort_by_windows_layout);
+    assert_eq!(
+        explicit_true.taskbar_scroll_mode,
+        tt_core::TaskbarScrollMode::FullTaskbar
+    );
+    assert!(explicit_true.invert_scroll);
+    assert_eq!(
+        explicit_true.tray_middle_click_action,
+        tt_core::TrayMiddleClickAction::SleepDisplays
+    );
+
+    // Verify file-based load_settings_checked applies the same migration.
+    let dir = temp_file("wave2_migration_dir");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+    fs::write(&path, r#"{"display_order":["K1","K2"]}"#).unwrap();
+    let loaded = tt_core::load_settings_checked(&path);
+    assert_eq!(loaded.status, tt_core::SettingsLoadStatus::Loaded);
+    assert!(!loaded.settings.sort_by_windows_layout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spatial_sorting_handles_negative_coords_mirrored_ties_and_missing_coords() {
+    let mk = |key: &str, x: Option<i32>, y: Option<i32>| MonitorInfo {
+        id: format!("ID_{key}"),
+        key: key.to_string(),
+        position_x: x,
+        position_y: y,
+        ..MonitorInfo::default()
+    };
+
+    let mut monitors = vec![
+        mk("NO_POS_1", None, None),
+        mk("RIGHT", Some(1920), Some(0)),
+        mk("MIRROR_A", Some(0), Some(0)),
+        mk("LEFT_LOWER", Some(-1920), Some(200)),
+        mk("PARTIAL_POS", Some(100), None),
+        mk("LEFT_UPPER", Some(-1920), Some(-100)),
+        mk("MIRROR_B", Some(0), Some(0)),
+        mk("NO_POS_2", None, None),
+    ];
+
+    tt_core::sort_monitors_by_spatial_position(&mut monitors);
+    let keys: Vec<&str> = monitors.iter().map(|m| m.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "LEFT_UPPER",
+            "LEFT_LOWER",
+            "MIRROR_A",
+            "MIRROR_B",
+            "RIGHT",
+            "NO_POS_1",
+            "PARTIAL_POS",
+            "NO_POS_2",
+        ]
+    );
+
+    // sort_monitors_for_settings respects display_order when sort_by_windows_layout is false.
+    let order = vec!["RIGHT".to_string(), "LEFT_UPPER".to_string()];
+    tt_core::sort_monitors_for_settings(&mut monitors, false, &order);
+    assert_eq!(monitors[0].key, "RIGHT");
+    assert_eq!(monitors[1].key, "LEFT_UPPER");
+
+    // Re-enabling spatial sort restores physical layout order.
+    tt_core::sort_monitors_for_settings(&mut monitors, true, &order);
+    assert_eq!(monitors[0].key, "LEFT_UPPER");
+    assert_eq!(monitors[1].key, "LEFT_LOWER");
+}
+
+#[test]
+fn drag_reorder_index_transitions_and_move_monitor() {
+    let mk = |key: &str| MonitorInfo {
+        id: format!("ID_{key}"),
+        key: key.to_string(),
+        ..MonitorInfo::default()
+    };
+
+    // Moving item 0 down to slot 3 (after index 2) -> target index 2.
+    assert_eq!(tt_core::drag_slot_to_target_index(4, 0, 3), Some(2));
+    // Dropping item 1 onto slot 1 or 2 is a no-op.
+    assert_eq!(tt_core::drag_slot_to_target_index(4, 1, 1), None);
+    assert_eq!(tt_core::drag_slot_to_target_index(4, 1, 2), None);
+    // Moving item 3 up to slot 0 -> target index 0.
+    assert_eq!(tt_core::drag_slot_to_target_index(4, 3, 0), Some(0));
+
+    let mut monitors = vec![mk("A"), mk("B"), mk("C"), mk("D")];
+    assert!(tt_core::move_monitor_to_index(&mut monitors, 0, 2));
+    let keys: Vec<&str> = monitors.iter().map(|m| m.key.as_str()).collect();
+    assert_eq!(keys, vec!["B", "C", "A", "D"]);
+
+    assert!(!tt_core::move_monitor_to_index(&mut monitors, 1, 1));
+    assert!(!tt_core::move_monitor_to_index(&mut monitors, 9, 0));
+}

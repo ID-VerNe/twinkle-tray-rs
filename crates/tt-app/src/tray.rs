@@ -1,9 +1,9 @@
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -141,6 +141,32 @@ impl TrayIcon {
     pub fn readd(&mut self) {
         self.added = false;
         self.add();
+    }
+
+    /// Queries the current screen bounding rectangle of this tray icon via
+    /// `Shell_NotifyIconGetRect`. Returns `None` if the icon is hidden in the
+    /// overflow flyout or the shell query fails.
+    pub fn get_rect(&self) -> Option<tt_platform::TaskbarRect> {
+        if !self.added {
+            return None;
+        }
+        let ident = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        };
+        let rect: RECT = unsafe { Shell_NotifyIconGetRect(&ident) }.ok()?;
+        if rect.right > rect.left && rect.bottom > rect.top {
+            Some(tt_platform::TaskbarRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            })
+        } else {
+            None
+        }
     }
 
     /// Updates only the taskbar theme (e.g. light/dark taskbar switch), flushing immediately

@@ -19,8 +19,9 @@ pub use brightness::{
 };
 pub use logging::{default_logger, format_utc_timestamp, RotatingLogger, DEFAULT_MAX_LOG_BYTES};
 pub use monitor::{
-    sort_monitors_by_display_order, update_display_order_preserving_disconnected, InputSource,
-    MonitorInfo, MonitorType,
+    drag_slot_to_target_index, move_monitor_to_index, sort_monitors_by_display_order,
+    sort_monitors_by_spatial_position, sort_monitors_for_settings,
+    update_display_order_preserving_disconnected, InputSource, MonitorInfo, MonitorType,
 };
 pub use protocol::{
     decode_json_line, encode_json_line, Event, Request, Response, WorkerConfig, WorkerMessage,
@@ -31,9 +32,10 @@ pub use sentinel::{
 };
 pub use settings::{
     default_settings_path, is_vcp_code_allowed, load_settings, load_settings_checked,
-    load_settings_checked_default, load_settings_or_default, save_settings, AdjustmentTimeRule,
-    AppSettings, AutomationPriority, BackdropMode, HotkeyBinding, LightSensorConfig, OverlayStyle,
-    ScheduleTransitionSpeed, SettingsLoadResult, SettingsLoadStatus, SettingsWriter, ThemeMode,
+    load_settings_checked_default, load_settings_or_default, parse_settings_json, save_settings,
+    AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode, HotkeyBinding,
+    LightSensorConfig, OverlayStyle, ScheduleTransitionSpeed, SettingsLoadResult,
+    SettingsLoadStatus, SettingsWriter, TaskbarScrollMode, ThemeMode, TrayMiddleClickAction,
     DEFAULT_ALLOWED_VCP_CODES,
 };
 pub use storage::{StoragePaths, TransactionalFileSaver};

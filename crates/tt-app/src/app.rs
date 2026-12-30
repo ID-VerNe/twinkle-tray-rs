@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -24,14 +24,15 @@ use tt_automation::scheduler::{
 use tt_automation::suncalc::{date_to_unix_ms, unix_ms_to_date};
 use tt_core::{
     apply_linked_delta_with_anchor, apply_linked_delta_with_settings, average_tray_brightness,
-    default_logger, default_settings_path, effective_level, format_tray_tooltip,
-    format_utc_timestamp, get_calibrated_value, is_vcp_code_allowed, load_settings_checked,
-    remap_from_hardware, remap_to_hardware, resolve_calibration_points, resolve_remap,
-    save_settings, set_monitor_remap, sort_monitors_by_display_order, split_extended_minimum,
+    default_logger, default_settings_path, drag_slot_to_target_index, effective_level,
+    format_tray_tooltip, format_utc_timestamp, get_calibrated_value, is_vcp_code_allowed,
+    load_settings_checked, move_monitor_to_index, remap_from_hardware, remap_to_hardware,
+    resolve_calibration_points, resolve_remap, save_settings, set_monitor_remap,
+    sort_monitors_by_spatial_position, sort_monitors_for_settings, split_extended_minimum,
     update_display_order_preserving_disconnected, AdjustmentTimeRule, AppSettings,
     AutomationPriority, BackdropMode, DdcQuarantine, DdcSentinel, HotkeyBinding, MonitorInfo,
-    OverlayStyle, ScheduleTransitionSpeed, SettingsWriter, StoragePaths, ThemeMode, WorkerConfig,
-    EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+    OverlayStyle, ScheduleTransitionSpeed, SettingsWriter, StoragePaths, TaskbarScrollMode,
+    ThemeMode, TrayMiddleClickAction, WorkerConfig, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -44,7 +45,7 @@ use tt_platform::hotkey::{
 use tt_platform::pipe::{NamedPipeServer, PipeRequest};
 use tt_platform::single_instance::decode_copydata;
 use tt_platform::udp::UdpCommandServer;
-use tt_platform::window::TaskbarRectCache;
+use tt_platform::window::{compute_taskbar_wheel_step, TaskbarRectCache, TrayIconRectCache};
 use tt_updater::{
     check_for_updates, download_and_verify, select_portable_asset, write_apply_script,
     UpdateManifest, UpdateStatus, DEFAULT_FEED_URL,
@@ -91,18 +92,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SendNotifyMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, BS_DEFPUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    GWLP_USERDATA, HTCLIENT, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_ALPHA,
-    MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_GETOBJECT,
-    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_POWERBROADCAST, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
-    WS_VISIBLE,
+    GWLP_USERDATA, HTCLIENT, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
+    LWA_ALPHA, MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE,
+    WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_GETOBJECT, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
+    WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_LAYOUTRTL,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 use crate::a11y_tree::{
@@ -155,6 +156,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static TASKBAR_WHEEL_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_RECT_CACHE: TaskbarRectCache = TaskbarRectCache::new();
+static TASKBAR_SCROLL_MODE: AtomicU8 = AtomicU8::new(TaskbarScrollMode::TrayIconOnly.as_u8());
+static TRAY_ICON_RECT_CACHE: TrayIconRectCache = TrayIconRectCache::new();
 
 fn post_app_message(hwnd_raw: isize, msg: u32) {
     if hwnd_raw != 0 {
@@ -226,17 +229,29 @@ unsafe extern "system" fn taskbar_wheel_hook_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL {
-        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        if TASKBAR_RECT_CACHE.contains_point(info.pt.x, info.pt.y) {
-            let hwnd_val = TASKBAR_WHEEL_TARGET_HWND.load(Ordering::Relaxed);
-            if hwnd_val != 0 {
-                let delta = ((info.mouseData >> 16) as i16) as isize;
-                let _ = PostMessageW(
-                    HWND(hwnd_val as *mut _),
-                    WM_APP_TASKBAR_WHEEL,
-                    WPARAM(delta as usize),
-                    LPARAM(0),
-                );
+        let mode = TaskbarScrollMode::from_u8(TASKBAR_SCROLL_MODE.load(Ordering::Relaxed));
+        if mode != TaskbarScrollMode::Off {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let matched = match mode {
+                TaskbarScrollMode::Off => false,
+                TaskbarScrollMode::TrayIconOnly => {
+                    TRAY_ICON_RECT_CACHE.contains_point(info.pt.x, info.pt.y)
+                }
+                TaskbarScrollMode::FullTaskbar => {
+                    TASKBAR_RECT_CACHE.contains_point(info.pt.x, info.pt.y)
+                }
+            };
+            if matched {
+                let hwnd_val = TASKBAR_WHEEL_TARGET_HWND.load(Ordering::Relaxed);
+                if hwnd_val != 0 {
+                    let delta = ((info.mouseData >> 16) as i16) as isize;
+                    let _ = PostMessageW(
+                        HWND(hwnd_val as *mut _),
+                        WM_APP_TASKBAR_WHEEL,
+                        WPARAM(delta as usize),
+                        LPARAM(0),
+                    );
+                }
             }
         }
     }
@@ -244,6 +259,7 @@ unsafe extern "system" fn taskbar_wheel_hook_proc(
 }
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
 const WM_RBUTTONUP_MSG: u32 = 0x0205;
+const WM_MBUTTONUP_MSG: u32 = 0x0208;
 
 const APP_VERSION: &str = env!("TWINKLE_TRAY_VERSION");
 
@@ -254,6 +270,8 @@ const TIMER_TRANSITION: usize = 4;
 const TIMER_WAKE_RETRY: usize = 5;
 const TIMER_TRAY_FLUSH: usize = 6;
 const TIMER_LIGHT_SENSOR: usize = 7;
+const TIMER_SLEEP_DISPLAYS: usize = 8;
+const SLEEP_DISPLAYS_DELAY_MS: u32 = 400;
 const MIN_LIGHT_SENSOR_POLLING_MS: u64 = 500;
 const SENSOR_SMOOTHING_WINDOW: usize = 4;
 const SENSOR_HYSTERESIS_PERCENT: u8 = 2;
@@ -582,6 +600,8 @@ struct AppState {
     settings_hover: SettingsHit,
     settings_focus: SettingsHit,
     settings_tracking_mouse: bool,
+    monitor_drag_source: Option<usize>,
+    monitor_drag_target: Option<usize>,
     intro_hover: IntroHit,
     intro_focus: IntroHit,
     intro_tracking_mouse: bool,
@@ -1706,6 +1726,8 @@ impl AppState {
             capturing_hotkey,
             pending_hotkey_draft,
             hotkey_statuses: &self.hotkey_statuses,
+            dragging_monitor: self.monitor_drag_source,
+            drag_insert_index: self.monitor_drag_target,
         };
         unsafe {
             draw_d2d_frame(
@@ -1906,11 +1928,16 @@ impl AppState {
                         }
                         m.brightness = ui;
                     }
-                    sort_monitors_by_display_order(&mut list, &self.settings.display_order);
+                    sort_monitors_for_settings(
+                        &mut list,
+                        self.settings.sort_by_windows_layout,
+                        &self.settings.display_order,
+                    );
                     let count_changed = list.len() != self.monitors.len();
                     self.monitors = list;
                     self.panel_layout_cache.invalidate();
                     TASKBAR_RECT_CACHE.refresh();
+                    self.refresh_tray_icon_rect();
                     got_monitors = true;
                     need_panel_repaint = true;
                     need_tooltip = true;
@@ -2093,7 +2120,9 @@ impl AppState {
                 }
             }
             if let Some(cli) = self.pending_cli.take() {
-                actions.extend(self.apply_cli_command(&cli));
+                if let Ok(cli_acts) = self.apply_cli_command(&cli) {
+                    actions.extend(cli_acts);
+                }
             }
         }
         if need_resize {
@@ -2104,7 +2133,15 @@ impl AppState {
         actions
     }
 
-    fn apply_cli_command(&mut self, cli: &CliArgs) -> Vec<DeferredAction> {
+    fn refresh_tray_icon_rect(&self) {
+        TRAY_ICON_RECT_CACHE.set_rect(self.tray.as_ref().and_then(TrayIcon::get_rect));
+    }
+
+    fn apply_cli_command(&mut self, cli: &CliArgs) -> Result<Vec<DeferredAction>, String> {
+        if cli.is_action_command() || cli.has_monitor_target() {
+            cli.validate_command()?;
+        }
+
         let mut actions = Vec::new();
         if cli.use_time {
             actions.extend(self.run_forced_time_check());
@@ -2114,6 +2151,9 @@ impl AppState {
         }
         if cli.panel || cli.show_on_start {
             actions.push(DeferredAction::ShowPanel { activate: true });
+        }
+        if cli.turn_off_displays {
+            self.sleep_all_displays();
         }
 
         let targets: Vec<usize> = if cli.all {
@@ -2140,6 +2180,19 @@ impl AppState {
             Vec::new()
         };
 
+        if cli.has_monitor_action() && targets.is_empty() {
+            return Err("No matching monitor found.".to_string());
+        }
+
+        if let Some(vcp) = cli.vcp {
+            if !is_vcp_code_allowed(vcp.code, self.settings.allow_arbitrary_vcp) {
+                return Err(format!("vcp code 0x{:02X} is not allowed", vcp.code));
+            }
+        }
+
+        let mut panel_dirty = false;
+        let mut tooltip_dirty = false;
+
         if let Some(op) = cli.brightness {
             let mut changed = false;
             let mut cancelled_ids = Vec::with_capacity(targets.len());
@@ -2163,30 +2216,106 @@ impl AppState {
                 actions.push(DeferredAction::SyncTransitionTimer);
             }
             if changed {
-                self.update_tray_tooltip();
-                actions.push(DeferredAction::RenderPanel);
-                if cli.overlay {
-                    actions.push(DeferredAction::ShowOverlay);
+                tooltip_dirty = true;
+                panel_dirty = true;
+            }
+        }
+
+        if let Some(contrast) = cli.contrast {
+            let clamped = contrast.min(100);
+            for &idx in &targets {
+                if let Some(m) = self.monitors.get_mut(idx) {
+                    if m.disabled {
+                        continue;
+                    }
+                    m.contrast = clamped;
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_contrast(m.id.clone(), clamped);
+                    }
+                    panel_dirty = true;
+                }
+            }
+        }
+
+        if let Some(volume) = cli.volume {
+            let clamped = volume.min(100);
+            for &idx in &targets {
+                if let Some(m) = self.monitors.get_mut(idx) {
+                    if m.disabled {
+                        continue;
+                    }
+                    m.volume = clamped;
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_volume(m.id.clone(), clamped);
+                    }
+                    panel_dirty = true;
+                }
+            }
+        }
+
+        if let Some(input_code) = cli.input {
+            for &idx in &targets {
+                if let Some(m) = self.monitors.get_mut(idx) {
+                    if m.disabled {
+                        continue;
+                    }
+                    m.current_input = Some(input_code);
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_input(m.id.clone(), input_code);
+                    }
+                    panel_dirty = true;
                 }
             }
         }
 
         if let Some(vcp) = cli.vcp {
-            if is_vcp_code_allowed(vcp.code, self.settings.allow_arbitrary_vcp) {
-                for idx in &targets {
-                    if let Some(m) = self.monitors.get(*idx) {
-                        if m.disabled {
-                            continue;
-                        }
-                        if let Some(ipc) = self.ipc.as_ref() {
-                            ipc.set_vcp_feature(m.id.clone(), vcp.code, vcp.value);
-                        }
+            for &idx in &targets {
+                if let Some(m) = self.monitors.get_mut(idx) {
+                    if m.disabled {
+                        continue;
                     }
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        ipc.set_vcp_feature(m.id.clone(), vcp.code, vcp.value);
+                    }
+                    if let Some(feat) = m.features.get_mut(&vcp.code) {
+                        feat.0 = vcp.value as u32;
+                    }
+                    match vcp.code {
+                        0x10 => {
+                            m.brightness = vcp.value.min(100) as u8;
+                            m.brightness_raw = vcp.value as u32;
+                            tooltip_dirty = true;
+                        }
+                        0x12 => {
+                            m.contrast = vcp.value.min(100) as u8;
+                        }
+                        0x62 => {
+                            m.volume = vcp.value.min(100) as u8;
+                        }
+                        0x60 => {
+                            m.current_input = Some(vcp.value);
+                        }
+                        0xD6 => {
+                            m.power_on = vcp.value == 1;
+                        }
+                        _ => {}
+                    }
+                    panel_dirty = true;
                 }
             }
         }
 
-        actions
+        if tooltip_dirty {
+            self.update_tray_tooltip();
+        }
+        if panel_dirty {
+            actions.push(DeferredAction::RenderPanel);
+        }
+        if cli.overlay {
+            actions.push(DeferredAction::ShowOverlay);
+        }
+
+        Ok(actions)
     }
 
     fn take_ipc_send_slot(&mut self, force_send: bool) -> bool {
@@ -3058,13 +3187,13 @@ impl AppState {
                 }
             }
             self.render_panel();
-        } else {
+        } else if !self.panel_hwnd.0.is_null() {
             unsafe {
-                let _ = SendNotifyMessageW(
-                    HWND_BROADCAST,
-                    WM_SYSCOMMAND,
-                    WPARAM(SC_MONITORPOWER as usize),
-                    LPARAM(2),
+                let _ = SetTimer(
+                    self.panel_hwnd,
+                    TIMER_SLEEP_DISPLAYS,
+                    SLEEP_DISPLAYS_DELAY_MS,
+                    None,
                 );
             }
         }
@@ -3078,18 +3207,16 @@ impl AppState {
                 let _ = req.reply.try_send(json);
                 continue;
             }
-            if let Some(vcp) = req.args.vcp {
-                if !is_vcp_code_allowed(vcp.code, self.settings.allow_arbitrary_vcp) {
-                    let err_json = format!(
-                        r#"{{"error":"vcp code 0x{:02X} is not allowed"}}"#,
-                        vcp.code
-                    );
+            match self.apply_cli_command(&req.args) {
+                Ok(cli_acts) => {
+                    actions.extend(cli_acts);
+                    let _ = req.reply.try_send("ok".into());
+                }
+                Err(err) => {
+                    let err_json = serde_json::json!({ "error": err }).to_string();
                     let _ = req.reply.try_send(err_json);
-                    continue;
                 }
             }
-            actions.extend(self.apply_cli_command(&req.args));
-            let _ = req.reply.try_send("ok".into());
         }
         actions
     }
@@ -3142,6 +3269,7 @@ impl AppState {
         self.settings = AppSettings::default();
         self.settings.use_mock_monitors = keep_mock;
         self.settings.intro_shown = keep_intro_shown;
+        TASKBAR_SCROLL_MODE.store(self.settings.taskbar_scroll_mode.as_u8(), Ordering::Relaxed);
         if prev_hw != self.settings.hardware_rendering {
             self.drop_all_render_targets();
         }
@@ -4345,6 +4473,17 @@ const UI_I18N_KEYS: &[&str] = &[
     "TT_DECREASE_LABEL",
     "TT_INCREASE_LABEL",
     "TT_RESET_CONFIRM_PROMPT",
+    "TT_TASKBAR_SCROLL_LABEL",
+    "TT_TASKBAR_SCROLL_OFF_LABEL",
+    "TT_TASKBAR_SCROLL_TRAY_LABEL",
+    "TT_TASKBAR_SCROLL_FULL_LABEL",
+    "TT_INVERT_SCROLL_LABEL",
+    "TT_TRAY_MIDDLE_CLICK_LABEL",
+    "TT_TRAY_MIDDLE_NONE_LABEL",
+    "TT_TRAY_MIDDLE_TOGGLE_LABEL",
+    "TT_TRAY_MIDDLE_SLEEP_LABEL",
+    "TT_TRAY_MIDDLE_REFRESH_LABEL",
+    "TT_SORT_BY_LAYOUT_LABEL",
 ];
 
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
@@ -4461,6 +4600,20 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         hardware_rendering_label: pick("TT_HARDWARE_RENDERING_LABEL", "Hardware rendering (GPU)"),
         use_mock_label: pick("TT_USE_MOCK_LABEL", "Use mock monitors"),
         scroll_step_label: pick("TT_SCROLL_STEP_LABEL", "Scroll step (%)"),
+        taskbar_scroll_label: pick("TT_TASKBAR_SCROLL_LABEL", "Taskbar scroll"),
+        taskbar_scroll_off_label: pick("TT_TASKBAR_SCROLL_OFF_LABEL", "Off"),
+        taskbar_scroll_tray_label: pick("TT_TASKBAR_SCROLL_TRAY_LABEL", "Tray icon"),
+        taskbar_scroll_full_label: pick("TT_TASKBAR_SCROLL_FULL_LABEL", "Taskbar"),
+        invert_scroll_label: pick("TT_INVERT_SCROLL_LABEL", "Invert scroll direction"),
+        tray_middle_click_label: pick("TT_TRAY_MIDDLE_CLICK_LABEL", "Tray middle-click"),
+        tray_middle_none_label: pick("TT_TRAY_MIDDLE_NONE_LABEL", "None"),
+        tray_middle_toggle_label: pick("TT_TRAY_MIDDLE_TOGGLE_LABEL", "Toggle panel"),
+        tray_middle_sleep_label: pick("TT_TRAY_MIDDLE_SLEEP_LABEL", "Turn off displays"),
+        tray_middle_refresh_label: pick("TT_TRAY_MIDDLE_REFRESH_LABEL", "Refresh monitors"),
+        sort_by_layout_label: pick(
+            "TT_SORT_BY_LAYOUT_LABEL",
+            "Sort by Windows display layout",
+        ),
         feat_contrast_title: pick("PANEL_LABEL_CONTRAST", "Contrast"),
         feat_contrast_desc: pick(
             "TT_FEAT_CONTRAST_DESC",
@@ -5261,7 +5414,11 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
         let initial_scheduler = TimeScheduler::new(build_scheduler_config(&settings));
         let initial_monitors = if opts.mock_mode {
             let mut m = MonitorInfo::mock_monitors();
-            sort_monitors_by_display_order(&mut m, &settings.display_order);
+            sort_monitors_for_settings(
+                &mut m,
+                settings.sort_by_windows_layout,
+                &settings.display_order,
+            );
             m
         } else {
             Vec::new()
@@ -5322,6 +5479,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             settings_hover: SettingsHit::None,
             settings_focus: SettingsHit::None,
             settings_tracking_mouse: false,
+            monitor_drag_source: None,
+            monitor_drag_target: None,
             intro_hover: IntroHit::None,
             intro_focus: IntroHit::None,
             intro_tracking_mouse: false,
@@ -5534,6 +5693,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 taskbar_uses_dark_theme(),
                 &initial_tip,
             ));
+            TASKBAR_SCROLL_MODE.store(s.settings.taskbar_scroll_mode.as_u8(), Ordering::Relaxed);
+            s.refresh_tray_icon_rect();
             let initial_cfg = s.worker_config();
             s.ipc = Some(IpcClient::start(
                 panel_hwnd,
@@ -5915,7 +6076,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         let acts = state
                             .try_borrow_mut()
                             .ok()
-                            .map(|mut s| s.apply_cli_command(&cli))
+                            .and_then(|mut s| s.apply_cli_command(&cli).ok())
                             .unwrap_or_default();
                         execute_actions(state, acts);
                         return LRESULT(1);
@@ -6167,6 +6328,30 @@ unsafe extern "system" fn panel_wnd_proc(
                             }],
                         );
                     }
+                    WM_MBUTTONUP_MSG => {
+                        let action = state
+                            .try_borrow()
+                            .ok()
+                            .map(|s| s.settings.tray_middle_click_action)
+                            .unwrap_or(TrayMiddleClickAction::None);
+                        match action {
+                            TrayMiddleClickAction::None => {}
+                            TrayMiddleClickAction::TogglePanel => {
+                                let acts = toggle_panel_action(state);
+                                execute_actions(state, acts);
+                            }
+                            TrayMiddleClickAction::SleepDisplays => {
+                                if let Ok(mut s) = state.try_borrow_mut() {
+                                    s.sleep_all_displays();
+                                }
+                            }
+                            TrayMiddleClickAction::RefreshMonitors => {
+                                if let Ok(s) = state.try_borrow() {
+                                    s.refresh_or_reconnect(true);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -6283,6 +6468,14 @@ unsafe extern "system" fn panel_wnd_proc(
                     if let Ok(mut s) = state.try_borrow_mut() {
                         s.flush_tray_update_on_timer();
                     }
+                } else if wparam.0 == TIMER_SLEEP_DISPLAYS {
+                    let _ = KillTimer(hwnd, TIMER_SLEEP_DISPLAYS);
+                    let _ = SendNotifyMessageW(
+                        HWND_BROADCAST,
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_MONITORPOWER as usize),
+                        LPARAM(2),
+                    );
                 } else if wparam.0 == TIMER_WAKE_RETRY {
                     let acts = state
                         .try_borrow_mut()
@@ -6354,12 +6547,15 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             WM_APP_TASKBAR_WHEEL => {
                 let delta = wparam.0 as isize as i32;
-                let sign = if delta > 0 { 1 } else { -1 };
                 let acts = state
                     .try_borrow_mut()
                     .ok()
                     .map(|mut s| {
-                        let step = s.settings.scroll_amount.max(1) as i32 * sign;
+                        let step = compute_taskbar_wheel_step(
+                            delta,
+                            s.settings.scroll_amount,
+                            s.settings.invert_scroll,
+                        );
                         s.handle_delta_with_step(step)
                     })
                     .unwrap_or_default();
@@ -6371,7 +6567,10 @@ unsafe extern "system" fn panel_wnd_proc(
                 let acts = state
                     .try_borrow_mut()
                     .ok()
-                    .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::DisplayChange))
+                    .map(|mut s| {
+                        s.refresh_tray_icon_rect();
+                        s.handle_lifecycle_event(LifecycleEvent::DisplayChange)
+                    })
                     .unwrap_or_default();
                 execute_actions(state, acts);
                 LRESULT(0)
@@ -6439,7 +6638,10 @@ unsafe extern "system" fn panel_wnd_proc(
                 let acts = state
                     .try_borrow_mut()
                     .ok()
-                    .map(|mut s| s.reload_system_metrics_and_theme())
+                    .map(|mut s| {
+                        s.refresh_tray_icon_rect();
+                        s.reload_system_metrics_and_theme()
+                    })
                     .unwrap_or_default();
                 execute_actions(state, acts);
                 LRESULT(0)
@@ -6481,6 +6683,7 @@ unsafe extern "system" fn panel_wnd_proc(
                             tray.readd();
                             tray.update_theme(taskbar_uses_dark_theme());
                         }
+                        s.refresh_tray_icon_rect();
                         s.update_tray_tooltip();
                     }
                     return LRESULT(0);
@@ -6848,7 +7051,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             .try_borrow_mut()
                             .ok()
                             .map(|mut s| {
-                                if s.reset_confirm_pending {
+                                if s.monitor_drag_source.take().is_some() {
+                                    s.monitor_drag_target = None;
+                                    let _ = ReleaseCapture();
+                                    vec![DeferredAction::RenderSettings]
+                                } else if s.reset_confirm_pending {
                                     s.reset_confirm_pending = false;
                                     s.clamp_settings_focus_state();
                                     vec![DeferredAction::RenderSettings]
@@ -6944,27 +7151,43 @@ unsafe extern "system" fn settings_wnd_proc(
                         let _ = TrackMouseEvent(&mut tme);
                         s.settings_tracking_mouse = true;
                     }
-                    let hit = s.settings_layout_cached().hit_test(x, y);
-                    if hit != s.settings_hover {
-                        s.settings_hover = hit;
-                        s.render_settings();
+                    if s.monitor_drag_source.is_some() {
+                        let slot = s.settings_layout_cached().monitor_drag_insert_slot(y);
+                        if s.monitor_drag_target != Some(slot) {
+                            s.monitor_drag_target = Some(slot);
+                            s.render_settings();
+                        }
+                    } else {
+                        let hit = s.settings_layout_cached().hit_test(x, y);
+                        if hit != s.settings_hover {
+                            s.settings_hover = hit;
+                            s.render_settings();
+                        }
                     }
                 }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                    let is_link = state.try_borrow().ok().is_some_and(|s| {
-                        matches!(
+                    let cursor_kind = state.try_borrow().ok().map(|s| {
+                        if s.monitor_drag_source.is_some()
+                            || matches!(s.settings_hover, SettingsHit::MonitorDragHandle(_))
+                        {
+                            Some(IDC_SIZEALL)
+                        } else if matches!(
                             s.settings_hover,
                             SettingsHit::AboutGitHubLink
                                 | SettingsHit::AboutTroubleshootingLink
                                 | SettingsHit::MonitorsTroubleshootingLink
-                        )
+                        ) {
+                            Some(IDC_HAND)
+                        } else {
+                            None
+                        }
                     });
-                    if is_link {
-                        if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
-                            SetCursor(hand);
+                    if let Some(Some(cursor_id)) = cursor_kind {
+                        if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                            SetCursor(cur);
                             return LRESULT(1);
                         }
                     }
@@ -7019,16 +7242,80 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse_dip(hwnd, lparam);
                 let acts = if let Ok(mut s) = state.try_borrow_mut() {
-                    let hit = s.settings_layout_cached().hit_test(x, y);
+                    let (hit, card_idx) = {
+                        let layout = s.settings_layout_cached();
+                        (layout.hit_test(x, y), layout.monitor_card_index_at(x, y))
+                    };
                     s.keyboard_focus_visible = false;
-                    if hit != SettingsHit::None {
-                        s.settings_focus = hit;
+                    let drag_start = match hit {
+                        SettingsHit::MonitorDragHandle(i) => Some(i),
+                        SettingsHit::None if s.settings_tab == SettingsTab::Monitors => card_idx,
+                        _ => None,
+                    };
+                    if let Some(idx) = drag_start {
+                        if idx < s.monitors.len() && s.monitors.len() > 1 {
+                            s.monitor_drag_source = Some(idx);
+                            s.monitor_drag_target = Some(idx);
+                            SetCapture(hwnd);
+                            vec![DeferredAction::RenderSettings]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        if hit != SettingsHit::None {
+                            s.settings_focus = hit;
+                        }
+                        activate_settings_hit(&mut s, hit)
                     }
-                    activate_settings_hit(&mut s, hit)
                 } else {
                     Vec::new()
                 };
                 execute_actions(state, acts);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let acts = if let Ok(mut s) = state.try_borrow_mut() {
+                    if let Some(from) = s.monitor_drag_source.take() {
+                        let _ = ReleaseCapture();
+                        let slot = s.monitor_drag_target.take().unwrap_or(from);
+                        let moved = drag_slot_to_target_index(s.monitors.len(), from, slot)
+                            .is_some_and(|target| {
+                                move_monitor_to_index(&mut s.monitors, from, target)
+                            });
+                        if moved {
+                            s.settings.sort_by_windows_layout = false;
+                            s.settings.display_order = update_display_order_preserving_disconnected(
+                                &s.settings.display_order,
+                                &s.monitors,
+                            );
+                            s.save_settings();
+                            s.panel_layout_cache.invalidate();
+                            s.settings_layout_cache.invalidate();
+                            vec![
+                                DeferredAction::ResizePanelIfVisible,
+                                DeferredAction::RenderSettings,
+                            ]
+                        } else {
+                            vec![DeferredAction::RenderSettings]
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if !acts.is_empty() {
+                    execute_actions(state, acts);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    if s.monitor_drag_source.take().is_some() {
+                        s.monitor_drag_target = None;
+                        s.render_settings();
+                    }
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -7349,6 +7636,47 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             let _ = s.update_memory_stats();
             changed = true;
         }
+        SettingsHit::TaskbarScrollOff => {
+            s.settings.taskbar_scroll_mode = TaskbarScrollMode::Off;
+            TASKBAR_SCROLL_MODE.store(TaskbarScrollMode::Off.as_u8(), Ordering::Relaxed);
+            changed = true;
+        }
+        SettingsHit::TaskbarScrollTrayOnly => {
+            s.settings.taskbar_scroll_mode = TaskbarScrollMode::TrayIconOnly;
+            TASKBAR_SCROLL_MODE.store(TaskbarScrollMode::TrayIconOnly.as_u8(), Ordering::Relaxed);
+            s.refresh_tray_icon_rect();
+            changed = true;
+        }
+        SettingsHit::TaskbarScrollFull => {
+            s.settings.taskbar_scroll_mode = TaskbarScrollMode::FullTaskbar;
+            TASKBAR_SCROLL_MODE.store(TaskbarScrollMode::FullTaskbar.as_u8(), Ordering::Relaxed);
+            TASKBAR_RECT_CACHE.refresh();
+            changed = true;
+        }
+        SettingsHit::ToggleInvertScroll => {
+            s.settings.invert_scroll = !s.settings.invert_scroll;
+            changed = true;
+        }
+        SettingsHit::TrayMiddleClickCycle => {
+            s.settings.tray_middle_click_action = match s.settings.tray_middle_click_action {
+                TrayMiddleClickAction::None => TrayMiddleClickAction::TogglePanel,
+                TrayMiddleClickAction::TogglePanel => TrayMiddleClickAction::SleepDisplays,
+                TrayMiddleClickAction::SleepDisplays => TrayMiddleClickAction::RefreshMonitors,
+                TrayMiddleClickAction::RefreshMonitors => TrayMiddleClickAction::None,
+            };
+            changed = true;
+        }
+        SettingsHit::ToggleSortByWindowsLayout => {
+            s.settings.sort_by_windows_layout = !s.settings.sort_by_windows_layout;
+            if s.settings.sort_by_windows_layout {
+                sort_monitors_by_spatial_position(&mut s.monitors);
+                s.panel_layout_cache.invalidate();
+                s.settings_layout_cache.invalidate();
+                acts.push(DeferredAction::ResizePanelIfVisible);
+            }
+            changed = true;
+        }
+        SettingsHit::MonitorDragHandle(_) => {}
         SettingsHit::ScrollMinus => {
             s.settings.scroll_amount = s.settings.scroll_amount.saturating_sub(1).max(1);
             changed = true;
@@ -7570,6 +7898,7 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         SettingsHit::MonitorMoveUp(i) => {
             if i > 0 && i < s.monitors.len() {
                 s.monitors.swap(i, i - 1);
+                s.settings.sort_by_windows_layout = false;
                 s.settings.display_order = update_display_order_preserving_disconnected(
                     &s.settings.display_order,
                     &s.monitors,
@@ -7582,6 +7911,7 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         SettingsHit::MonitorMoveDown(i) => {
             if i + 1 < s.monitors.len() {
                 s.monitors.swap(i, i + 1);
+                s.settings.sort_by_windows_layout = false;
                 s.settings.display_order = update_display_order_preserving_disconnected(
                     &s.settings.display_order,
                     &s.monitors,

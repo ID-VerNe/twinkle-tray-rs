@@ -236,6 +236,8 @@ unsafe fn render_settings_inner(
                 capturing_hotkey: None,
                 pending_hotkey_draft: None,
                 hotkey_statuses: &[],
+                dragging_monitor: None,
+                drag_insert_index: None,
                 strings: &strings,
             };
             draw_settings_window(rt, &res, &mut brushes, &palette, &state, &layout);

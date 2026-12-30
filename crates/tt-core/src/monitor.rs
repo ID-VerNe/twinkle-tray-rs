@@ -68,6 +68,8 @@ pub struct MonitorInfo {
     pub gamma_brightness: Option<u8>,
     pub is_internal: bool,
     pub disabled: bool,
+    pub position_x: Option<i32>,
+    pub position_y: Option<i32>,
     pub features: BTreeMap<u8, (u32, u32)>,
 }
 
@@ -103,6 +105,8 @@ impl Default for MonitorInfo {
             gamma_brightness: None,
             is_internal: false,
             disabled: false,
+            position_x: None,
+            position_y: None,
             features: BTreeMap::new(),
         }
     }
@@ -175,6 +179,8 @@ impl MonitorInfo {
                 gamma_brightness: None,
                 is_internal: false,
                 disabled: false,
+                position_x: Some(0),
+                position_y: Some(0),
                 features: dell_features,
             },
             Self {
@@ -211,9 +217,72 @@ impl MonitorInfo {
                 gamma_brightness: None,
                 is_internal: true,
                 disabled: false,
+                position_x: Some(1920),
+                position_y: Some(0),
                 features: BTreeMap::new(),
             },
         ]
+    }
+}
+
+/// Sorts `monitors` in place by their Windows desktop coordinates `(position_x, position_y)`
+/// ascending as signed `i32` values (left-to-right, then top-to-bottom).
+///
+/// Monitors without both coordinates are placed after positioned monitors in their original
+/// enumeration order, and mirrored displays with identical `(x, y)` coordinates break ties
+/// deterministically by preserving original enumeration order.
+pub fn sort_monitors_by_spatial_position(monitors: &mut [MonitorInfo]) {
+    if monitors.len() <= 1 {
+        return;
+    }
+    monitors.sort_by_key(|m| match (m.position_x, m.position_y) {
+        (Some(x), Some(y)) => (0u8, x, y),
+        _ => (1u8, i32::MAX, i32::MAX),
+    });
+}
+
+/// Orders `monitors` in place using spatial coordinates when `sort_by_windows_layout` is
+/// enabled, or falls back to `display_order` when disabled.
+pub fn sort_monitors_for_settings(
+    monitors: &mut [MonitorInfo],
+    sort_by_windows_layout: bool,
+    display_order: &[String],
+) {
+    if sort_by_windows_layout {
+        sort_monitors_by_spatial_position(monitors);
+    } else {
+        sort_monitors_by_display_order(monitors, display_order);
+    }
+}
+
+/// Moves the monitor at index `from` to target index `to` in `monitors`.
+///
+/// Returns `true` if the order changed.
+pub fn move_monitor_to_index(monitors: &mut Vec<MonitorInfo>, from: usize, to: usize) -> bool {
+    if from >= monitors.len() || to >= monitors.len() || from == to {
+        return false;
+    }
+    let item = monitors.remove(from);
+    monitors.insert(to, item);
+    true
+}
+
+/// Converts a drag-and-drop insertion slot (`0..=len`) into the final target index
+/// for moving item `from`, returning `None` when dropping onto the same position.
+pub fn drag_slot_to_target_index(len: usize, from: usize, insert_slot: usize) -> Option<usize> {
+    if from >= len || len <= 1 {
+        return None;
+    }
+    let clamped_slot = insert_slot.min(len);
+    let target = if clamped_slot > from {
+        clamped_slot - 1
+    } else {
+        clamped_slot
+    };
+    if target == from || target >= len {
+        None
+    } else {
+        Some(target)
     }
 }
 

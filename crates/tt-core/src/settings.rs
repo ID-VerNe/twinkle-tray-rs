@@ -49,6 +49,43 @@ pub enum ScheduleTransitionSpeed {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum TaskbarScrollMode {
+    Off,
+    #[default]
+    TrayIconOnly,
+    FullTaskbar,
+}
+
+impl TaskbarScrollMode {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::TrayIconOnly => 1,
+            Self::FullTaskbar => 2,
+        }
+    }
+
+    pub const fn from_u8(val: u8) -> Self {
+        match val {
+            0 => Self::Off,
+            2 => Self::FullTaskbar,
+            _ => Self::TrayIconOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayMiddleClickAction {
+    #[default]
+    None,
+    TogglePanel,
+    SleepDisplays,
+    RefreshMonitors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum AutomationPriority {
     #[default]
     LightSensorWithScheduleFallback,
@@ -177,6 +214,9 @@ pub struct AppSettings {
     pub overlay_timeout_ms: u64,
     pub overlay_style: OverlayStyle,
     pub scroll_amount: u8,
+    pub taskbar_scroll_mode: TaskbarScrollMode,
+    pub invert_scroll: bool,
+    pub tray_middle_click_action: TrayMiddleClickAction,
     pub hotkey_percent: u8,
     pub use_mock_monitors: bool,
     pub tray_icon_style: String,
@@ -198,6 +238,8 @@ pub struct AppSettings {
     pub disabled_ddc_displays: Vec<String>,
     pub custom_names: BTreeMap<String, String>,
     pub display_order: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sort_by_windows_layout: bool,
     pub remaps: BTreeMap<String, (u8, u8)>,
     pub calibration_points: BTreeMap<String, Vec<(f64, f64)>>,
     pub sdr_as_main_slider: Vec<String>,
@@ -237,6 +279,9 @@ impl Default for AppSettings {
             overlay_timeout_ms: 3000,
             overlay_style: OverlayStyle::Win11,
             scroll_amount: 2,
+            taskbar_scroll_mode: TaskbarScrollMode::TrayIconOnly,
+            invert_scroll: false,
+            tray_middle_click_action: TrayMiddleClickAction::None,
             hotkey_percent: 10,
             use_mock_monitors: false,
             tray_icon_style: "sun".to_string(),
@@ -258,6 +303,7 @@ impl Default for AppSettings {
             disabled_ddc_displays: Vec::new(),
             custom_names: BTreeMap::new(),
             display_order: Vec::new(),
+            sort_by_windows_layout: true,
             remaps: BTreeMap::new(),
             calibration_points: BTreeMap::new(),
             sdr_as_main_slider: Vec::new(),
@@ -386,10 +432,31 @@ fn quarantine_corrupt_settings_file(path: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+/// Parses `AppSettings` from JSON and applies migration rules for legacy configs:
+/// when `sort_by_windows_layout` is omitted and `display_order` is non-empty,
+/// `sort_by_windows_layout` defaults to `false` so existing custom monitor orders
+/// are preserved.
+pub fn parse_settings_json(raw: &str) -> Result<AppSettings, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let has_explicit_sort_flag = value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("sort_by_windows_layout"));
+    let mut settings: AppSettings = serde_json::from_value(value)?;
+    if !has_explicit_sort_flag && !settings.display_order.is_empty() {
+        settings.sort_by_windows_layout = false;
+    }
+    Ok(settings)
+}
+
+fn read_settings_with_migration(path: &Path) -> io::Result<AppSettings> {
+    let raw = fs::read_to_string(path)?;
+    parse_settings_json(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 /// Loads settings from `path`, reporting status and quarantining malformed JSON
 /// into a timestamped sibling backup instead of silently discarding it.
 pub fn load_settings_checked(path: &Path) -> SettingsLoadResult {
-    match TransactionalFileSaver::read_object::<AppSettings>(path) {
+    match read_settings_with_migration(path) {
         Ok(settings) => SettingsLoadResult {
             settings,
             status: SettingsLoadStatus::Loaded,
@@ -436,7 +503,7 @@ pub fn load_settings_checked_default() -> SettingsLoadResult {
 /// Loads settings from `path`, falling back to `AppSettings::default()` if the file
 /// is missing, unreadable, or malformed JSON.
 pub fn load_settings(path: &Path) -> AppSettings {
-    TransactionalFileSaver::read_object(path).unwrap_or_default()
+    read_settings_with_migration(path).unwrap_or_default()
 }
 
 /// Loads settings from the resolved default path.

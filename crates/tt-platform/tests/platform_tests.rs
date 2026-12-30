@@ -692,3 +692,114 @@ fn udp_command_server_shuts_down_promptly_on_unspecified_bind_addr() {
         "shutdown on 0.0.0.0:0 should unblock recv_from promptly"
     );
 }
+
+#[test]
+fn cli_strict_parser_supports_new_flags_and_space_separated_syntax() {
+    use tt_platform::{format_help_text, parse_args_strict};
+
+    let help = parse_args_strict(["--Help"]).expect("parse --Help");
+    assert!(help.help);
+    let help_short = parse_args_strict(["-h"]).expect("parse -h");
+    assert!(help_short.help);
+    assert!(format_help_text().contains("--TurnOffDisplays"));
+    assert!(format_help_text().contains("--Contrast"));
+    assert!(format_help_text().contains("--Volume"));
+    assert!(format_help_text().contains("--Input"));
+
+    let ver = parse_args_strict(["--version"]).expect("parse --version");
+    assert!(ver.version);
+    let ver_short = parse_args_strict(["-V"]).expect("parse -V");
+    assert!(ver_short.version);
+
+    let sleep = parse_args_strict(["--TurnOffDisplays"]).expect("parse --TurnOffDisplays");
+    assert!(sleep.turn_off_displays);
+    assert!(sleep.is_action_command());
+    assert_eq!(sleep.validate_command(), Ok(()));
+
+    // Space-separated values (case-insensitive)
+    let space = parse_args_strict([
+        "--monitornum",
+        "1",
+        "--contrast",
+        "70",
+        "--volume",
+        "40",
+        "--input",
+        "0x0F",
+        "--overlay",
+    ])
+    .expect("parse space-separated flags");
+    assert_eq!(space.monitor_num, Some(1));
+    assert_eq!(space.contrast, Some(70));
+    assert_eq!(space.volume, Some(40));
+    assert_eq!(space.input, Some(0x0F));
+    assert!(space.overlay);
+    assert_eq!(space.validate_command(), Ok(()));
+
+    // Equals syntax
+    let eq = parse_args_strict([
+        "--MonitorID=DELA1C2",
+        "--Contrast=55",
+        "--Volume=30",
+        "--Input=17",
+        "--VCP=0x10:80",
+    ])
+    .expect("parse equals flags");
+    assert_eq!(eq.monitor_id.as_deref(), Some("DELA1C2"));
+    assert_eq!(eq.contrast, Some(55));
+    assert_eq!(eq.volume, Some(30));
+    assert_eq!(eq.input, Some(17));
+    assert_eq!(
+        eq.vcp,
+        Some(VcpArg {
+            code: 0x10,
+            value: 80
+        })
+    );
+    assert_eq!(eq.validate_command(), Ok(()));
+
+    // Standalone preview flags remain accepted in strict mode
+    let preview = parse_args_strict([
+        "--render-preview",
+        "out.png",
+        "--preview-overlay",
+        "--classic",
+    ])
+    .expect("parse preview flags");
+    assert!(preview.preview_overlay);
+    assert!(preview.classic);
+}
+
+#[test]
+fn cli_strict_parser_rejects_unknown_flags_and_malformed_values() {
+    use tt_platform::parse_args_strict;
+
+    assert!(parse_args_strict(["--unknown"]).is_err());
+    assert!(parse_args_strict(["--Set=abc"]).is_err());
+    assert!(parse_args_strict(["--MonitorNum=foo"]).is_err());
+    assert!(parse_args_strict(["--MonitorNum=0"]).is_err());
+    assert!(parse_args_strict(["--Set"]).is_err());
+    assert!(parse_args_strict(["--Contrast=150"]).is_err());
+    assert!(parse_args_strict(["--Volume=-5"]).is_err());
+    assert!(parse_args_strict(["--Input=notanumber"]).is_err());
+    assert!(parse_args_strict(["--VCP=bad"]).is_err());
+    assert!(parse_args_strict(["--theme=neon"]).is_err());
+
+    // Combining --Set without a target with --Overlay must still fail validation.
+    let missing_target = parse_args_strict(["--Set", "50", "--Overlay"]).unwrap();
+    assert_eq!(
+        missing_target.validate_command(),
+        Err("Missing monitor argument.")
+    );
+}
+
+#[test]
+fn pipe_strict_parsing_rejects_invalid_cli_and_missing_targets() {
+    use tt_platform::parse_pipe_line_strict;
+
+    assert!(parse_pipe_line_strict("--All --Set 50").is_ok());
+    assert!(parse_pipe_line_strict("--MonitorNum 1 --Contrast 70").is_ok());
+    assert!(parse_pipe_line_strict(r#"{"type":"turnoffdisplays"}"#).is_ok());
+    assert!(parse_pipe_line_strict("--unknown").is_err());
+    assert!(parse_pipe_line_strict("--Set=abc").is_err());
+}

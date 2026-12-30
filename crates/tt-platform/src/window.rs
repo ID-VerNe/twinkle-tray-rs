@@ -69,6 +69,58 @@ impl TaskbarRectCache {
     }
 }
 
+/// Thread-safe in-memory cache of the Twinkle Tray system tray icon screen rectangle.
+///
+/// Used by the low-level mouse hook when `TaskbarScrollMode::TrayIconOnly` is active.
+/// A missing or empty rectangle (e.g. when the icon is inside the overflow flyout) is
+/// treated as non-matching and never falls back to the full taskbar.
+#[derive(Debug, Default)]
+pub struct TrayIconRectCache {
+    rect: RwLock<Option<TaskbarRect>>,
+}
+
+impl TrayIconRectCache {
+    pub const fn new() -> Self {
+        Self {
+            rect: RwLock::new(None),
+        }
+    }
+
+    /// Replaces the cached tray icon rectangle (`None` clears the cache).
+    /// Empty or inverted rectangles are treated as `None`.
+    pub fn set_rect(&self, rect: Option<TaskbarRect>) {
+        let valid = rect.filter(|r| r.right > r.left && r.bottom > r.top);
+        if let Ok(mut guard) = self.rect.write() {
+            *guard = valid;
+        }
+    }
+
+    /// Returns `true` if `(x, y)` falls inside the cached tray icon rectangle.
+    /// Returns `false` when no valid tray icon rectangle is cached.
+    pub fn contains_point(&self, x: i32, y: i32) -> bool {
+        let Ok(guard) = self.rect.read() else {
+            return false;
+        };
+        guard.is_some_and(|r| r.contains(x, y))
+    }
+
+    /// Returns a snapshot of the cached tray icon rectangle, if valid.
+    pub fn snapshot(&self) -> Option<TaskbarRect> {
+        self.rect.read().ok().and_then(|guard| *guard)
+    }
+}
+
+/// Computes the signed brightness step for a taskbar wheel event, applying
+/// `scroll_amount` (clamped to at least 1) and optional scroll direction inversion.
+pub fn compute_taskbar_wheel_step(wheel_delta: i32, scroll_amount: u8, invert_scroll: bool) -> i32 {
+    if wheel_delta == 0 {
+        return 0;
+    }
+    let sign = if wheel_delta > 0 { 1 } else { -1 };
+    let dir = if invert_scroll { -sign } else { sign };
+    scroll_amount.max(1) as i32 * dir
+}
+
 /// Converts a Win32 `WM_MOUSEWHEEL` signed delta (`±120` per notch) into a
 /// signed brightness step using the configured scroll amount.
 pub fn wheel_delta_to_brightness_step(wheel_delta: i16, step: u8) -> i32 {
@@ -208,5 +260,47 @@ mod tests {
         assert!(cache.contains_point(500, 20));
         assert!(!cache.contains_point(500, 1060));
         assert_eq!(cache.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn tray_icon_rect_cache_rejects_missing_or_empty_rects_and_hit_tests_bounds() {
+        let cache = TrayIconRectCache::new();
+        assert!(!cache.contains_point(1800, 1060));
+        assert_eq!(cache.snapshot(), None);
+
+        // Empty or inverted rects are discarded so overflow flyout never matches.
+        cache.set_rect(Some(TaskbarRect {
+            left: 1800,
+            top: 1040,
+            right: 1800,
+            bottom: 1080,
+        }));
+        assert_eq!(cache.snapshot(), None);
+        assert!(!cache.contains_point(1800, 1060));
+
+        cache.set_rect(Some(TaskbarRect {
+            left: 1800,
+            top: 1044,
+            right: 1824,
+            bottom: 1076,
+        }));
+        assert!(cache.contains_point(1800, 1044));
+        assert!(cache.contains_point(1823, 1075));
+        assert!(!cache.contains_point(1824, 1060));
+        assert!(!cache.contains_point(1799, 1060));
+
+        cache.set_rect(None);
+        assert!(!cache.contains_point(1810, 1060));
+    }
+
+    #[test]
+    fn compute_taskbar_wheel_step_respects_invert_scroll_and_minimum_step() {
+        assert_eq!(compute_taskbar_wheel_step(0, 5, false), 0);
+        assert_eq!(compute_taskbar_wheel_step(120, 5, false), 5);
+        assert_eq!(compute_taskbar_wheel_step(-120, 5, false), -5);
+        assert_eq!(compute_taskbar_wheel_step(120, 5, true), -5);
+        assert_eq!(compute_taskbar_wheel_step(-120, 5, true), 5);
+        assert_eq!(compute_taskbar_wheel_step(120, 0, false), 1);
+        assert_eq!(compute_taskbar_wheel_step(120, 0, true), -1);
     }
 }
