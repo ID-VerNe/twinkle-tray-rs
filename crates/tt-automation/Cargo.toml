@@ -11,6 +11,7 @@ serde.workspace = true
 windows = { version = "0.58", features = [
     "Win32_Devices_Sensors",
     "Win32_Foundation",
+    "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Power",
@@ -18,6 +19,7 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Variant",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }

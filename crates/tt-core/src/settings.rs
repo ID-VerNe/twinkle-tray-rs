@@ -107,6 +107,12 @@ pub struct HotkeyBinding {
     pub brightness_value: u8,
     /// Preset brightness levels (`0..=100`) stepped through by `cycle_brightness`.
     pub cycle_presets: Vec<u8>,
+    /// Optional VCP feature code used by `set_vcp`.
+    pub vcp_code: Option<u8>,
+    /// Optional VCP feature value used by `set_vcp`.
+    pub vcp_value: Option<u16>,
+    /// Optional MCCS input source code used by `set_input`.
+    pub input_code: Option<u16>,
 }
 
 impl Default for HotkeyBinding {
@@ -120,6 +126,9 @@ impl Default for HotkeyBinding {
             target_monitor: None,
             brightness_value: 50,
             cycle_presets: vec![25, 50, 75, 100],
+            vcp_code: None,
+            vcp_value: None,
+            input_code: None,
         }
     }
 }
@@ -213,6 +222,13 @@ pub struct AppSettings {
     pub poll_interval_ms: u64,
     pub overlay_timeout_ms: u64,
     pub overlay_style: OverlayStyle,
+    pub disable_overlay: bool,
+    pub idle_detection_enabled: bool,
+    pub idle_timeout_minutes: u32,
+    pub idle_brightness: u8,
+    pub idle_block_fullscreen: bool,
+    pub idle_block_media: bool,
+    pub pause_automation_in_fullscreen: bool,
     pub scroll_amount: u8,
     pub taskbar_scroll_mode: TaskbarScrollMode,
     pub invert_scroll: bool,
@@ -278,6 +294,13 @@ impl Default for AppSettings {
             poll_interval_ms: 500,
             overlay_timeout_ms: 3000,
             overlay_style: OverlayStyle::Win11,
+            disable_overlay: false,
+            idle_detection_enabled: false,
+            idle_timeout_minutes: 15,
+            idle_brightness: 10,
+            idle_block_fullscreen: true,
+            idle_block_media: true,
+            pause_automation_in_fullscreen: true,
             scroll_amount: 2,
             taskbar_scroll_mode: TaskbarScrollMode::TrayIconOnly,
             invert_scroll: false,
@@ -686,6 +709,7 @@ mod tests {
             target_monitor: Some("DELA0B2_1".into()),
             brightness_value: 20,
             cycle_presets: vec![10, 50, 100],
+            ..Default::default()
         };
         let json = serde_json::to_string(&extended).expect("serialize extended hotkey");
         let roundtrip: HotkeyBinding =
@@ -799,5 +823,75 @@ mod tests {
         let roundtripped: AppSettings =
             serde_json::from_str(&serialized).expect("deserialize settings");
         assert!(!roundtripped.disable_on_lock_screen);
+    }
+
+    #[test]
+    fn hotkey_binding_vcp_and_input_fields_default_on_legacy_json_and_roundtrip() {
+        let legacy = r#"{"id":"hk1","name":"Dim","accelerator":"Ctrl+Alt+1","action":"set_brightness","enabled":true,"brightness_value":30}"#;
+        let parsed: HotkeyBinding =
+            serde_json::from_str(legacy).expect("legacy HotkeyBinding should deserialize");
+        assert_eq!(parsed.vcp_code, None);
+        assert_eq!(parsed.vcp_value, None);
+        assert_eq!(parsed.input_code, None);
+
+        let extended = HotkeyBinding {
+            id: "hk2".into(),
+            name: "Switch HDMI".into(),
+            accelerator: "Ctrl+Alt+H".into(),
+            action: "set_vcp".into(),
+            enabled: true,
+            target_monitor: Some("__active__".into()),
+            brightness_value: 50,
+            cycle_presets: vec![25, 50, 75, 100],
+            vcp_code: Some(0x12),
+            vcp_value: Some(80),
+            input_code: Some(0x11),
+        };
+        let json = serde_json::to_string(&extended).expect("serialize HotkeyBinding");
+        let roundtripped: HotkeyBinding =
+            serde_json::from_str(&json).expect("deserialize HotkeyBinding");
+        assert_eq!(roundtripped, extended);
+    }
+
+    #[test]
+    fn idle_fullscreen_media_and_overlay_settings_default_and_roundtrip() {
+        let defaults = AppSettings::default();
+        assert!(!defaults.idle_detection_enabled);
+        assert_eq!(defaults.idle_timeout_minutes, 15);
+        assert_eq!(defaults.idle_brightness, 10);
+        assert!(defaults.idle_block_fullscreen);
+        assert!(defaults.idle_block_media);
+        assert!(defaults.pause_automation_in_fullscreen);
+        assert!(!defaults.disable_overlay);
+
+        let legacy = r#"{"theme":"dark","overlay_timeout_ms":2000}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("legacy json should parse");
+        assert!(!parsed.idle_detection_enabled);
+        assert_eq!(parsed.idle_timeout_minutes, 15);
+        assert_eq!(parsed.idle_brightness, 10);
+        assert!(parsed.idle_block_fullscreen);
+        assert!(parsed.idle_block_media);
+        assert!(parsed.pause_automation_in_fullscreen);
+        assert!(!parsed.disable_overlay);
+
+        let custom = AppSettings {
+            idle_detection_enabled: true,
+            idle_timeout_minutes: 5,
+            idle_brightness: 20,
+            idle_block_fullscreen: false,
+            idle_block_media: false,
+            pause_automation_in_fullscreen: false,
+            disable_overlay: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).expect("serialize settings");
+        let roundtripped: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+        assert!(roundtripped.idle_detection_enabled);
+        assert_eq!(roundtripped.idle_timeout_minutes, 5);
+        assert_eq!(roundtripped.idle_brightness, 20);
+        assert!(!roundtripped.idle_block_fullscreen);
+        assert!(!roundtripped.idle_block_media);
+        assert!(!roundtripped.pause_automation_in_fullscreen);
+        assert!(roundtripped.disable_overlay);
     }
 }

@@ -359,6 +359,7 @@ impl WindowsBackend {
                 disabled: false,
                 position_x,
                 position_y,
+                gdi_device_name: (!gdi_name.is_empty()).then(|| gdi_name.clone()),
                 ..Default::default()
             };
 

@@ -15,9 +15,10 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::ipc::WorkerStatus;
 use crate::renderer::{
-    is_monitor_locked, normalize_bcp47_locale, panel_footer_title, EmptyDisplayReason,
-    HotkeyRegStatus, IntroHit, IntroLayout, PanelBanner, PanelHit, PanelLayout, PanelStrings,
-    SettingsHit, SettingsLayout, SettingsTab,
+    format_input_source_short, hotkey_action_label, is_monitor_locked, normalize_bcp47_locale,
+    panel_footer_title, EmptyDisplayReason, HotkeyRegStatus, IntroHit, IntroLayout, PanelBanner,
+    PanelHit, PanelLayout, PanelStrings, SettingsHit, SettingsLayout, SettingsTab,
+    ACTIVE_MONITOR_TARGET,
 };
 
 pub const PANEL_ROOT_ID: NodeId = NodeId(0x1000_0001);
@@ -373,7 +374,7 @@ pub fn settings_hit_node_id(hit: SettingsHit) -> NodeId {
     fnv1a_64(0x20, &[key.as_bytes()])
 }
 
-/// Maps the `+` side of any of the 14 Settings stepper pairs to its canonical `-` hit so
+/// Maps the `+` side of any Settings stepper pair to its canonical `-` hit so
 /// composite `Role::SpinButton` nodes share a single deterministic `NodeId` and focus target.
 pub const fn canonical_settings_focus_hit(hit: SettingsHit) -> SettingsHit {
     match hit {
@@ -383,8 +384,12 @@ pub const fn canonical_settings_focus_hit(hit: SettingsHit) -> SettingsHit {
         SettingsHit::MonitorMaxPlus(i) => SettingsHit::MonitorMaxMinus(i),
         SettingsHit::TimeRuleTimePlus(i) => SettingsHit::TimeRuleTimeMinus(i),
         SettingsHit::TimeRuleBrightPlus(i) => SettingsHit::TimeRuleBrightMinus(i),
+        SettingsHit::TimeRuleMonitorPlus(i, m) => SettingsHit::TimeRuleMonitorMinus(i, m),
         SettingsHit::SunCalcLatPlus => SettingsHit::SunCalcLatMinus,
         SettingsHit::SunCalcLonPlus => SettingsHit::SunCalcLonMinus,
+        SettingsHit::TimeWakeWindowPlus => SettingsHit::TimeWakeWindowMinus,
+        SettingsHit::TimeIdleTimeoutPlus => SettingsHit::TimeIdleTimeoutMinus,
+        SettingsHit::TimeIdleBrightnessPlus => SettingsHit::TimeIdleBrightnessMinus,
         SettingsHit::HotkeyPresetPlus(i) => SettingsHit::HotkeyPresetMinus(i),
         SettingsHit::HotkeyStepPlus => SettingsHit::HotkeyStepMinus,
         SettingsHit::SensorMinLuxPlus => SettingsHit::SensorMinLuxMinus,
@@ -395,7 +400,7 @@ pub const fn canonical_settings_focus_hit(hit: SettingsHit) -> SettingsHit {
     }
 }
 
-/// Returns the matching `+` `SettingsHit` for the `-` side of any of the 14 Settings stepper pairs.
+/// Returns the matching `+` `SettingsHit` for the `-` side of any Settings stepper pair.
 pub const fn stepper_plus_for_minus(hit: SettingsHit) -> Option<SettingsHit> {
     match hit {
         SettingsHit::ScrollMinus => Some(SettingsHit::ScrollPlus),
@@ -404,8 +409,12 @@ pub const fn stepper_plus_for_minus(hit: SettingsHit) -> Option<SettingsHit> {
         SettingsHit::MonitorMaxMinus(i) => Some(SettingsHit::MonitorMaxPlus(i)),
         SettingsHit::TimeRuleTimeMinus(i) => Some(SettingsHit::TimeRuleTimePlus(i)),
         SettingsHit::TimeRuleBrightMinus(i) => Some(SettingsHit::TimeRuleBrightPlus(i)),
+        SettingsHit::TimeRuleMonitorMinus(i, m) => Some(SettingsHit::TimeRuleMonitorPlus(i, m)),
         SettingsHit::SunCalcLatMinus => Some(SettingsHit::SunCalcLatPlus),
         SettingsHit::SunCalcLonMinus => Some(SettingsHit::SunCalcLonPlus),
+        SettingsHit::TimeWakeWindowMinus => Some(SettingsHit::TimeWakeWindowPlus),
+        SettingsHit::TimeIdleTimeoutMinus => Some(SettingsHit::TimeIdleTimeoutPlus),
+        SettingsHit::TimeIdleBrightnessMinus => Some(SettingsHit::TimeIdleBrightnessPlus),
         SettingsHit::HotkeyPresetMinus(i) => Some(SettingsHit::HotkeyPresetPlus(i)),
         SettingsHit::HotkeyStepMinus => Some(SettingsHit::HotkeyStepPlus),
         SettingsHit::SensorMinLuxMinus => Some(SettingsHit::SensorMinLuxPlus),
@@ -560,29 +569,22 @@ fn cycling_button_value(
                 .get(i)
                 .map(|h| h.action.as_str())
                 .unwrap_or("toggle_panel");
-            let v = match action {
-                "brightness_up" => s.hotkey_action_up_label.as_ref(),
-                "brightness_down" => s.hotkey_action_down_label.as_ref(),
-                "set_brightness" => s.hotkey_action_set_label.as_ref(),
-                "cycle_brightness" => s.hotkey_action_cycle_label.as_ref(),
-                "turn_off_displays" => s.hotkey_action_displays_off_label.as_ref(),
-                _ => s.hotkey_action_toggle_panel_label.as_ref(),
-            };
-            Some(v.to_string())
+            Some(hotkey_action_label(action, s).to_string())
         }
         SettingsHit::HotkeyCycleTarget(i) => {
             let target = settings
                 .hotkeys
                 .get(i)
                 .and_then(|h| h.target_monitor.as_deref());
-            let v = target
-                .and_then(|key| {
-                    monitors
-                        .iter()
-                        .find(|m| m.key == key)
-                        .map(|m| display_name_for(m, settings))
-                })
-                .unwrap_or(s.all_displays_label.as_ref());
+            let v = match target {
+                None => s.all_displays_label.as_ref(),
+                Some(ACTIVE_MONITOR_TARGET) => s.active_monitor_label.as_ref(),
+                Some(key) => monitors
+                    .iter()
+                    .find(|m| m.key == key || m.id == key)
+                    .map(|m| display_name_for(m, settings))
+                    .unwrap_or(key),
+            };
             Some(v.to_string())
         }
         _ => None,
@@ -672,21 +674,35 @@ fn stepper_spec_for_minus(
             })
         }
         SettingsHit::TimeRuleTimeMinus(i) => {
-            let time_str = settings
-                .adjustment_times
-                .get(i)
-                .map(|r| r.time.as_str())
-                .unwrap_or("08:00");
-            let mins = tt_automation::scheduler::parse_time(time_str).unwrap_or(480);
-            Some(StepperSpec {
-                plus_hit: SettingsHit::TimeRuleTimePlus(i),
-                label: format!("{} {} {}", s.time_rule_label, i + 1, s.time_label),
-                value: mins as f64,
-                min: 0.0,
-                max: 1410.0,
-                step: 30.0,
-                value_text: Some(time_str.to_string()),
-            })
+            let rule = settings.adjustment_times.get(i);
+            if let Some(r) = rule.filter(|r| r.sun_event.is_some()) {
+                let offset_text = if r.offset_minutes == 0 {
+                    "0m".to_string()
+                } else {
+                    format!("{:+}m", r.offset_minutes)
+                };
+                Some(StepperSpec {
+                    plus_hit: SettingsHit::TimeRuleTimePlus(i),
+                    label: format!("{} {} {}", s.time_rule_label, i + 1, s.time_offset_label),
+                    value: r.offset_minutes as f64,
+                    min: -120.0,
+                    max: 120.0,
+                    step: 5.0,
+                    value_text: Some(offset_text),
+                })
+            } else {
+                let time_str = rule.map(|r| r.time.as_str()).unwrap_or("08:00");
+                let mins = tt_automation::scheduler::parse_time(time_str).unwrap_or(480);
+                Some(StepperSpec {
+                    plus_hit: SettingsHit::TimeRuleTimePlus(i),
+                    label: format!("{} {} {}", s.time_rule_label, i + 1, s.time_label),
+                    value: mins as f64,
+                    min: 0.0,
+                    max: 1435.0,
+                    step: 5.0,
+                    value_text: Some(time_str.to_string()),
+                })
+            }
         }
         SettingsHit::TimeRuleBrightMinus(i) => {
             let brightness = settings
@@ -704,6 +720,39 @@ fn stepper_spec_for_minus(
                 value_text: None,
             })
         }
+        SettingsHit::TimeRuleMonitorMinus(i, mi) => {
+            let default_b = settings
+                .adjustment_times
+                .get(i)
+                .map(|r| r.brightness)
+                .unwrap_or(50);
+            let brightness = monitors
+                .get(mi)
+                .and_then(|m| {
+                    settings.adjustment_times.get(i).and_then(|r| {
+                        r.individual_monitors
+                            .get(&m.key)
+                            .or_else(|| r.individual_monitors.get(&m.id))
+                            .copied()
+                    })
+                })
+                .unwrap_or(default_b);
+            Some(StepperSpec {
+                plus_hit: SettingsHit::TimeRuleMonitorPlus(i, mi),
+                label: format!(
+                    "{} {} {} {}",
+                    s.time_rule_label,
+                    i + 1,
+                    mon_name(mi),
+                    s.brightness_label
+                ),
+                value: brightness as f64,
+                min: 0.0,
+                max: 100.0,
+                step: 5.0,
+                value_text: Some(format!("{brightness}%")),
+            })
+        }
         SettingsHit::SunCalcLatMinus => Some(StepperSpec {
             plus_hit: SettingsHit::SunCalcLatPlus,
             label: s.lat_label.to_string(),
@@ -711,7 +760,7 @@ fn stepper_spec_for_minus(
             min: -90.0,
             max: 90.0,
             step: 1.0,
-            value_text: None,
+            value_text: Some(format!("{:.2}°", settings.suncalc_lat)),
         }),
         SettingsHit::SunCalcLonMinus => Some(StepperSpec {
             plus_hit: SettingsHit::SunCalcLonPlus,
@@ -720,37 +769,92 @@ fn stepper_spec_for_minus(
             min: -180.0,
             max: 180.0,
             step: 1.0,
-            value_text: None,
+            value_text: Some(format!("{:.2}°", settings.suncalc_lon)),
+        }),
+        SettingsHit::TimeWakeWindowMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::TimeWakeWindowPlus,
+            label: s.time_wake_window_label.to_string(),
+            value: settings.wake_catchup_window_minutes as f64,
+            min: 15.0,
+            max: 240.0,
+            step: 15.0,
+            value_text: Some(format!("{}m", settings.wake_catchup_window_minutes)),
+        }),
+        SettingsHit::TimeIdleTimeoutMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::TimeIdleTimeoutPlus,
+            label: s.time_idle_timeout_label.to_string(),
+            value: settings.idle_timeout_minutes as f64,
+            min: 1.0,
+            max: 120.0,
+            step: 1.0,
+            value_text: Some(format!("{}m", settings.idle_timeout_minutes)),
+        }),
+        SettingsHit::TimeIdleBrightnessMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::TimeIdleBrightnessPlus,
+            label: s.time_idle_bright_label.to_string(),
+            value: settings.idle_brightness as f64,
+            min: 0.0,
+            max: 100.0,
+            step: 5.0,
+            value_text: Some(format!("{}%", settings.idle_brightness)),
         }),
         SettingsHit::HotkeyPresetMinus(i) => {
             let hk = settings.hotkeys.get(i);
-            let is_set = hk.is_none_or(|h| h.action == "set_brightness");
-            if is_set {
-                let val = hk.map(|h| h.brightness_value).unwrap_or(50);
-                Some(StepperSpec {
-                    plus_hit: SettingsHit::HotkeyPresetPlus(i),
-                    label: format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_preset_label),
-                    value: val as f64,
-                    min: 0.0,
-                    max: 100.0,
-                    step: 5.0,
-                    value_text: None,
-                })
-            } else {
-                let presets = hk.map(|h| h.cycle_presets.as_slice()).unwrap_or(&[]);
-                let idx = HOTKEY_CYCLE_PROFILES
-                    .iter()
-                    .position(|&p| p == presets)
-                    .unwrap_or(0);
-                Some(StepperSpec {
-                    plus_hit: SettingsHit::HotkeyPresetPlus(i),
-                    label: format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_preset_label),
-                    value: idx as f64,
-                    min: 0.0,
-                    max: (HOTKEY_CYCLE_PROFILES.len() - 1) as f64,
-                    step: 1.0,
-                    value_text: Some(format_cycle_preset(HOTKEY_CYCLE_PROFILES[idx])),
-                })
+            let action = hk.map(|h| h.action.as_str()).unwrap_or("set_brightness");
+            match action {
+                "set_brightness" => {
+                    let val = hk.map(|h| h.brightness_value).unwrap_or(50);
+                    Some(StepperSpec {
+                        plus_hit: SettingsHit::HotkeyPresetPlus(i),
+                        label: format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_preset_label),
+                        value: val as f64,
+                        min: 0.0,
+                        max: 100.0,
+                        step: 5.0,
+                        value_text: None,
+                    })
+                }
+                "set_input" => {
+                    let code = hk.and_then(|h| h.input_code).unwrap_or(0x11);
+                    Some(StepperSpec {
+                        plus_hit: SettingsHit::HotkeyPresetPlus(i),
+                        label: format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_preset_label),
+                        value: code as f64,
+                        min: 1.0,
+                        max: 27.0,
+                        step: 1.0,
+                        value_text: Some(format_input_source_short(code)),
+                    })
+                }
+                "set_vcp" => {
+                    let code = hk.and_then(|h| h.vcp_code).unwrap_or(0x12);
+                    let val = hk.and_then(|h| h.vcp_value).unwrap_or(50);
+                    Some(StepperSpec {
+                        plus_hit: SettingsHit::HotkeyPresetPlus(i),
+                        label: format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_preset_label),
+                        value: val as f64,
+                        min: 0.0,
+                        max: 100.0,
+                        step: 5.0,
+                        value_text: Some(format!("0x{code:02X}={val}")),
+                    })
+                }
+                _ => {
+                    let presets = hk.map(|h| h.cycle_presets.as_slice()).unwrap_or(&[]);
+                    let idx = HOTKEY_CYCLE_PROFILES
+                        .iter()
+                        .position(|&p| p == presets)
+                        .unwrap_or(0);
+                    Some(StepperSpec {
+                        plus_hit: SettingsHit::HotkeyPresetPlus(i),
+                        label: format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_preset_label),
+                        value: idx as f64,
+                        min: 0.0,
+                        max: (HOTKEY_CYCLE_PROFILES.len() - 1) as f64,
+                        step: 1.0,
+                        value_text: Some(format_cycle_preset(HOTKEY_CYCLE_PROFILES[idx])),
+                    })
+                }
             }
         }
         SettingsHit::HotkeyStepMinus => Some(StepperSpec {
@@ -1694,6 +1798,12 @@ fn describe_settings_hit(
             Some(settings.invert_scroll),
             None,
         ),
+        SettingsHit::ToggleDisableOverlay => (
+            Role::Switch,
+            s.disable_overlay_label.to_string(),
+            Some(settings.disable_overlay),
+            None,
+        ),
         SettingsHit::ToggleSortByWindowsLayout => (
             Role::Switch,
             s.sort_by_layout_label.to_string(),
@@ -1918,9 +2028,47 @@ fn describe_settings_hit(
             None,
             None,
         ),
+        SettingsHit::TimeRuleEditTime(i) => (
+            Role::Button,
+            format!("{} {} {}", s.time_rule_label, i + 1, s.time_edit_label),
+            None,
+            None,
+        ),
         SettingsHit::TimeRuleCycleSun(i) => (
             Role::Button,
             format!("{} {} {}", s.time_rule_label, i + 1, s.solar_trigger_label),
+            None,
+            None,
+        ),
+        SettingsHit::TimeRuleMonitorsToggle(i) => (
+            Role::Button,
+            format!("{} {} {}", s.time_rule_label, i + 1, s.time_monitors_label),
+            None,
+            None,
+        ),
+        SettingsHit::TimeRuleMonitorMinus(i, mi) => (
+            Role::Button,
+            format!(
+                "{} {} {} {} {}",
+                s.time_rule_label,
+                i + 1,
+                mon_name(mi),
+                s.decrease_label,
+                s.brightness_label
+            ),
+            None,
+            None,
+        ),
+        SettingsHit::TimeRuleMonitorPlus(i, mi) => (
+            Role::Button,
+            format!(
+                "{} {} {} {} {}",
+                s.time_rule_label,
+                i + 1,
+                mon_name(mi),
+                s.increase_label,
+                s.brightness_label
+            ),
             None,
             None,
         ),
@@ -1961,6 +2109,12 @@ fn describe_settings_hit(
             None,
             None,
         ),
+        SettingsHit::SunCalcEditCoords => (
+            Role::Button,
+            s.sun_coords_edit_label.to_string(),
+            None,
+            None,
+        ),
         SettingsHit::TimeSpeedCycle => (
             Role::Button,
             s.time_transition_label.to_string(),
@@ -1973,16 +2127,82 @@ fn describe_settings_hit(
             Some(settings.adjustment_time_animate),
             None,
         ),
+        SettingsHit::TimeToggleStartupCheck => (
+            Role::Switch,
+            s.time_startup_check_label.to_string(),
+            Some(settings.check_time_at_startup),
+            None,
+        ),
         SettingsHit::TimeToggleWakeCatchup => (
             Role::Switch,
             s.time_wake_catchup_label.to_string(),
             Some(settings.check_time_at_startup_after_sleep),
             None,
         ),
+        SettingsHit::TimeWakeWindowMinus => (
+            Role::Button,
+            format!("{} {}", s.decrease_label, s.time_wake_window_label),
+            None,
+            None,
+        ),
+        SettingsHit::TimeWakeWindowPlus => (
+            Role::Button,
+            format!("{} {}", s.increase_label, s.time_wake_window_label),
+            None,
+            None,
+        ),
         SettingsHit::TimePriorityCycle => (
             Role::Button,
             s.time_sensor_mode_label.to_string(),
             None,
+            None,
+        ),
+        SettingsHit::TimeToggleIdleDetection => (
+            Role::Switch,
+            s.time_idle_enable_label.to_string(),
+            Some(settings.idle_detection_enabled),
+            None,
+        ),
+        SettingsHit::TimeIdleTimeoutMinus => (
+            Role::Button,
+            format!("{} {}", s.decrease_label, s.time_idle_timeout_label),
+            None,
+            None,
+        ),
+        SettingsHit::TimeIdleTimeoutPlus => (
+            Role::Button,
+            format!("{} {}", s.increase_label, s.time_idle_timeout_label),
+            None,
+            None,
+        ),
+        SettingsHit::TimeIdleBrightnessMinus => (
+            Role::Button,
+            format!("{} {}", s.decrease_label, s.time_idle_bright_label),
+            None,
+            None,
+        ),
+        SettingsHit::TimeIdleBrightnessPlus => (
+            Role::Button,
+            format!("{} {}", s.increase_label, s.time_idle_bright_label),
+            None,
+            None,
+        ),
+        SettingsHit::TimeToggleIdleBlockFullscreen => (
+            Role::Switch,
+            s.time_idle_fs_label.to_string(),
+            Some(settings.idle_block_fullscreen),
+            None,
+        ),
+        SettingsHit::TimeToggleIdleBlockMedia => (
+            Role::Switch,
+            s.time_idle_media_label.to_string(),
+            Some(settings.idle_block_media),
+            None,
+        ),
+        SettingsHit::TimeTogglePauseFullscreen => (
+            Role::Switch,
+            s.time_pause_fs_label.to_string(),
+            Some(settings.pause_automation_in_fullscreen),
             None,
         ),
         SettingsHit::HotkeyBadge(i) => {
@@ -2025,6 +2245,12 @@ fn describe_settings_hit(
                 s.decrease_label,
                 s.hotkey_preset_label
             ),
+            None,
+            None,
+        ),
+        SettingsHit::HotkeyEditVcp(i) => (
+            Role::Button,
+            format!("{} {} {}", s.hotkey_label, i + 1, s.hotkey_vcp_edit_label),
             None,
             None,
         ),
