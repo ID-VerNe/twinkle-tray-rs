@@ -491,8 +491,10 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
         let subtle_on_sb = composite_over(accent_subtle_bg, sidebar_bg_solid);
         let active_on_win = composite_over(button_active_bg, window_bg_solid);
         let active_on_card = composite_over(button_active_bg, card_bg_opaque);
+        let active_on_sb = composite_over(button_active_bg, sidebar_bg_solid);
         let row_hover_on_win = composite_over(row_hover_bg, window_bg_solid);
         let row_hover_on_card = composite_over(row_hover_bg, card_bg_opaque);
+        let row_hover_on_sb = composite_over(row_hover_bg, sidebar_bg_solid);
         let accent_text = solve_hsl_lightness_for_contrast(
             h,
             s_vivid,
@@ -507,6 +509,7 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
                 subtle_on_sb,
                 active_on_win,
                 active_on_card,
+                active_on_sb,
             ],
             4.5,
             false,
@@ -522,6 +525,7 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
                 sidebar_bg_solid,
                 row_hover_on_win,
                 row_hover_on_card,
+                row_hover_on_sb,
             ],
             4.5,
             false,
@@ -601,8 +605,10 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
         let subtle_on_sb = composite_over(accent_subtle_bg, sidebar_bg_solid);
         let active_on_win = composite_over(button_active_bg, window_bg_solid);
         let active_on_card = composite_over(button_active_bg, card_bg_opaque);
+        let active_on_sb = composite_over(button_active_bg, sidebar_bg_solid);
         let row_hover_on_win = composite_over(row_hover_bg, window_bg_solid);
         let row_hover_on_card = composite_over(row_hover_bg, card_bg_opaque);
+        let row_hover_on_sb = composite_over(row_hover_bg, sidebar_bg_solid);
         let accent_text = solve_hsl_lightness_for_contrast(
             h,
             s_vivid,
@@ -617,6 +623,7 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
                 subtle_on_sb,
                 active_on_win,
                 active_on_card,
+                active_on_sb,
             ],
             4.5,
             false,
@@ -632,6 +639,7 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
                 sidebar_bg_solid,
                 row_hover_on_win,
                 row_hover_on_card,
+                row_hover_on_sb,
             ],
             4.5,
             false,
