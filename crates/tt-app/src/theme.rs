@@ -21,14 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub struct AccentVariants {
-    pub base: D2D1_COLOR_F,
-    pub light: D2D1_COLOR_F,
     pub light2: D2D1_COLOR_F,
-    pub medium: D2D1_COLOR_F,
     pub dark1: D2D1_COLOR_F,
-    pub dark: D2D1_COLOR_F,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -432,35 +427,10 @@ pub fn compute_accent_variants(r: u8, g: u8, b: u8) -> AccentVariants {
         3.0,
         true,
     );
-    let light = solve_hsl_lightness_for_contrast(
-        h,
-        s_vivid,
-        0.58,
-        true,
-        &[dark_win, dark_card],
-        3.0,
-        false,
-    );
-    let medium = solve_hsl_lightness_for_contrast(
-        h,
-        s_vivid,
-        0.46,
-        false,
-        &[light_win, light_card],
-        3.0,
-        false,
-    );
-    AccentVariants {
-        base: rgb(r, g, b),
-        light,
-        light2,
-        medium,
-        dark1,
-        dark: hsl_to_color(h, (s - 0.10).clamp(0.0, 1.0), 0.275),
-    }
+    AccentVariants { light2, dark1 }
 }
 
-pub fn build_palette(is_dark: bool, _is_win11: bool, accent_rgb: (u8, u8, u8)) -> Palette {
+pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
     let accent = compute_accent_variants(accent_rgb.0, accent_rgb.1, accent_rgb.2);
     let (h, s, _) = rgb_to_hsl(accent_rgb.0, accent_rgb.1, accent_rgb.2);
     let s_vivid = if s < 0.05 { 0.0 } else { s.clamp(0.55, 0.92) };
@@ -850,7 +820,7 @@ mod tests {
 
         for is_dark in [false, true] {
             for accent in accents {
-                let p = build_palette(is_dark, true, accent);
+                let p = build_palette(is_dark, accent);
                 let card_opaque = composite_over(p.card_bg, p.window_bg_solid);
                 let subtle_on_win = composite_over(p.accent_subtle_bg, p.window_bg_solid);
                 let subtle_on_card = composite_over(p.accent_subtle_bg, card_opaque);
@@ -894,7 +864,7 @@ mod tests {
     #[test]
     fn base_tokens_meet_wcag_aa_in_light_and_dark() {
         for is_dark in [false, true] {
-            let p = build_palette(is_dark, true, (0x00, 0x78, 0xD7));
+            let p = build_palette(is_dark, (0x00, 0x78, 0xD7));
             let card_opaque = composite_over(p.card_bg, p.window_bg_solid);
             let surfaces = [p.window_bg_solid, card_opaque, p.sidebar_bg_solid];
 
