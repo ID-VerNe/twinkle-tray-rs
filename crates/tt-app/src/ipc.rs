@@ -31,7 +31,6 @@ pub enum WorkerStatus {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum IpcMessage {
     StatusChanged(WorkerStatus),
     Monitors(Vec<MonitorInfo>),

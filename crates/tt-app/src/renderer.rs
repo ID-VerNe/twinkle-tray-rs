@@ -24,9 +24,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_WORD_WRAPPING, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 
 use crate::ipc::WorkerStatus;
@@ -242,7 +241,6 @@ const PANEL_RADIUS: f32 = 8.0;
 
 /// Localized UI strings passed from `tt-i18n` (zero-allocation English fallback via `Default`).
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct PanelStrings {
     pub title: Cow<'static, str>,
     pub no_monitors: Cow<'static, str>,
@@ -287,7 +285,6 @@ pub struct PanelStrings {
     pub max_lux_label: Cow<'static, str>,
     pub min_bright_label: Cow<'static, str>,
     pub max_bright_label: Cow<'static, str>,
-    pub no_monitors_settings: Cow<'static, str>,
     pub no_rules_hint: Cow<'static, str>,
     pub about_subtitle: Cow<'static, str>,
     pub memory_title: Cow<'static, str>,
@@ -435,9 +432,6 @@ impl Default for PanelStrings {
             max_lux_label: Cow::Borrowed("Max Lux"),
             min_bright_label: Cow::Borrowed("Min Bright"),
             max_bright_label: Cow::Borrowed("Max Bright"),
-            no_monitors_settings: Cow::Borrowed(
-                "No monitors connected. Switch to mock mode or refresh from the tray panel.",
-            ),
             no_rules_hint: Cow::Borrowed(
                 "No scheduled time rules configured yet. Add a rule for time-of-day or sunrise/sunset.",
             ),
@@ -1021,26 +1015,6 @@ fn offset_point_y(p: D2D_POINT_2F, dy: f32) -> D2D_POINT_2F {
 }
 
 impl PanelLayout {
-    /// Simple layout computation using default feature flags (contrast only toggleable via `expanded_features`).
-    #[allow(dead_code)]
-    pub fn compute(
-        width: f32,
-        monitors: &[MonitorInfo],
-        expanded_features: &HashSet<String>,
-        show_percentage: bool,
-    ) -> Self {
-        Self::compute_with_banner(
-            width,
-            monitors,
-            expanded_features,
-            &AppSettings {
-                show_percentage,
-                ..AppSettings::default()
-            },
-            None,
-        )
-    }
-
     pub fn compute_with_settings(
         width: f32,
         monitors: &[MonitorInfo],
@@ -2065,12 +2039,11 @@ pub struct HotkeyRowLayout {
     pub preset_plus: D2D_RECT_F,
     pub toggle: D2D_RECT_F,
     pub remove_btn: D2D_RECT_F,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub has_conflict: bool,
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct SettingsLayout {
     pub width: f32,
     pub height: f32,
@@ -2850,6 +2823,7 @@ impl SettingsLayout {
                 preset_plus,
                 toggle,
                 remove_btn,
+                #[cfg(test)]
                 has_conflict,
             });
             hy += row_h + 8.0;
@@ -4193,12 +4167,12 @@ impl BrushCache {
         self.brushes.clear();
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.brushes.len()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.brushes.is_empty()
     }
@@ -4626,26 +4600,6 @@ impl RenderResources {
         self.fmt_overlay_val_center = fmts.fmt_overlay_val_center;
         self.fmt_caption = fmts.fmt_caption;
         Ok(())
-    }
-
-    /// Measures the wrapped height of `text` constrained to `max_width` using `IDWriteTextLayout`.
-    #[allow(dead_code)]
-    pub fn measure_text_height(&self, text: &str, fmt: &IDWriteTextFormat, max_width: f32) -> f32 {
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) =
-                self.dwrite_factory
-                    .CreateTextLayout(&utf16, fmt, max_width.max(1.0), 10_000.0)
-            else {
-                return 16.0 * self.text_scale;
-            };
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut metrics).is_ok() {
-                metrics.height.max(1.0)
-            } else {
-                16.0 * self.text_scale
-            }
-        }
     }
 }
 
@@ -5955,6 +5909,100 @@ unsafe fn draw_scrollbar(
     }
 }
 
+struct StepperSpec<'a> {
+    minus_rect: D2D_RECT_F,
+    val_rect: D2D_RECT_F,
+    plus_rect: D2D_RECT_F,
+    value: &'a str,
+    val_fmt: &'a IDWriteTextFormat,
+    val_brush: &'a ID2D1SolidColorBrush,
+    minus_hovered: bool,
+    plus_hovered: bool,
+}
+
+#[inline]
+fn stepper_val_rect(minus: D2D_RECT_F, plus: D2D_RECT_F) -> D2D_RECT_F {
+    rect(
+        minus.right.min(plus.right),
+        minus.top,
+        minus.left.max(plus.left),
+        plus.bottom,
+    )
+}
+
+unsafe fn draw_stepper_control(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    spec: &StepperSpec<'_>,
+) {
+    draw_segment_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        spec.minus_rect,
+        "−",
+        false,
+        spec.minus_hovered,
+    );
+    draw_text(
+        rt,
+        res,
+        spec.value,
+        spec.val_fmt,
+        &spec.val_rect,
+        spec.val_brush,
+    );
+    draw_segment_button(
+        rt,
+        res,
+        brushes,
+        palette,
+        spec.plus_rect,
+        "+",
+        false,
+        spec.plus_hovered,
+    );
+}
+
+unsafe fn draw_progress_bar(
+    rt: &ID2D1RenderTarget,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    bar_rect: D2D_RECT_F,
+    fraction: f32,
+    radius: f32,
+) {
+    if let Some(tr) = brushes.get(rt, palette.track_bg) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: bar_rect,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &tr,
+        );
+    }
+    let fill_r = rect(
+        bar_rect.left,
+        bar_rect.top,
+        bar_rect.left + (bar_rect.right - bar_rect.left) * fraction,
+        bar_rect.bottom,
+    );
+    if let Some(fb) = brushes.get(rt, palette.accent_fill) {
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: fill_r,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &fb,
+        );
+    }
+}
+
 /// Computes the label rectangle opposite a trailing control in either LTR or RTL layout.
 #[inline]
 fn row_label_rect(
@@ -6685,39 +6733,22 @@ unsafe fn draw_tab_general(
         &scroll_lbl_rect,
         text_brush,
     );
-    draw_segment_button(
+    let scroll_val = format!("{}", state.settings.scroll_amount);
+    draw_stepper_control(
         rt,
         res,
         brushes,
         palette,
-        layout.scroll_minus,
-        "−",
-        false,
-        state.hovered == SettingsHit::ScrollMinus,
-    );
-    let scroll_val_rect = rect(
-        layout.scroll_minus.right.min(layout.scroll_plus.right),
-        layout.scroll_minus.top,
-        layout.scroll_minus.left.max(layout.scroll_plus.left),
-        layout.scroll_minus.bottom,
-    );
-    draw_text(
-        rt,
-        res,
-        &format!("{}", state.settings.scroll_amount),
-        &res.fmt_button,
-        &scroll_val_rect,
-        text_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.scroll_plus,
-        "+",
-        false,
-        state.hovered == SettingsHit::ScrollPlus,
+        &StepperSpec {
+            minus_rect: layout.scroll_minus,
+            val_rect: stepper_val_rect(layout.scroll_minus, layout.scroll_plus),
+            plus_rect: layout.scroll_plus,
+            value: &scroll_val,
+            val_fmt: &res.fmt_button,
+            val_brush: text_brush,
+            minus_hovered: state.hovered == SettingsHit::ScrollMinus,
+            plus_hovered: state.hovered == SettingsHit::ScrollPlus,
+        },
     );
 
     let ov_lbl_rect = if is_rtl {
@@ -6743,46 +6774,23 @@ unsafe fn draw_tab_general(
         &ov_lbl_rect,
         text_brush,
     );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.overlay_timeout_minus,
-        "−",
-        false,
-        state.hovered == SettingsHit::OverlayTimeoutMinus,
-    );
     let secs = state.settings.overlay_timeout_ms as f32 / 1000.0;
-    let ov_val_rect = rect(
-        layout
-            .overlay_timeout_minus
-            .right
-            .min(layout.overlay_timeout_plus.right),
-        layout.overlay_timeout_minus.top,
-        layout
-            .overlay_timeout_minus
-            .left
-            .max(layout.overlay_timeout_plus.left),
-        layout.overlay_timeout_minus.bottom,
-    );
-    draw_text(
-        rt,
-        res,
-        &format!("{secs:.1}s"),
-        &res.fmt_button,
-        &ov_val_rect,
-        text_brush,
-    );
-    draw_segment_button(
+    let ov_val = format!("{secs:.1}s");
+    draw_stepper_control(
         rt,
         res,
         brushes,
         palette,
-        layout.overlay_timeout_plus,
-        "+",
-        false,
-        state.hovered == SettingsHit::OverlayTimeoutPlus,
+        &StepperSpec {
+            minus_rect: layout.overlay_timeout_minus,
+            val_rect: stepper_val_rect(layout.overlay_timeout_minus, layout.overlay_timeout_plus),
+            plus_rect: layout.overlay_timeout_plus,
+            value: &ov_val,
+            val_fmt: &res.fmt_button,
+            val_brush: text_brush,
+            minus_hovered: state.hovered == SettingsHit::OverlayTimeoutMinus,
+            plus_hovered: state.hovered == SettingsHit::OverlayTimeoutPlus,
+        },
     );
 
     rt.PopAxisAlignedClip();
@@ -7078,33 +7086,22 @@ unsafe fn draw_tab_monitors(
             ),
             sec_brush,
         );
-        draw_segment_button(
+        let min_val = format!("{min_r}%");
+        draw_stepper_control(
             rt,
             res,
             brushes,
             palette,
-            card_l.min_minus,
-            "−",
-            false,
-            state.hovered == SettingsHit::MonitorMinMinus(i),
-        );
-        draw_text(
-            rt,
-            res,
-            &format!("{min_r}%"),
-            &res.fmt_button,
-            &card_l.min_val,
-            text_brush,
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.min_plus,
-            "+",
-            false,
-            state.hovered == SettingsHit::MonitorMinPlus(i),
+            &StepperSpec {
+                minus_rect: card_l.min_minus,
+                val_rect: card_l.min_val,
+                plus_rect: card_l.min_plus,
+                value: &min_val,
+                val_fmt: &res.fmt_button,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::MonitorMinMinus(i),
+                plus_hovered: state.hovered == SettingsHit::MonitorMinPlus(i),
+            },
         );
 
         draw_text(
@@ -7120,33 +7117,22 @@ unsafe fn draw_tab_monitors(
             ),
             sec_brush,
         );
-        draw_segment_button(
+        let max_val = format!("{max_r}%");
+        draw_stepper_control(
             rt,
             res,
             brushes,
             palette,
-            card_l.max_minus,
-            "−",
-            false,
-            state.hovered == SettingsHit::MonitorMaxMinus(i),
-        );
-        draw_text(
-            rt,
-            res,
-            &format!("{max_r}%"),
-            &res.fmt_button,
-            &card_l.max_val,
-            text_brush,
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.max_plus,
-            "+",
-            false,
-            state.hovered == SettingsHit::MonitorMaxPlus(i),
+            &StepperSpec {
+                minus_rect: card_l.max_minus,
+                val_rect: card_l.max_val,
+                plus_rect: card_l.max_plus,
+                value: &max_val,
+                val_fmt: &res.fmt_button,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::MonitorMaxMinus(i),
+                plus_hovered: state.hovered == SettingsHit::MonitorMaxPlus(i),
+            },
         );
 
         let vcp_override = state
@@ -7410,62 +7396,39 @@ unsafe fn draw_tab_time(
                 continue;
             }
             draw_card_bg(rt, brushes, palette, row_l.row);
-            draw_segment_button(
+            draw_stepper_control(
                 rt,
                 res,
                 brushes,
                 palette,
-                row_l.time_minus,
-                "−",
-                false,
-                state.hovered == SettingsHit::TimeRuleTimeMinus(i),
-            );
-            draw_text(
-                rt,
-                res,
-                &rule.time,
-                &res.fmt_button,
-                &row_l.time_val,
-                text_brush,
-            );
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                row_l.time_plus,
-                "+",
-                false,
-                state.hovered == SettingsHit::TimeRuleTimePlus(i),
+                &StepperSpec {
+                    minus_rect: row_l.time_minus,
+                    val_rect: row_l.time_val,
+                    plus_rect: row_l.time_plus,
+                    value: &rule.time,
+                    val_fmt: &res.fmt_button,
+                    val_brush: text_brush,
+                    minus_hovered: state.hovered == SettingsHit::TimeRuleTimeMinus(i),
+                    plus_hovered: state.hovered == SettingsHit::TimeRuleTimePlus(i),
+                },
             );
 
-            draw_segment_button(
+            let bright_val = format!("{}%", rule.brightness);
+            draw_stepper_control(
                 rt,
                 res,
                 brushes,
                 palette,
-                row_l.bright_minus,
-                "−",
-                false,
-                state.hovered == SettingsHit::TimeRuleBrightMinus(i),
-            );
-            draw_text(
-                rt,
-                res,
-                &format!("{}%", rule.brightness),
-                &res.fmt_button,
-                &row_l.bright_val,
-                sec_brush,
-            );
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                row_l.bright_plus,
-                "+",
-                false,
-                state.hovered == SettingsHit::TimeRuleBrightPlus(i),
+                &StepperSpec {
+                    minus_rect: row_l.bright_minus,
+                    val_rect: row_l.bright_val,
+                    plus_rect: row_l.bright_plus,
+                    value: &bright_val,
+                    val_fmt: &res.fmt_button,
+                    val_brush: sec_brush,
+                    minus_hovered: state.hovered == SettingsHit::TimeRuleBrightMinus(i),
+                    plus_hovered: state.hovered == SettingsHit::TimeRuleBrightPlus(i),
+                },
             );
 
             let sun_lbl = match rule.sun_event.as_deref().filter(|v| !v.is_empty()) {
@@ -7530,38 +7493,22 @@ unsafe fn draw_tab_time(
         ),
         sec_brush,
     );
-    draw_segment_button(
+    let lat_val = format!("{:.0}°", state.settings.suncalc_lat);
+    draw_stepper_control(
         rt,
         res,
         brushes,
         palette,
-        layout.lat_minus,
-        "−",
-        false,
-        state.hovered == SettingsHit::SunCalcLatMinus,
-    );
-    draw_text(
-        rt,
-        res,
-        &format!("{:.0}°", state.settings.suncalc_lat),
-        &res.fmt_button,
-        &rect(
-            layout.lat_minus.right,
-            layout.lat_minus.top,
-            layout.lat_plus.left,
-            layout.lat_plus.bottom,
-        ),
-        text_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.lat_plus,
-        "+",
-        false,
-        state.hovered == SettingsHit::SunCalcLatPlus,
+        &StepperSpec {
+            minus_rect: layout.lat_minus,
+            val_rect: stepper_val_rect(layout.lat_minus, layout.lat_plus),
+            plus_rect: layout.lat_plus,
+            value: &lat_val,
+            val_fmt: &res.fmt_button,
+            val_brush: text_brush,
+            minus_hovered: state.hovered == SettingsHit::SunCalcLatMinus,
+            plus_hovered: state.hovered == SettingsHit::SunCalcLatPlus,
+        },
     );
 
     draw_text(
@@ -7577,38 +7524,22 @@ unsafe fn draw_tab_time(
         ),
         sec_brush,
     );
-    draw_segment_button(
+    let lon_val = format!("{:.0}°", state.settings.suncalc_lon);
+    draw_stepper_control(
         rt,
         res,
         brushes,
         palette,
-        layout.lon_minus,
-        "−",
-        false,
-        state.hovered == SettingsHit::SunCalcLonMinus,
-    );
-    draw_text(
-        rt,
-        res,
-        &format!("{:.0}°", state.settings.suncalc_lon),
-        &res.fmt_button,
-        &rect(
-            layout.lon_minus.right,
-            layout.lon_minus.top,
-            layout.lon_plus.left,
-            layout.lon_plus.bottom,
-        ),
-        text_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.lon_plus,
-        "+",
-        false,
-        state.hovered == SettingsHit::SunCalcLonPlus,
+        &StepperSpec {
+            minus_rect: layout.lon_minus,
+            val_rect: stepper_val_rect(layout.lon_minus, layout.lon_plus),
+            plus_rect: layout.lon_plus,
+            value: &lon_val,
+            val_fmt: &res.fmt_button,
+            val_brush: text_brush,
+            minus_hovered: state.hovered == SettingsHit::SunCalcLonMinus,
+            plus_hovered: state.hovered == SettingsHit::SunCalcLonPlus,
+        },
     );
 
     // Scheduling options card (transition speed, continuous LERP, sensor priority, wake catch-up)
@@ -8013,38 +7944,26 @@ unsafe fn draw_tab_hotkeys(
             }
 
             if hotkey_action_has_preset(&hk.action) {
-                draw_segment_button(
-                    rt,
-                    res,
-                    brushes,
-                    palette,
-                    row_l.preset_minus,
-                    "−",
-                    false,
-                    state.hovered == SettingsHit::HotkeyPresetMinus(i),
-                );
                 let preset_text = if hk.action == "set_brightness" {
                     format!("{}%", hk.brightness_value.min(100))
                 } else {
                     format_cycle_presets_compact(&hk.cycle_presets)
                 };
-                draw_text(
-                    rt,
-                    res,
-                    &preset_text,
-                    &res.fmt_badge,
-                    &row_l.preset_val,
-                    sec_brush,
-                );
-                draw_segment_button(
+                draw_stepper_control(
                     rt,
                     res,
                     brushes,
                     palette,
-                    row_l.preset_plus,
-                    "+",
-                    false,
-                    state.hovered == SettingsHit::HotkeyPresetPlus(i),
+                    &StepperSpec {
+                        minus_rect: row_l.preset_minus,
+                        val_rect: row_l.preset_val,
+                        plus_rect: row_l.preset_plus,
+                        value: &preset_text,
+                        val_fmt: &res.fmt_badge,
+                        val_brush: sec_brush,
+                        minus_hovered: state.hovered == SettingsHit::HotkeyPresetMinus(i),
+                        plus_hovered: state.hovered == SettingsHit::HotkeyPresetPlus(i),
+                    },
                 );
             }
 
@@ -8152,38 +8071,22 @@ unsafe fn draw_tab_hotkeys(
         ),
         sec_brush,
     );
-    draw_segment_button(
+    let hotkey_step_val = format!("{}%", state.settings.hotkey_percent);
+    draw_stepper_control(
         rt,
         res,
         brushes,
         palette,
-        layout.hotkey_step_minus,
-        "−",
-        false,
-        state.hovered == SettingsHit::HotkeyStepMinus,
-    );
-    draw_text(
-        rt,
-        res,
-        &format!("{}%", state.settings.hotkey_percent),
-        &res.fmt_button,
-        &rect(
-            layout.hotkey_step_minus.right,
-            layout.hotkey_step_minus.top,
-            layout.hotkey_step_plus.left,
-            layout.hotkey_step_plus.bottom,
-        ),
-        text_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.hotkey_step_plus,
-        "+",
-        false,
-        state.hovered == SettingsHit::HotkeyStepPlus,
+        &StepperSpec {
+            minus_rect: layout.hotkey_step_minus,
+            val_rect: stepper_val_rect(layout.hotkey_step_minus, layout.hotkey_step_plus),
+            plus_rect: layout.hotkey_step_plus,
+            value: &hotkey_step_val,
+            val_fmt: &res.fmt_button,
+            val_brush: text_brush,
+            minus_hovered: state.hovered == SettingsHit::HotkeyStepMinus,
+            plus_hovered: state.hovered == SettingsHit::HotkeyStepPlus,
+        },
     );
 }
 
@@ -8279,32 +8182,21 @@ unsafe fn draw_tab_sensor(
             rect(col_left, m_r.top, m_r.left.min(p_r.left) - 6.0, m_r.bottom)
         };
         draw_text(rt, res, label, &res.fmt_caption, &lbl_rect, sec_brush);
-        draw_segment_button(
+        draw_stepper_control(
             rt,
             res,
             brushes,
             palette,
-            m_r,
-            "−",
-            false,
-            state.hovered == mh,
-        );
-        let val_rect = rect(
-            m_r.right.min(p_r.right),
-            m_r.top,
-            m_r.left.max(p_r.left),
-            p_r.bottom,
-        );
-        draw_text(rt, res, &val, &res.fmt_button, &val_rect, text_brush);
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            p_r,
-            "+",
-            false,
-            state.hovered == ph,
+            &StepperSpec {
+                minus_rect: m_r,
+                val_rect: stepper_val_rect(m_r, p_r),
+                plus_rect: p_r,
+                value: &val,
+                val_fmt: &res.fmt_button,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == mh,
+                plus_hovered: state.hovered == ph,
+            },
         );
     };
     let mid_x = cl + (cr - cl) * 0.50;
@@ -8612,33 +8504,8 @@ unsafe fn draw_tab_about(
 
     if let Some(pct) = upd.progress {
         let bar_r = rect(cl + 14.0, upd_top + 66.0, cr - 14.0, upd_top + 72.0);
-        if let Some(tr) = brushes.get(rt, palette.track_bg) {
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: bar_r,
-                    radiusX: 3.0,
-                    radiusY: 3.0,
-                },
-                &tr,
-            );
-        }
         let frac = (pct.min(100) as f32) / 100.0;
-        let fill_r = rect(
-            bar_r.left,
-            bar_r.top,
-            bar_r.left + (bar_r.right - bar_r.left) * frac,
-            bar_r.bottom,
-        );
-        if let Some(fb) = brushes.get(rt, palette.accent_fill) {
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: fill_r,
-                    radiusX: 3.0,
-                    radiusY: 3.0,
-                },
-                &fb,
-            );
-        }
+        draw_progress_bar(rt, brushes, palette, bar_r, frac, 3.0);
     }
 
     // Live memory card
@@ -8709,33 +8576,8 @@ unsafe fn draw_tab_about(
     // Visual memory bar relative to 64 MB budget
     let bar_r = rect(cl + 14.0, mem_top + 114.0, cr - 14.0, mem_top + 122.0);
     let budget = 64.0f32;
-    if let Some(tr) = brushes.get(rt, palette.track_bg) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: bar_r,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            },
-            &tr,
-        );
-    }
     let frac = (total_ws / budget).clamp(0.02, 1.0);
-    let fill_r = rect(
-        bar_r.left,
-        bar_r.top,
-        bar_r.left + (bar_r.right - bar_r.left) * frac,
-        bar_r.bottom,
-    );
-    if let Some(fb) = brushes.get(rt, palette.accent_fill) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: fill_r,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            },
-            &fb,
-        );
-    }
+    draw_progress_bar(rt, brushes, palette, bar_r, frac, 4.0);
 
     rt.PopAxisAlignedClip();
     draw_scrollbar(
