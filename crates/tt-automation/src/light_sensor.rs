@@ -171,6 +171,58 @@ pub fn build_lux_preview_points(
     pts
 }
 
+/// Evaluate ambient `lux` using a persisted `(lux, brightness)` curve clamped to
+/// `[min_brightness, max_brightness]`.
+///
+/// Falls back to [`get_brightness_from_lux_bounds`] when `curve` has fewer than 2 valid points
+/// so legacy configs without a custom curve remain backward compatible.
+pub fn evaluate_light_sensor_curve(
+    lux: f64,
+    curve: &[(f64, u8)],
+    min_lux: f64,
+    max_lux: f64,
+    min_brightness: u8,
+    max_brightness: u8,
+) -> u8 {
+    let points: Vec<LuxCurvePoint> = curve
+        .iter()
+        .filter(|(l, _)| l.is_finite() && *l >= 0.0)
+        .map(|&(l, b)| LuxCurvePoint {
+            lux: l,
+            brightness: b.min(100) as f64,
+        })
+        .collect();
+    if points.len() >= 2 {
+        get_brightness_from_curve(lux, &points, min_brightness, max_brightness)
+    } else {
+        get_brightness_from_lux_bounds(lux, min_lux, max_lux, min_brightness, max_brightness)
+    }
+}
+
+/// Build sorted, brightness-clamped `(lux, brightness)` preview points for the sparkline from
+/// the active `curve`. Falls back to [`build_lux_preview_points`] when `curve` has fewer than 2
+/// valid points.
+pub fn build_curve_preview_points(
+    curve: &[(f64, u8)],
+    min_lux: f64,
+    max_lux: f64,
+    min_brightness: u8,
+    max_brightness: u8,
+) -> Vec<(f64, u8)> {
+    let lo = min_brightness.min(100);
+    let hi = max_brightness.min(100).max(lo);
+    let mut pts: Vec<(f64, u8)> = curve
+        .iter()
+        .filter(|(l, _)| l.is_finite() && *l >= 0.0)
+        .map(|&(l, b)| (l, b.clamp(lo, hi)))
+        .collect();
+    if pts.len() < 2 {
+        return build_lux_preview_points(min_lux, max_lux, lo, hi);
+    }
+    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    pts
+}
+
 /// Piecewise-linear curve interpolation with min/max brightness clamping.
 pub fn get_brightness_from_curve(
     lux: f64,
@@ -512,36 +564,50 @@ impl WindowsAmbientLightSensor {
             ISensorManager, SensorManager, SENSOR_DATA_TYPE_LIGHT_LEVEL_LUX,
             SENSOR_TYPE_AMBIENT_LIGHT,
         };
+        use windows::Win32::Foundation::E_ACCESSDENIED;
         use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
         use windows::Win32::System::Variant::{VT_I4, VT_R4, VT_R8, VT_UI4};
+
+        let map_access_or = |err: windows::core::Error, fallback: SensorError| -> SensorError {
+            if err.code() == E_ACCESSDENIED {
+                SensorError::PermissionDenied
+            } else {
+                fallback
+            }
+        };
 
         unsafe {
             let manager: ISensorManager =
                 CoCreateInstance(&SensorManager, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|_| SensorError::Unavailable)?;
+                    .map_err(|e| map_access_or(e, SensorError::Unavailable))?;
 
             let collection = manager
                 .GetSensorsByType(&SENSOR_TYPE_AMBIENT_LIGHT)
-                .map_err(|_| SensorError::Unavailable)?;
+                .map_err(|e| map_access_or(e, SensorError::Unavailable))?;
 
             let count = collection
                 .GetCount()
-                .map_err(|_| SensorError::Unavailable)?;
+                .map_err(|e| map_access_or(e, SensorError::Unavailable))?;
             if count == 0 {
                 return Err(SensorError::Unavailable);
             }
 
-            let sensor = collection
-                .GetAt(0)
-                .map_err(|e| SensorError::ReadFailed(format!("GetAt(0): {e}")))?;
+            let sensor = collection.GetAt(0).map_err(|e| {
+                let msg = format!("GetAt(0): {e}");
+                map_access_or(e, SensorError::ReadFailed(msg))
+            })?;
 
-            let report = sensor
-                .GetData()
-                .map_err(|e| SensorError::ReadFailed(format!("GetData: {e}")))?;
+            let report = sensor.GetData().map_err(|e| {
+                let msg = format!("GetData: {e}");
+                map_access_or(e, SensorError::ReadFailed(msg))
+            })?;
 
             let value = report
                 .GetSensorValue(&SENSOR_DATA_TYPE_LIGHT_LEVEL_LUX)
-                .map_err(|e| SensorError::ReadFailed(format!("GetSensorValue: {e}")))?;
+                .map_err(|e| {
+                    let msg = format!("GetSensorValue: {e}");
+                    map_access_or(e, SensorError::ReadFailed(msg))
+                })?;
 
             let raw = &value.as_raw().Anonymous.Anonymous;
             let lux = match raw.vt {
@@ -656,7 +722,7 @@ struct SensorWorkerState {
 pub struct LightSensorWorker {
     shared: Arc<(Mutex<SensorWorkerState>, Condvar)>,
     in_flight: Arc<AtomicBool>,
-    rx: Mutex<Receiver<Option<f64>>>,
+    rx: Mutex<Receiver<Result<f64, SensorError>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -668,8 +734,8 @@ impl LightSensorWorker {
         let mut fake_sensor = FakeLightSensor::new(220.0);
         Self::start_with_reader(
             Box::new(move |kind| match kind {
-                SensorKind::Fake => fake_sensor.read_lux().ok(),
-                SensorKind::Windows | SensorKind::Yocto => win_sensor.read_lux_in_mta().ok(),
+                SensorKind::Fake => fake_sensor.read_lux(),
+                SensorKind::Windows | SensorKind::Yocto => win_sensor.read_lux_in_mta(),
             }),
             on_reading,
         )
@@ -677,12 +743,12 @@ impl LightSensorWorker {
 
     /// Starts the background polling thread with a custom reader closure (used in tests).
     pub fn start_with_reader(
-        mut reader: Box<dyn FnMut(SensorKind) -> Option<f64> + Send + 'static>,
+        mut reader: Box<dyn FnMut(SensorKind) -> Result<f64, SensorError> + Send + 'static>,
         on_reading: Option<Box<dyn Fn() + Send + 'static>>,
     ) -> Self {
         let shared = Arc::new((Mutex::new(SensorWorkerState::default()), Condvar::new()));
         let in_flight = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel::<Option<f64>>();
+        let (tx, rx) = mpsc::channel::<Result<f64, SensorError>>();
 
         let worker_shared = shared.clone();
         let worker_in_flight = in_flight.clone();
@@ -773,8 +839,8 @@ impl LightSensorWorker {
         }
     }
 
-    /// Non-blocking check for the next completed sensor reading.
-    pub fn try_recv(&self) -> Option<Option<f64>> {
+    /// Non-blocking check for the next completed sensor reading or error.
+    pub fn try_recv(&self) -> Option<Result<f64, SensorError>> {
         self.rx.lock().ok().and_then(|rx| rx.try_recv().ok())
     }
 
@@ -1187,8 +1253,8 @@ mod tests {
                     let _ = release_rx.recv_timeout(Duration::from_secs(2));
                 }
                 match kind {
-                    SensorKind::Fake => Some(250.0 + n as f64),
-                    SensorKind::Windows | SensorKind::Yocto => Some(100.0 + n as f64),
+                    SensorKind::Fake => Ok(250.0 + n as f64),
+                    SensorKind::Windows | SensorKind::Yocto => Ok(100.0 + n as f64),
                 }
             }),
             Some(Box::new(move || {
@@ -1212,7 +1278,7 @@ mod tests {
         notified_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("notify callback should fire");
-        assert_eq!(worker.try_recv(), Some(Some(100.0)));
+        assert_eq!(worker.try_recv(), Some(Ok(100.0)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Once completed, a new poll is accepted.
@@ -1220,10 +1286,91 @@ mod tests {
         notified_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("second notify callback should fire");
-        assert_eq!(worker.try_recv(), Some(Some(251.0)));
+        assert_eq!(worker.try_recv(), Some(Ok(251.0)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         worker.shutdown();
         assert!(!worker.request_poll(SensorKind::Fake));
+    }
+
+    #[test]
+    fn light_sensor_worker_preserves_sensor_errors() {
+        use std::time::Duration;
+
+        let (notified_tx, notified_rx) = mpsc::channel::<()>();
+        let mut worker = LightSensorWorker::start_with_reader(
+            Box::new(|kind| match kind {
+                SensorKind::Windows => Err(SensorError::PermissionDenied),
+                SensorKind::Fake => Err(SensorError::InvalidReading(-5.0)),
+                SensorKind::Yocto => Err(SensorError::Unavailable),
+            }),
+            Some(Box::new(move || {
+                let _ = notified_tx.send(());
+            })),
+        );
+
+        assert!(worker.request_poll(SensorKind::Windows));
+        notified_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("notify callback should fire on error");
+        assert_eq!(worker.try_recv(), Some(Err(SensorError::PermissionDenied)));
+
+        assert!(worker.request_poll(SensorKind::Fake));
+        notified_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("notify callback should fire on invalid reading");
+        assert_eq!(
+            worker.try_recv(),
+            Some(Err(SensorError::InvalidReading(-5.0)))
+        );
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn evaluate_and_preview_light_sensor_curve_respects_points_and_clamps() {
+        let curve = vec![
+            (0.0, 10),
+            (50.0, 35),
+            (200.0, 65),
+            (500.0, 85),
+            (1000.0, 100),
+        ];
+        // Midpoint between (50, 35) and (200, 65) at 125 lux => 50%
+        assert_eq!(
+            evaluate_light_sensor_curve(125.0, &curve, 0.0, 1000.0, 10, 100),
+            50
+        );
+        // Clamped to [20, 80]
+        assert_eq!(
+            evaluate_light_sensor_curve(0.0, &curve, 0.0, 1000.0, 20, 80),
+            20
+        );
+        assert_eq!(
+            evaluate_light_sensor_curve(1000.0, &curve, 0.0, 1000.0, 20, 80),
+            80
+        );
+
+        let preview = build_curve_preview_points(&curve, 0.0, 1000.0, 20, 80);
+        assert_eq!(
+            preview,
+            vec![
+                (0.0, 20),
+                (50.0, 35),
+                (200.0, 65),
+                (500.0, 80),
+                (1000.0, 80)
+            ]
+        );
+
+        // Empty curve falls back to linear bounds
+        assert_eq!(
+            evaluate_light_sensor_curve(500.0, &[], 0.0, 1000.0, 10, 100),
+            50
+        );
+        assert_eq!(
+            build_curve_preview_points(&[], 0.0, 1000.0, 0, 100),
+            vec![(0.0, 0), (1000.0, 100)]
+        );
     }
 }

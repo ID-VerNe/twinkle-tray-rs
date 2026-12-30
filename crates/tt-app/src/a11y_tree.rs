@@ -1134,22 +1134,30 @@ fn describe_settings_hit(
             None,
             None,
         ),
-        SettingsHit::TimeSpeedCycle => (Role::Button, "Transition speed".to_string(), None, None),
+        SettingsHit::TimeSpeedCycle => (
+            Role::Button,
+            s.time_transition_label.to_string(),
+            None,
+            None,
+        ),
         SettingsHit::TimeToggleAnimate => (
             Role::Switch,
-            "Animate transitions".to_string(),
+            s.time_animate_label.to_string(),
             Some(settings.adjustment_time_animate),
             None,
         ),
         SettingsHit::TimeToggleWakeCatchup => (
             Role::Switch,
-            "Apply on wake".to_string(),
+            s.time_wake_catchup_label.to_string(),
             Some(settings.check_time_at_startup_after_sleep),
             None,
         ),
-        SettingsHit::TimePriorityCycle => {
-            (Role::Button, "Automation priority".to_string(), None, None)
-        }
+        SettingsHit::TimePriorityCycle => (
+            Role::Button,
+            s.time_sensor_mode_label.to_string(),
+            None,
+            None,
+        ),
         SettingsHit::HotkeyBadge(i) => {
             let name = settings
                 .hotkeys

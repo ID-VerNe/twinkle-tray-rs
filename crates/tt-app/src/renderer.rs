@@ -4,9 +4,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use tt_automation::light_sensor::SensorError;
 use tt_core::{
     percent_to_sdr_nits, resolve_remap, uses_gamma_slider, AppSettings, AutomationPriority,
-    BackdropMode, MonitorInfo, MonitorType, OverlayStyle, ScheduleTransitionSpeed, ThemeMode,
+    BackdropMode, HotkeyBinding, MonitorInfo, MonitorType, OverlayStyle, ScheduleTransitionSpeed,
+    ThemeMode,
 };
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -401,6 +403,36 @@ pub struct PanelStrings {
     pub empty_open_settings_label: Cow<'static, str>,
     pub troubleshooting_link_label: Cow<'static, str>,
     pub about_show_intro_label: Cow<'static, str>,
+    // Time Adjustments tab
+    pub time_transition_label: Cow<'static, str>,
+    pub speed_instant_label: Cow<'static, str>,
+    pub speed_slow_label: Cow<'static, str>,
+    pub speed_medium_label: Cow<'static, str>,
+    pub speed_fast_label: Cow<'static, str>,
+    pub speed_very_fast_label: Cow<'static, str>,
+    pub time_animate_label: Cow<'static, str>,
+    pub time_sensor_mode_label: Cow<'static, str>,
+    pub time_priority_sensor_fallback_label: Cow<'static, str>,
+    pub time_priority_schedule_first_label: Cow<'static, str>,
+    pub time_priority_schedule_caps_label: Cow<'static, str>,
+    pub time_wake_catchup_label: Cow<'static, str>,
+    // Hotkeys tab
+    pub hotkey_action_up_label: Cow<'static, str>,
+    pub hotkey_action_down_label: Cow<'static, str>,
+    pub hotkey_action_set_label: Cow<'static, str>,
+    pub hotkey_action_cycle_label: Cow<'static, str>,
+    pub hotkey_action_toggle_panel_label: Cow<'static, str>,
+    pub hotkey_action_displays_off_label: Cow<'static, str>,
+    pub hotkey_esc_cancel_label: Cow<'static, str>,
+    pub hotkey_press_keys_hint: Cow<'static, str>,
+    pub hotkey_click_to_bind_label: Cow<'static, str>,
+    pub all_displays_label: Cow<'static, str>,
+    // Light Sensor plain-language error messages
+    pub sensor_err_unavailable: Cow<'static, str>,
+    pub sensor_err_permission_denied: Cow<'static, str>,
+    pub sensor_err_disconnected: Cow<'static, str>,
+    pub sensor_err_invalid_reading: Cow<'static, str>,
+    pub sensor_err_read_failed: Cow<'static, str>,
 }
 
 impl Default for PanelStrings {
@@ -554,6 +586,35 @@ impl Default for PanelStrings {
             empty_open_settings_label: Cow::Borrowed("Open Settings"),
             troubleshooting_link_label: Cow::Borrowed("DDC/CI Troubleshooting Guide"),
             about_show_intro_label: Cow::Borrowed("Show Intro Guide"),
+            time_transition_label: Cow::Borrowed("Transition"),
+            speed_instant_label: Cow::Borrowed("Instant"),
+            speed_slow_label: Cow::Borrowed("Slow"),
+            speed_medium_label: Cow::Borrowed("Normal"),
+            speed_fast_label: Cow::Borrowed("Fast"),
+            speed_very_fast_label: Cow::Borrowed("Very fast"),
+            time_animate_label: Cow::Borrowed("Animate between times"),
+            time_sensor_mode_label: Cow::Borrowed("Sensor Mode"),
+            time_priority_sensor_fallback_label: Cow::Borrowed("Sensor + Fallback"),
+            time_priority_schedule_first_label: Cow::Borrowed("Schedule First"),
+            time_priority_schedule_caps_label: Cow::Borrowed("Schedule Caps"),
+            time_wake_catchup_label: Cow::Borrowed("Wake Catch-up"),
+            hotkey_action_up_label: Cow::Borrowed("Brightness +"),
+            hotkey_action_down_label: Cow::Borrowed("Brightness −"),
+            hotkey_action_set_label: Cow::Borrowed("Set Level"),
+            hotkey_action_cycle_label: Cow::Borrowed("Cycle Presets"),
+            hotkey_action_toggle_panel_label: Cow::Borrowed("Toggle Panel"),
+            hotkey_action_displays_off_label: Cow::Borrowed("Displays Off"),
+            hotkey_esc_cancel_label: Cow::Borrowed("Esc to cancel"),
+            hotkey_press_keys_hint: Cow::Borrowed("Press keys here"),
+            hotkey_click_to_bind_label: Cow::Borrowed("Click to bind"),
+            all_displays_label: Cow::Borrowed("All Displays"),
+            sensor_err_unavailable: Cow::Borrowed("No Windows ambient light sensors found"),
+            sensor_err_permission_denied: Cow::Borrowed(
+                "Sensor access blocked by privacy settings",
+            ),
+            sensor_err_disconnected: Cow::Borrowed("Ambient light sensor disconnected"),
+            sensor_err_invalid_reading: Cow::Borrowed("Sensor returned an invalid light reading"),
+            sensor_err_read_failed: Cow::Borrowed("Unable to read ambient light sensor"),
         }
     }
 }
@@ -4213,6 +4274,7 @@ pub struct SettingsRenderState<'a> {
     pub worker_mem: Option<MemoryStats>,
     pub worker_status: WorkerStatus,
     pub current_lux: Option<f64>,
+    pub current_sensor_error: Option<&'a SensorError>,
     pub hovered: SettingsHit,
     pub focused: SettingsHit,
     pub keyboard_focus_visible: bool,
@@ -4221,6 +4283,7 @@ pub struct SettingsRenderState<'a> {
     pub report_status: Option<&'a str>,
     pub settings_warning: Option<&'a str>,
     pub capturing_hotkey: Option<usize>,
+    pub pending_hotkey_draft: Option<&'a HotkeyBinding>,
     pub hotkey_statuses: &'a [HotkeyRegStatus],
     pub strings: &'a PanelStrings,
 }
@@ -7630,21 +7693,21 @@ unsafe fn draw_tab_time(
         },
     );
 
-    // Scheduling options card (transition speed, continuous LERP, sensor priority, wake catch-up)
+    // Scheduling options card (transition speed, animated transitions, sensor priority, wake catch-up)
     let card = layout.time_options_card;
     draw_card_bg(rt, brushes, palette, card);
     let mid_x = layout.content_left + (layout.content_right - layout.content_left) * 0.54;
     let speed_lbl = match state.settings.adjustment_time_speed {
-        ScheduleTransitionSpeed::Instant => "Instant",
-        ScheduleTransitionSpeed::Slow => "Slow",
-        ScheduleTransitionSpeed::Medium => "Medium",
-        ScheduleTransitionSpeed::Fast => "Fast",
-        ScheduleTransitionSpeed::VeryFast => "Very Fast",
+        ScheduleTransitionSpeed::Instant => s.speed_instant_label.as_ref(),
+        ScheduleTransitionSpeed::Slow => s.speed_slow_label.as_ref(),
+        ScheduleTransitionSpeed::Medium => s.speed_medium_label.as_ref(),
+        ScheduleTransitionSpeed::Fast => s.speed_fast_label.as_ref(),
+        ScheduleTransitionSpeed::VeryFast => s.speed_very_fast_label.as_ref(),
     };
     draw_text(
         rt,
         res,
-        "Transition",
+        &s.time_transition_label,
         &res.fmt_caption,
         &rect(
             card.left + 12.0,
@@ -7668,7 +7731,7 @@ unsafe fn draw_tab_time(
     draw_text(
         rt,
         res,
-        "Continuous LERP",
+        &s.time_animate_label,
         &res.fmt_caption,
         &rect(
             mid_x + 8.0,
@@ -7688,14 +7751,18 @@ unsafe fn draw_tab_time(
     );
 
     let prio_lbl = match state.settings.automation_priority {
-        AutomationPriority::LightSensorWithScheduleFallback => "Sensor + Fallback",
-        AutomationPriority::ScheduleOverridesLightSensor => "Schedule First",
-        AutomationPriority::ScheduleCapsLightSensor => "Schedule Caps",
+        AutomationPriority::LightSensorWithScheduleFallback => {
+            s.time_priority_sensor_fallback_label.as_ref()
+        }
+        AutomationPriority::ScheduleOverridesLightSensor => {
+            s.time_priority_schedule_first_label.as_ref()
+        }
+        AutomationPriority::ScheduleCapsLightSensor => s.time_priority_schedule_caps_label.as_ref(),
     };
     draw_text(
         rt,
         res,
-        "Sensor Mode",
+        &s.time_sensor_mode_label,
         &res.fmt_caption,
         &rect(
             card.left + 12.0,
@@ -7719,7 +7786,7 @@ unsafe fn draw_tab_time(
     draw_text(
         rt,
         res,
-        "Wake Catch-up",
+        &s.time_wake_catchup_label,
         &res.fmt_caption,
         &rect(
             mid_x + 8.0,
@@ -7765,14 +7832,14 @@ unsafe fn draw_tab_time(
     }
 }
 
-fn hotkey_action_label(action: &str) -> &str {
+fn hotkey_action_label<'a>(action: &'a str, s: &'a PanelStrings) -> &'a str {
     match action {
-        "brightness_up" => "Brightness +",
-        "brightness_down" => "Brightness −",
-        "set_brightness" => "Set Level",
-        "cycle_brightness" => "Cycle Presets",
-        "toggle_panel" => "Toggle Panel",
-        "turn_off_displays" => "Displays Off",
+        "brightness_up" => s.hotkey_action_up_label.as_ref(),
+        "brightness_down" => s.hotkey_action_down_label.as_ref(),
+        "set_brightness" => s.hotkey_action_set_label.as_ref(),
+        "cycle_brightness" => s.hotkey_action_cycle_label.as_ref(),
+        "toggle_panel" => s.hotkey_action_toggle_panel_label.as_ref(),
+        "turn_off_displays" => s.hotkey_action_displays_off_label.as_ref(),
         other => other,
     }
 }
@@ -7829,7 +7896,7 @@ unsafe fn draw_tab_hotkeys(
         state.hovered == SettingsHit::ToggleHotkeysBreakLinked,
     );
 
-    if state.settings.hotkeys.is_empty() {
+    if state.settings.hotkeys.is_empty() && state.pending_hotkey_draft.is_none() {
         let empty_top = layout.toggle_hotkeys_break_linked.bottom + 14.0;
         draw_card_bg(
             rt,
@@ -7870,7 +7937,11 @@ unsafe fn draw_tab_hotkeys(
         );
     } else {
         for (i, row_l) in layout.hotkey_rows.iter().enumerate() {
-            let Some(hk) = state.settings.hotkeys.get(i) else {
+            let Some(hk) = state.settings.hotkeys.get(i).or_else(|| {
+                (i == state.settings.hotkeys.len())
+                    .then_some(state.pending_hotkey_draft)
+                    .flatten()
+            }) else {
                 break;
             };
             if row_l.row.bottom < layout.viewport.top || row_l.row.top > layout.viewport.bottom {
@@ -7927,7 +7998,7 @@ unsafe fn draw_tab_hotkeys(
                 draw_text(
                     rt,
                     res,
-                    "Esc to cancel",
+                    &s.hotkey_esc_cancel_label,
                     &res.fmt_caption,
                     &rect(
                         row_l.badge_rect.left - 86.0,
@@ -7977,9 +8048,9 @@ unsafe fn draw_tab_hotkeys(
                 rt.DrawRoundedRectangle(&badge_rr, &bb, if is_capturing { 1.5 } else { 1.0 }, None);
             }
             let badge_text = if is_capturing {
-                "Press keys..."
+                s.hotkey_press_keys_hint.as_ref()
             } else if hk.accelerator.trim().is_empty() {
-                "Click to bind"
+                s.hotkey_click_to_bind_label.as_ref()
             } else {
                 hk.accelerator.as_str()
             };
@@ -8031,14 +8102,14 @@ unsafe fn draw_tab_hotkeys(
                 brushes,
                 palette,
                 row_l.action_btn,
-                hotkey_action_label(&hk.action),
+                hotkey_action_label(&hk.action, s),
                 false,
                 state.hovered == SettingsHit::HotkeyCycleAction(i),
             );
 
             if hotkey_action_has_target(&hk.action) {
                 let target_lbl: Cow<'_, str> = match hk.target_monitor.as_deref() {
-                    None => Cow::Borrowed("All monitors"),
+                    None => Cow::Borrowed(s.all_displays_label.as_ref()),
                     Some(key) => {
                         if let Some(m) = state.monitors.iter().find(|m| m.key == key || m.id == key)
                         {
@@ -8366,10 +8437,19 @@ unsafe fn draw_tab_sensor(
     let card_top = layout.sensor_max_bright_minus.bottom + 14.0;
     let card = rect(cl, card_top, cr, card_top + 164.0);
     draw_card_bg(rt, brushes, palette, card);
-    let lux_str = state
-        .current_lux
-        .map(|l| format!("{l:.1} lux"))
-        .unwrap_or_else(|| s.unavailable_label.to_string());
+    let lux_str = if let Some(l) = state.current_lux {
+        format!("{l:.1} lux")
+    } else if let Some(err) = state.current_sensor_error {
+        match err {
+            SensorError::Unavailable => s.sensor_err_unavailable.to_string(),
+            SensorError::PermissionDenied => s.sensor_err_permission_denied.to_string(),
+            SensorError::Disconnected => s.sensor_err_disconnected.to_string(),
+            SensorError::InvalidReading(_) => s.sensor_err_invalid_reading.to_string(),
+            SensorError::ReadFailed(_) => s.sensor_err_read_failed.to_string(),
+        }
+    } else {
+        s.unavailable_label.to_string()
+    };
     draw_text(
         rt,
         res,
@@ -8429,14 +8509,20 @@ unsafe fn draw_tab_sensor(
             None,
         );
     }
-    let preview_points = tt_automation::light_sensor::build_lux_preview_points(
+    let preview_points = tt_automation::light_sensor::build_curve_preview_points(
+        &cfg.curve,
         cfg.min_lux,
         cfg.max_lux,
         cfg.min_brightness,
         cfg.max_brightness,
     );
+    let max_lux = preview_points
+        .last()
+        .map(|(l, _)| *l)
+        .unwrap_or(cfg.max_lux)
+        .max(cfg.max_lux)
+        .max(1.0);
     if preview_points.len() >= 2 {
-        let max_lux = cfg.max_lux.max(1.0);
         if let Some(accent) = brushes.get(rt, palette.accent_fill) {
             let mut prev: Option<D2D_POINT_2F> = None;
             for (lux, pct) in &preview_points {
@@ -8469,7 +8555,7 @@ unsafe fn draw_tab_sensor(
     draw_text(
         rt,
         res,
-        &format!("{:.0} lux", cfg.max_lux),
+        &format!("{max_lux:.0} lux"),
         &res.fmt_overlay_val,
         &rect(gx + gw - 80.0, gy + gh + 2.0, gx + gw, gy + gh + 20.0),
         sec_brush,

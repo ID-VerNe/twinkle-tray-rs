@@ -13,10 +13,11 @@ pub mod scheduler;
 pub mod suncalc;
 
 pub use light_sensor::{
-    apply_monitor_brightness_from_lux, build_lux_preview_points, get_brightness_from_curve,
-    get_brightness_from_lux, get_brightness_from_lux_bounds, FakeLightSensor, LightSensorBackend,
-    LightSensorConfig, LightSensorController, LuxCurve, LuxCurvePoint, LuxSmoother,
-    MonitorSensorSettings, SensorError, SensorKind, WindowsAmbientLightSensor,
+    apply_monitor_brightness_from_lux, build_curve_preview_points, build_lux_preview_points,
+    evaluate_light_sensor_curve, get_brightness_from_curve, get_brightness_from_lux,
+    get_brightness_from_lux_bounds, FakeLightSensor, LightSensorBackend, LightSensorConfig,
+    LightSensorController, LuxCurve, LuxCurvePoint, LuxSmoother, MonitorSensorSettings,
+    SensorError, SensorKind, WindowsAmbientLightSensor,
 };
 #[cfg(windows)]
 pub use power::{
