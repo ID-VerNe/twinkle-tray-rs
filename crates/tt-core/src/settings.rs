@@ -145,6 +145,10 @@ impl Default for LightSensorConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -157,6 +161,8 @@ pub struct AppSettings {
     pub linked_levels: bool,
     pub check_time_at_startup: bool,
     pub check_time_at_startup_after_sleep: bool,
+    #[serde(default = "default_true")]
+    pub disable_on_lock_screen: bool,
     pub adjustment_time_speed: ScheduleTransitionSpeed,
     pub adjustment_time_animate: bool,
     pub wake_catchup_window_minutes: u32,
@@ -216,6 +222,7 @@ impl Default for AppSettings {
             linked_levels: false,
             check_time_at_startup: true,
             check_time_at_startup_after_sleep: false,
+            disable_on_lock_screen: true,
             adjustment_time_speed: ScheduleTransitionSpeed::Medium,
             adjustment_time_animate: false,
             wake_catchup_window_minutes: 120,
@@ -707,5 +714,23 @@ mod tests {
         assert!(reloaded.settings.intro_shown);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_on_lock_screen_defaults_true_for_legacy_json_and_roundtrips() {
+        assert!(AppSettings::default().disable_on_lock_screen);
+
+        let legacy = r#"{"theme":"dark","compact_panel":true}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("legacy json should parse");
+        assert!(parsed.disable_on_lock_screen);
+
+        let custom = AppSettings {
+            disable_on_lock_screen: false,
+            ..Default::default()
+        };
+        let serialized = serde_json::to_string(&custom).expect("serialize settings");
+        let roundtripped: AppSettings =
+            serde_json::from_str(&serialized).expect("deserialize settings");
+        assert!(!roundtripped.disable_on_lock_screen);
     }
 }

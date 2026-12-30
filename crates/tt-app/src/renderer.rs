@@ -560,7 +560,7 @@ pub struct PanelBanner {
     pub severity: BannerSeverity,
     pub message: String,
     pub show_retry: bool,
-    pub quarantined_monitor_id: Option<String>,
+    pub quarantined_monitor_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1101,7 +1101,7 @@ impl PanelLayout {
                 banner_retry_rect = Some(r);
                 bx = r.right + 6.0;
             }
-            if b.quarantined_monitor_id.is_some() {
+            if !b.quarantined_monitor_ids.is_empty() {
                 let r = rect(bx, btn_top, bx + 118.0, btn_bottom);
                 banner_reenable_rect = Some(r);
             }
@@ -3960,7 +3960,7 @@ impl PanelLayoutKey {
                 && monitors.iter().all(|m| is_monitor_locked(m, settings)),
             has_banner: banner.is_some(),
             banner_show_retry: banner.is_some_and(|b| b.show_retry),
-            banner_has_quarantine: banner.is_some_and(|b| b.quarantined_monitor_id.is_some()),
+            banner_has_quarantine: banner.is_some_and(|b| !b.quarantined_monitor_ids.is_empty()),
         }
     }
 }
@@ -10235,7 +10235,7 @@ mod tests {
             severity: BannerSeverity::Warning,
             message: "Test banner".to_string(),
             show_retry: false,
-            quarantined_monitor_id: None,
+            quarantined_monitor_ids: Vec::new(),
         };
         let _ = cache.get_or_compute(
             PANEL_WIDTH_DIP,
@@ -10566,7 +10566,7 @@ mod tests {
             severity: BannerSeverity::Warning,
             message: "DDC/CI quarantined".to_string(),
             show_retry: true,
-            quarantined_monitor_id: Some(monitors[0].id.clone()),
+            quarantined_monitor_ids: vec![monitors[0].id.clone()],
         };
 
         for compact in [false, true] {

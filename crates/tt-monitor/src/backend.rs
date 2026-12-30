@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tt_core::{
@@ -105,6 +107,8 @@ pub struct MockBackend {
     config: RwLock<WorkerConfig>,
     quarantined: RwLock<BTreeSet<String>>,
     state_cache: MonitorStateCache,
+    #[cfg(test)]
+    discovery_count: AtomicUsize,
 }
 
 impl MockBackend {
@@ -148,12 +152,27 @@ impl MockBackend {
             config: RwLock::new(WorkerConfig::default()),
             quarantined: RwLock::new(BTreeSet::new()),
             state_cache,
+            #[cfg(test)]
+            discovery_count: AtomicUsize::new(0),
         }
     }
 
     #[cfg(test)]
     pub fn cached_monitor_count(&self) -> usize {
         self.state_cache.len()
+    }
+
+    #[cfg(test)]
+    pub fn discovery_count(&self) -> usize {
+        self.discovery_count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn remove_monitor(&self, id: &str) {
+        self.monitors
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|m| m.id != id && m.key != id);
     }
 
     fn is_ddc_blocked(&self, mon: &MonitorInfo) -> bool {
@@ -251,28 +270,38 @@ impl MonitorBackend for MockBackend {
                 info.brightness_vcp_code = Some(override_code);
             }
             active_ids.insert(info.id.clone());
-            self.state_cache.upsert(
-                info.id.clone(),
-                StaticCapabilities {
-                    supports_contrast: info.supports_contrast,
-                    contrast_min: 0,
-                    contrast_max: 100,
-                    supports_volume: info.supports_volume,
-                    volume_max: info.volume_max,
-                    supports_mute: info.supports_mute,
-                    supports_power: info.supports_power,
-                    supports_input: info.supports_input,
-                    inputs: info.inputs.clone(),
-                },
-                LiveControlState {
-                    contrast: info.contrast,
-                    volume: info.volume,
-                    muted: info.muted,
-                    power_on: info.power_on,
-                    current_input: info.current_input,
-                    features: info.features.clone(),
-                },
-            );
+            let (cached_static, _) = self.state_cache.snapshot(&info.id);
+            let live_state = LiveControlState {
+                contrast: info.contrast,
+                volume: info.volume,
+                muted: info.muted,
+                power_on: info.power_on,
+                current_input: info.current_input,
+                features: info.features.clone(),
+            };
+            if cached_static.is_some() {
+                self.state_cache.update_live(&info.id, |live| {
+                    *live = live_state;
+                });
+            } else {
+                #[cfg(test)]
+                self.discovery_count.fetch_add(1, Ordering::SeqCst);
+                self.state_cache.upsert(
+                    info.id.clone(),
+                    StaticCapabilities {
+                        supports_contrast: info.supports_contrast,
+                        contrast_min: 0,
+                        contrast_max: 100,
+                        supports_volume: info.supports_volume,
+                        volume_max: info.volume_max,
+                        supports_mute: info.supports_mute,
+                        supports_power: info.supports_power,
+                        supports_input: info.supports_input,
+                        inputs: info.inputs.clone(),
+                    },
+                    live_state,
+                );
+            }
             out.push(info);
         }
         self.state_cache.prune_inactive(&active_ids);
@@ -280,7 +309,6 @@ impl MonitorBackend for MockBackend {
     }
 
     fn refresh_all(&self) -> Vec<MonitorInfo> {
-        self.state_cache.clear();
         self.enumerate(true)
     }
 
@@ -752,10 +780,69 @@ impl<H> HandleCache<H> {
         res
     }
 
+    /// Seeds or replaces the cached handle for `id` using only its per-monitor slot lock.
+    /// Any previously cached handle is dropped outside both the outer map lock and slot lock.
+    pub fn insert(&self, id: &str, handle: H) {
+        let slot = self.slot_for(id);
+        let prev = {
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            guard.replace(handle)
+        };
+        drop(prev);
+    }
+
+    /// Evicts any cached handle for `id`, dropping the handle outside the outer map lock.
+    pub fn remove(&self, id: &str) {
+        let slot = {
+            let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(id)
+        };
+        if let Some(slot) = slot {
+            let prev = {
+                let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                guard.take()
+            };
+            drop(prev);
+        }
+    }
+
+    /// Evicts all handles whose monitor IDs are not present in `active_ids`,
+    /// dropping removed handles outside the outer map lock.
+    pub fn prune_inactive(&self, active_ids: &BTreeSet<String>) {
+        let removed_slots: Vec<Arc<Mutex<Option<H>>>> = {
+            let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            let inactive: Vec<String> = map
+                .keys()
+                .filter(|id| !active_ids.contains(*id))
+                .cloned()
+                .collect();
+            inactive
+                .into_iter()
+                .filter_map(|id| map.remove(&id))
+                .collect()
+        };
+        for slot in removed_slots {
+            let prev = {
+                let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                guard.take()
+            };
+            drop(prev);
+        }
+    }
+
     /// Evicts all cached handles (called when display topology is re-enumerated).
     pub fn clear(&self) {
-        let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-        map.clear();
+        let removed_slots: Vec<Arc<Mutex<Option<H>>>> = {
+            let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            map.drain().map(|(_, slot)| slot).collect()
+        };
+        for slot in removed_slots {
+            let prev = {
+                let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                guard.take()
+            };
+            drop(prev);
+        }
     }
 
     #[cfg(test)]
@@ -833,6 +920,22 @@ pub fn input_code_label(code: u16) -> String {
         0x1B => "USB-C".to_string(),
         _ => format!("Input 0x{code:02X}"),
     }
+}
+
+/// Returns a standard MCCS input list when a monitor omits `60(...)` from its
+/// capabilities string but responds to VCP `0x60` (`VCP_INPUT_SOURCE`).
+/// Includes `current` when non-zero and not already listed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn fallback_input_sources(current: u16) -> Vec<InputSource> {
+    const COMMON_INPUTS: [u16; 7] = [0x0F, 0x10, 0x11, 0x12, 0x1B, 0x03, 0x01];
+    let mut inputs: Vec<InputSource> = COMMON_INPUTS
+        .iter()
+        .map(|&code| InputSource::new(code, input_code_label(code)))
+        .collect();
+    if current != 0 && !COMMON_INPUTS.contains(&current) {
+        inputs.push(InputSource::new(current, input_code_label(current)));
+    }
+    inputs
 }
 
 /// Parsed representation of a DDC/CI capabilities string's `vcp(...)` block.

@@ -44,8 +44,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::backend::{
-    parse_capabilities, parse_device_path, BackendError, HandleCache, LiveControlState,
-    MonitorBackend, MonitorStateCache, ParsedCapabilities, StaticCapabilities,
+    fallback_input_sources, parse_capabilities, parse_device_path, BackendError, HandleCache,
+    LiveControlState, MonitorBackend, MonitorStateCache, ParsedCapabilities, StaticCapabilities,
 };
 use crate::wmi::WmiBrightnessSession;
 
@@ -197,6 +197,7 @@ impl WindowsBackend {
     where
         F: FnMut(HANDLE) -> Result<T, BackendError>,
     {
+        let _guard = self.sentinel.guard(&target.info.id, op);
         self.handle_cache.with_handle(
             &target.info.id,
             || {
@@ -205,7 +206,6 @@ impl WindowsBackend {
                     .get(&target.gdi_name)
                     .copied()
                     .ok_or_else(|| BackendError::not_found(&target.info.id))?;
-                let _guard = self.sentinel.guard(&target.info.id, op);
                 get_physical_monitors(hmonitor)
             },
             |phys| {
@@ -268,12 +268,7 @@ impl WindowsBackend {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
 
-        // Release stale DXVA2 handles and WMI instance path on display re-enumeration.
-        self.handle_cache.clear();
-        if mode == ProbeMode::RefreshLive {
-            // Full refresh clears cached static capabilities so hardware changes are re-probed.
-            self.state_cache.clear();
-        }
+        // Invalidate cached WMI instance path on display re-enumeration.
         if let Ok(mut wmi) = self.wmi_session.lock() {
             if let Some(session) = wmi.as_mut() {
                 session.invalidate_instance_path();
@@ -425,59 +420,63 @@ impl WindowsBackend {
         }
 
         // Probe external DDC/CI displays concurrently (1 scoped thread per active external display).
-        let probe_results: Vec<(usize, Option<DdcProbeResult>)> = if pending_probes.len() <= 1 {
-            pending_probes
-                .into_iter()
-                .map(|job| {
-                    let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
-                    let res = probe_ddc_monitor(
-                        &self.sentinel,
-                        &job.monitor_id,
-                        hmon,
-                        mode,
-                        job.vcp_override,
-                        job.cached_static.as_ref(),
-                        job.cached_live.as_ref(),
-                    );
-                    (job.index, res)
-                })
-                .collect()
-        } else {
-            let sentinel = &self.sentinel;
-            std::thread::scope(|s| {
-                let handles: Vec<_> = pending_probes
+        let probe_results: Vec<(usize, Option<(DdcProbeResult, PhysicalMonitorsGuard)>)> =
+            if pending_probes.len() <= 1 {
+                pending_probes
                     .into_iter()
                     .map(|job| {
-                        s.spawn(move || {
-                            let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
-                            let res = probe_ddc_monitor(
-                                sentinel,
-                                &job.monitor_id,
-                                hmon,
-                                mode,
-                                job.vcp_override,
-                                job.cached_static.as_ref(),
-                                job.cached_live.as_ref(),
-                            );
-                            (job.index, res)
-                        })
+                        let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
+                        let res = probe_ddc_monitor(
+                            &self.sentinel,
+                            &job.monitor_id,
+                            hmon,
+                            mode,
+                            job.vcp_override,
+                            job.cached_static.as_ref(),
+                            job.cached_live.as_ref(),
+                        );
+                        (job.index, res)
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or((usize::MAX, None)))
                     .collect()
-            })
-        };
+            } else {
+                let sentinel = &self.sentinel;
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = pending_probes
+                        .into_iter()
+                        .map(|job| {
+                            s.spawn(move || {
+                                let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
+                                let res = probe_ddc_monitor(
+                                    sentinel,
+                                    &job.monitor_id,
+                                    hmon,
+                                    mode,
+                                    job.vcp_override,
+                                    job.cached_static.as_ref(),
+                                    job.cached_live.as_ref(),
+                                );
+                                (job.index, res)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or((usize::MAX, None)))
+                        .collect()
+                })
+            };
 
-        // Merge parallel probe results back in exact DisplayConfig path order.
+        // Merge parallel probe results back in exact DisplayConfig path order and seed handle cache.
+        let mut probed_ddc_ids = BTreeSet::new();
         for (idx, probe) in probe_results {
             let Some(target) = targets.get_mut(idx) else {
                 continue;
             };
             let is_hdr = target.info.is_hdr;
             let is_internal = target.info.is_internal;
-            if let Some(ddc) = probe {
+            if let Some((ddc, phys)) = probe {
+                self.handle_cache.insert(&target.info.id, phys);
+                probed_ddc_ids.insert(target.info.id.clone());
                 ddc.apply_to(&mut target.info);
                 if ddc.update_cache {
                     self.state_cache.upsert(
@@ -505,6 +504,7 @@ impl WindowsBackend {
             target.info.clamp_percentages();
             active_ids.insert(target.info.id.clone());
         }
+        self.handle_cache.prune_inactive(&probed_ddc_ids);
         self.state_cache.prune_inactive(&active_ids);
 
         let result: Vec<MonitorInfo> = targets.iter().map(|t| t.info.clone()).collect();
@@ -531,12 +531,15 @@ impl MonitorBackend for WindowsBackend {
         {
             let targets = self.targets.read().unwrap_or_else(|p| p.into_inner());
             for t in targets.iter() {
-                if prev.is_ddc_disabled(&t.info.id, &t.info.key)
-                    != config.is_ddc_disabled(&t.info.id, &t.info.key)
+                let ddc_disabled_now = config.is_ddc_disabled(&t.info.id, &t.info.key);
+                if prev.is_ddc_disabled(&t.info.id, &t.info.key) != ddc_disabled_now
                     || prev.vcp_override(&t.info.id, &t.info.key)
                         != config.vcp_override(&t.info.id, &t.info.key)
                 {
                     self.state_cache.invalidate(&t.info.id);
+                    if ddc_disabled_now {
+                        self.handle_cache.remove(&t.info.id);
+                    }
                 }
             }
             for key in prev
@@ -548,6 +551,9 @@ impl MonitorBackend for WindowsBackend {
             {
                 self.state_cache.invalidate(key);
             }
+            for key in &config.disabled_ddc_displays {
+                self.handle_cache.remove(key);
+            }
         }
         *self.config.write().unwrap_or_else(|p| p.into_inner()) = config;
     }
@@ -558,6 +564,7 @@ impl MonitorBackend for WindowsBackend {
             .unwrap_or_else(|p| p.into_inner())
             .insert(monitor_id.to_string());
         self.state_cache.invalidate(monitor_id);
+        self.handle_cache.remove(monitor_id);
     }
 
     fn clear_quarantine(&self, monitor_id: &str) -> bool {
@@ -977,7 +984,7 @@ fn probe_ddc_monitor(
     vcp_override: Option<u8>,
     cached_static: Option<&StaticCapabilities>,
     cached_live: Option<&LiveControlState>,
-) -> Option<DdcProbeResult> {
+) -> Option<(DdcProbeResult, PhysicalMonitorsGuard)> {
     let _guard = sentinel.guard(monitor_id, "probe_ddc");
     let phys = get_physical_monitors(hmonitor).ok()?;
     let handle = phys.monitors.first()?.hPhysicalMonitor;
@@ -1036,17 +1043,20 @@ fn probe_ddc_monitor(
                 for (k, v) in brightness_features {
                     live.features.insert(k, v);
                 }
-                return Some(DdcProbeResult {
-                    brightness,
-                    raw,
-                    min,
-                    max,
-                    use_high_level,
-                    vcp_code,
-                    update_cache: false,
-                    static_caps: sc.clone(),
-                    live_state: live,
-                });
+                return Some((
+                    DdcProbeResult {
+                        brightness,
+                        raw,
+                        min,
+                        max,
+                        use_high_level,
+                        vcp_code,
+                        update_cache: false,
+                        static_caps: sc.clone(),
+                        live_state: live,
+                    },
+                    phys,
+                ));
             }
             ProbeMode::RefreshLive => {
                 // Full refresh: retain static capabilities (avoiding slow CapabilitiesReply)
@@ -1096,17 +1106,20 @@ fn probe_ddc_monitor(
                     }
                 }
 
-                return Some(DdcProbeResult {
-                    brightness,
-                    raw,
-                    min,
-                    max,
-                    use_high_level,
-                    vcp_code,
-                    update_cache: true,
-                    static_caps,
-                    live_state: live,
-                });
+                return Some((
+                    DdcProbeResult {
+                        brightness,
+                        raw,
+                        min,
+                        max,
+                        use_high_level,
+                        vcp_code,
+                        update_cache: true,
+                        static_caps,
+                        live_state: live,
+                    },
+                    phys,
+                ));
             }
         }
     }
@@ -1174,11 +1187,21 @@ fn probe_ddc_monitor(
             }
         }
 
-        // Input source (0x60) — uses inputs already extracted from capabilities string above.
-        if !parsed.input_sources.is_empty() && (!use_gating || parsed.supports(VCP_INPUT_SOURCE)) {
-            static_caps.inputs = parsed.input_sources;
-            static_caps.supports_input = true;
-            if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
+        // Input source (0x60) — prefer capabilities string inputs, falling back to direct
+        // VCP 0x60 probe with common MCCS input codes when capability replies omit `60(...)`.
+        if !use_gating || parsed.supports(VCP_INPUT_SOURCE) {
+            if !parsed.input_sources.is_empty() {
+                static_caps.inputs = parsed.input_sources;
+                static_caps.supports_input = true;
+                if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
+                    live_state.current_input = Some(cur as u16);
+                    live_state
+                        .features
+                        .insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
+                }
+            } else if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
+                static_caps.inputs = fallback_input_sources(cur as u16);
+                static_caps.supports_input = true;
                 live_state.current_input = Some(cur as u16);
                 live_state
                     .features
@@ -1187,17 +1210,20 @@ fn probe_ddc_monitor(
         }
     }
 
-    Some(DdcProbeResult {
-        brightness,
-        raw,
-        min,
-        max,
-        use_high_level,
-        vcp_code,
-        update_cache,
-        static_caps,
-        live_state,
-    })
+    Some((
+        DdcProbeResult {
+            brightness,
+            raw,
+            min,
+            max,
+            use_high_level,
+            vcp_code,
+            update_cache,
+            static_caps,
+            live_state,
+        },
+        phys,
+    ))
 }
 
 /// RAII wrapper ensuring `DestroyPhysicalMonitors` is always called.
