@@ -1,7 +1,6 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::slice;
 
+use tt_core::to_wide_null;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
@@ -18,10 +17,6 @@ use crate::PlatformError;
 pub const DEFAULT_MUTEX_NAME: &str = "Local\\TwinkleTrayRs.SingleInstance";
 /// Magic identifier placed in `COPYDATASTRUCT::dwData` for CLI forwarding.
 pub const COPYDATA_CLI_MAGIC: usize = 0x5454_434C; // "TTCL"
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
-}
 
 /// Named Win32 mutex guard ensuring only one primary instance runs per session.
 pub struct SingleInstanceGuard {

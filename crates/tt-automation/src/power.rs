@@ -77,10 +77,6 @@ impl IdleTracker {
         self.is_idle
     }
 
-    pub fn set_threshold_ms(&mut self, threshold_ms: u32) {
-        self.threshold_ms = threshold_ms;
-    }
-
     /// Update tracker with current system idle duration (ms) and return any state transition.
     pub fn update(&mut self, idle_duration_ms: u32) -> Option<IdleTransition> {
         let now_idle = self.threshold_ms > 0 && idle_duration_ms >= self.threshold_ms;
@@ -105,7 +101,7 @@ mod win32 {
         GetSystemPowerStatus, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
         HPOWERNOTIFY, POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS,
     };
-    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::WindowsAndMessaging::{
         DEVICE_NOTIFY_WINDOW_HANDLE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
@@ -202,7 +198,7 @@ mod win32 {
                 dwTime: 0,
             };
             if GetLastInputInfo(&mut info).as_bool() {
-                let now = GetTickCount();
+                let now = GetTickCount64() as u32;
                 Some(now.wrapping_sub(info.dwTime))
             } else {
                 None

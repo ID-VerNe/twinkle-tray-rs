@@ -4,11 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tt_core::{
     apply_linked_delta, apply_linked_delta_with_settings, apply_set_all, average_tray_brightness,
     clamp_percent, clamp_software_brightness, decode_json_line, encode_json_line,
-    format_tray_tooltip, get_calibrated_value, get_feature_maximum, get_feature_raw_range,
-    get_volume_maximum, is_vcp_code_allowed, lerp_step, load_settings, percent_to_raw,
-    percent_to_sdr_nits, raw_to_percent, raw_to_percent_range, remap_from_hardware,
-    remap_to_hardware, resolve_calibration_points, resolve_remap, save_settings, scale_feature,
-    scale_volume, sdr_nits_to_percent, set_monitor_remap, split_extended_minimum, unscale_feature,
+    format_tray_tooltip, get_calibrated_value, get_volume_maximum, is_vcp_code_allowed, lerp_step,
+    load_settings, percent_to_raw, percent_to_sdr_nits, raw_to_percent, raw_to_percent_range,
+    remap_from_hardware, remap_to_hardware, resolve_calibration_points, resolve_remap,
+    save_settings, scale_volume, sdr_nits_to_percent, set_monitor_remap, split_extended_minimum,
     unscale_volume, uses_gamma_slider, AdjustmentTimeRule, AppSettings, BackdropMode,
     DdcQuarantine, DdcSentinel, Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType,
     OverlayStyle, Request, Response, RotatingLogger, StoragePaths, ThemeMode,
@@ -313,20 +312,7 @@ fn brightness_scaling_matches_twinkle_tray_cases() {
 }
 
 #[test]
-fn feature_and_volume_scaling() {
-    assert_eq!(get_feature_maximum(0), 100);
-    assert_eq!(get_feature_maximum(50), 50);
-
-    // min rounds up, max rounds down
-    assert_eq!(get_feature_raw_range(50, 1.0, 99.0), (1, 49));
-    // invalid range falls back to [0, 100]
-    assert_eq!(get_feature_raw_range(50, 80.0, 20.0), (0, 50));
-
-    assert_eq!(scale_feature(0.0, 50, 10.0, 90.0), 5);
-    assert_eq!(scale_feature(50.0, 50, 10.0, 90.0), 25);
-    assert_eq!(scale_feature(100.0, 50, 10.0, 90.0), 45);
-    assert!((unscale_feature(25.0, 50, 10.0, 90.0) - 50.0).abs() < 1e-6);
-
+fn volume_scaling() {
     // Volume 0xFFFF workaround when current reading <= 100
     assert_eq!(get_volume_maximum(42, 0xFFFF, None), 100);
     assert_eq!(get_volume_maximum(500, 0xFFFF, None), 0xFFFF);

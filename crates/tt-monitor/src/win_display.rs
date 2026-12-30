@@ -9,8 +9,8 @@ use std::sync::{Mutex, RwLock};
 use tt_core::{
     clamp_percent, clamp_software_brightness, default_logger, default_quarantine_path,
     default_sentinel_path, get_volume_maximum, percent_to_raw, percent_to_sdr_nits,
-    raw_to_percent_range, scale_volume, unscale_volume, DdcQuarantine, DdcSentinel, MonitorInfo,
-    MonitorType, WorkerConfig,
+    raw_to_percent_range, scale_volume, to_wide_null, unscale_volume, DdcQuarantine, DdcSentinel,
+    MonitorInfo, MonitorType, WorkerConfig,
 };
 
 use windows::core::PCWSTR;
@@ -108,6 +108,15 @@ struct MonitorTarget {
     use_lcd_ioctl: bool,
     use_wmi_com: bool,
     path: DISPLAYCONFIG_PATH_INFO,
+}
+
+/// Descriptor for shared DDC/CI VCP setter execution on [`WindowsBackend`].
+struct VcpWriteSpec {
+    op: &'static str,
+    vcp_code: u8,
+    unsupported_feature: &'static str,
+    error_op: &'static str,
+    high_level_write: Option<fn(HANDLE, u32) -> bool>,
 }
 
 /// Real Windows monitor control backend.
@@ -208,6 +217,48 @@ impl WindowsBackend {
                 f(handle)
             },
         )
+    }
+
+    fn execute_vcp_write<T>(
+        &self,
+        id: &str,
+        spec: VcpWriteSpec,
+        is_supported: impl FnOnce(&MonitorInfo) -> bool,
+        prepare: impl FnOnce(&MonitorTarget) -> (u32, u32, T),
+        update_live: impl FnOnce(&mut LiveControlState, &T),
+        update_info: impl FnOnce(&mut MonitorInfo, &T),
+    ) -> Result<T, BackendError> {
+        let target = self.find_target_clone(id)?;
+        self.ensure_ddc_allowed(&target)?;
+        if !is_supported(&target.info) {
+            return Err(BackendError::unsupported(format!(
+                "monitor {} does not support {}",
+                target.info.name, spec.unsupported_feature
+            )));
+        }
+
+        let (raw, max, result) = prepare(&target);
+        self.with_physical_handle(&target, spec.op, |handle| {
+            let hl_ok = spec.high_level_write.is_some_and(|f| f(handle, raw));
+            if hl_ok || unsafe { SetVCPFeature(handle, spec.vcp_code, raw) != 0 } {
+                Ok(())
+            } else {
+                Err(BackendError::io(format!(
+                    "DDC/CI {} failed for {}",
+                    spec.error_op, target.info.name
+                )))
+            }
+        })?;
+
+        self.state_cache.update_live(&target.info.id, |live| {
+            live.features.insert(spec.vcp_code, (raw, max));
+            update_live(live, &result);
+        });
+        self.update_target(id, |t| {
+            t.info.features.insert(spec.vcp_code, (raw, max));
+            update_info(&mut t.info, &result);
+        });
+        Ok(result)
     }
 
     fn enumerate_with_mode(&self, mode: ProbeMode) -> Vec<MonitorInfo> {
@@ -427,24 +478,7 @@ impl WindowsBackend {
             let is_hdr = target.info.is_hdr;
             let is_internal = target.info.is_internal;
             if let Some(ddc) = probe {
-                target.info.brightness = ddc.brightness;
-                target.info.brightness_raw = ddc.raw;
-                target.info.brightness_min = ddc.min;
-                target.info.brightness_max = ddc.max;
-                target.info.brightness_vcp_code = ddc.vcp_code;
-                target.info.supports_contrast = ddc.static_caps.supports_contrast;
-                target.info.contrast = ddc.live_state.contrast;
-                target.info.supports_volume = ddc.static_caps.supports_volume;
-                target.info.volume = ddc.live_state.volume;
-                target.info.volume_max = ddc.static_caps.volume_max;
-                target.info.supports_mute = ddc.static_caps.supports_mute;
-                target.info.muted = ddc.live_state.muted;
-                target.info.supports_power = ddc.static_caps.supports_power;
-                target.info.power_on = ddc.live_state.power_on;
-                target.info.supports_input = ddc.static_caps.supports_input;
-                target.info.current_input = ddc.live_state.current_input;
-                target.info.inputs = ddc.static_caps.inputs.clone();
-                target.info.features = ddc.live_state.features.clone();
+                ddc.apply_to(&mut target.info);
                 if ddc.update_cache {
                     self.state_cache.upsert(
                         target.info.id.clone(),
@@ -615,184 +649,131 @@ impl MonitorBackend for WindowsBackend {
 
     fn set_contrast(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
-        let target = self.find_target_clone(id)?;
-        self.ensure_ddc_allowed(&target)?;
-        if !target.info.supports_contrast {
-            return Err(BackendError::unsupported(format!(
-                "monitor {} does not support contrast control",
-                target.info.name
-            )));
-        }
-
-        let (contrast_min, contrast_max) = self.state_cache.contrast_bounds(&target.info.id);
-        let raw = percent_to_raw(clamped, contrast_min, contrast_max);
-        self.with_physical_handle(&target, "set_contrast", |handle| {
-            let hl_ok = unsafe { SetMonitorContrast(handle, raw) != 0 };
-            if hl_ok || unsafe { SetVCPFeature(handle, VCP_CONTRAST, raw) != 0 } {
-                Ok(())
-            } else {
-                Err(BackendError::io(format!(
-                    "DDC/CI SetContrast failed for {}",
-                    target.info.name
-                )))
-            }
-        })?;
-
-        self.state_cache.update_live(&target.info.id, |live| {
-            live.contrast = clamped;
-            live.features.insert(VCP_CONTRAST, (raw, contrast_max));
-        });
-        self.update_target(id, |t| {
-            t.info.contrast = clamped;
-            t.info.features.insert(VCP_CONTRAST, (raw, contrast_max));
-        });
-        Ok((clamped, raw, contrast_max))
+        self.execute_vcp_write(
+            id,
+            VcpWriteSpec {
+                op: "set_contrast",
+                vcp_code: VCP_CONTRAST,
+                unsupported_feature: "contrast control",
+                error_op: "SetContrast",
+                high_level_write: Some(|handle, raw| unsafe {
+                    SetMonitorContrast(handle, raw) != 0
+                }),
+            },
+            |info| info.supports_contrast,
+            |target| {
+                let (contrast_min, contrast_max) =
+                    self.state_cache.contrast_bounds(&target.info.id);
+                let raw = percent_to_raw(clamped, contrast_min, contrast_max);
+                (raw, contrast_max, (clamped, raw, contrast_max))
+            },
+            |live, &(clamped, _, _)| live.contrast = clamped,
+            |info, &(clamped, _, _)| info.contrast = clamped,
+        )
     }
 
     fn set_volume(&self, id: &str, value: u8) -> Result<(u8, u32, u32), BackendError> {
         let clamped = clamp_percent(i32::from(value));
-        let target = self.find_target_clone(id)?;
-        self.ensure_ddc_allowed(&target)?;
-        if !target.info.supports_volume {
-            return Err(BackendError::unsupported(format!(
-                "monitor {} does not support volume control",
-                target.info.name
-            )));
-        }
-        let vol_max =
-            get_volume_maximum(u32::from(target.info.volume), target.info.volume_max, None);
-        let raw = scale_volume(
-            f64::from(clamped),
-            u32::from(target.info.volume),
-            vol_max,
-            None,
-            0.0,
-            100.0,
-        );
-        self.with_physical_handle(&target, "set_volume", |handle| {
-            let ok = unsafe { SetVCPFeature(handle, VCP_VOLUME, raw) != 0 };
-            if ok {
-                Ok(())
-            } else {
-                Err(BackendError::io(format!(
-                    "DDC/CI SetVolume failed for {}",
-                    target.info.name
-                )))
-            }
-        })?;
-
-        self.state_cache.update_volume_max(&target.info.id, vol_max);
-        self.state_cache.update_live(&target.info.id, |live| {
-            live.volume = clamped;
-            live.features.insert(VCP_VOLUME, (raw, vol_max));
-        });
-        self.update_target(id, |t| {
-            t.info.volume = clamped;
-            t.info.volume_max = vol_max;
-            t.info.features.insert(VCP_VOLUME, (raw, vol_max));
-        });
+        let (target_id, clamped, raw, vol_max) = self.execute_vcp_write(
+            id,
+            VcpWriteSpec {
+                op: "set_volume",
+                vcp_code: VCP_VOLUME,
+                unsupported_feature: "volume control",
+                error_op: "SetVolume",
+                high_level_write: None,
+            },
+            |info| info.supports_volume,
+            |target| {
+                let vol_max =
+                    get_volume_maximum(u32::from(target.info.volume), target.info.volume_max, None);
+                let raw = scale_volume(
+                    f64::from(clamped),
+                    u32::from(target.info.volume),
+                    vol_max,
+                    None,
+                    0.0,
+                    100.0,
+                );
+                (
+                    raw,
+                    vol_max,
+                    (target.info.id.clone(), clamped, raw, vol_max),
+                )
+            },
+            |live, &(_, clamped, _, _)| live.volume = clamped,
+            |info, &(_, clamped, _, vol_max)| {
+                info.volume = clamped;
+                info.volume_max = vol_max;
+            },
+        )?;
+        self.state_cache.update_volume_max(&target_id, vol_max);
         Ok((clamped, raw, vol_max))
     }
 
     fn set_mute(&self, id: &str, muted: bool) -> Result<u32, BackendError> {
-        let target = self.find_target_clone(id)?;
-        self.ensure_ddc_allowed(&target)?;
-        if !target.info.supports_mute {
-            return Err(BackendError::unsupported(format!(
-                "monitor {} does not support mute control",
-                target.info.name
-            )));
-        }
-        let raw = if muted { 1 } else { 2 };
-        self.with_physical_handle(&target, "set_mute", |handle| {
-            let ok = unsafe { SetVCPFeature(handle, VCP_MUTE, raw) != 0 };
-            if ok {
-                Ok(())
-            } else {
-                Err(BackendError::io(format!(
-                    "DDC/CI SetMute failed for {}",
-                    target.info.name
-                )))
-            }
-        })?;
-        self.state_cache.update_live(&target.info.id, |live| {
-            live.muted = muted;
-            live.features.insert(VCP_MUTE, (raw, 2));
-        });
-        self.update_target(id, |t| {
-            t.info.muted = muted;
-            t.info.features.insert(VCP_MUTE, (raw, 2));
-        });
-        Ok(raw)
+        self.execute_vcp_write(
+            id,
+            VcpWriteSpec {
+                op: "set_mute",
+                vcp_code: VCP_MUTE,
+                unsupported_feature: "mute control",
+                error_op: "SetMute",
+                high_level_write: None,
+            },
+            |info| info.supports_mute,
+            |_| {
+                let raw = if muted { 1 } else { 2 };
+                (raw, 2, raw)
+            },
+            |live, _| live.muted = muted,
+            |info, _| info.muted = muted,
+        )
     }
 
     fn set_input(&self, id: &str, code: u16) -> Result<u32, BackendError> {
-        let target = self.find_target_clone(id)?;
-        self.ensure_ddc_allowed(&target)?;
-        if !target.info.supports_input {
-            return Err(BackendError::unsupported(format!(
-                "monitor {} does not support input switching",
-                target.info.name
-            )));
-        }
-        let raw = u32::from(code);
-        self.with_physical_handle(&target, "set_input", |handle| {
-            let ok = unsafe { SetVCPFeature(handle, VCP_INPUT_SOURCE, raw) != 0 };
-            if ok {
-                Ok(())
-            } else {
-                Err(BackendError::io(format!(
-                    "DDC/CI SetInput failed for {}",
-                    target.info.name
-                )))
-            }
-        })?;
-        self.state_cache.update_live(&target.info.id, |live| {
-            live.current_input = Some(code);
-            live.features.insert(VCP_INPUT_SOURCE, (raw, 0xFF));
-        });
-        self.update_target(id, |t| {
-            t.info.current_input = Some(code);
-            t.info.features.insert(VCP_INPUT_SOURCE, (raw, 0xFF));
-        });
-        Ok(raw)
+        self.execute_vcp_write(
+            id,
+            VcpWriteSpec {
+                op: "set_input",
+                vcp_code: VCP_INPUT_SOURCE,
+                unsupported_feature: "input switching",
+                error_op: "SetInput",
+                high_level_write: None,
+            },
+            |info| info.supports_input,
+            |_| {
+                let raw = u32::from(code);
+                (raw, 0xFF, raw)
+            },
+            |live, _| live.current_input = Some(code),
+            |info, _| info.current_input = Some(code),
+        )
     }
 
     fn set_power(&self, id: &str, on: bool) -> Result<u32, BackendError> {
-        let target = self.find_target_clone(id)?;
-        self.ensure_ddc_allowed(&target)?;
-        if !target.info.supports_power {
-            return Err(BackendError::unsupported(format!(
-                "monitor {} does not support power control",
-                target.info.name
-            )));
-        }
-        let power_off_val = self
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .effective_power_off_value();
-        let raw = if on { 1 } else { power_off_val };
-        self.with_physical_handle(&target, "set_power", |handle| {
-            let ok = unsafe { SetVCPFeature(handle, VCP_POWER_MODE, raw) != 0 };
-            if ok {
-                Ok(())
-            } else {
-                Err(BackendError::io(format!(
-                    "DDC/CI SetPower failed for {}",
-                    target.info.name
-                )))
-            }
-        })?;
-        self.state_cache.update_live(&target.info.id, |live| {
-            live.power_on = on;
-            live.features.insert(VCP_POWER_MODE, (raw, 5));
-        });
-        self.update_target(id, |t| {
-            t.info.power_on = on;
-            t.info.features.insert(VCP_POWER_MODE, (raw, 5));
-        });
-        Ok(raw)
+        self.execute_vcp_write(
+            id,
+            VcpWriteSpec {
+                op: "set_power",
+                vcp_code: VCP_POWER_MODE,
+                unsupported_feature: "power control",
+                error_op: "SetPower",
+                high_level_write: None,
+            },
+            |info| info.supports_power,
+            |_| {
+                let power_off_val = self
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .effective_power_off_value();
+                let raw = if on { 1 } else { power_off_val };
+                (raw, 5, raw)
+            },
+            |live, _| live.power_on = on,
+            |info, _| info.power_on = on,
+        )
     }
 
     fn set_sdr_white_level(&self, id: &str, percent: u8) -> Result<(u8, u32), BackendError> {
@@ -919,6 +900,29 @@ struct DdcProbeResult {
     update_cache: bool,
     static_caps: StaticCapabilities,
     live_state: LiveControlState,
+}
+
+impl DdcProbeResult {
+    fn apply_to(&self, info: &mut MonitorInfo) {
+        info.brightness = self.brightness;
+        info.brightness_raw = self.raw;
+        info.brightness_min = self.min;
+        info.brightness_max = self.max;
+        info.brightness_vcp_code = self.vcp_code;
+        info.supports_contrast = self.static_caps.supports_contrast;
+        info.contrast = self.live_state.contrast;
+        info.supports_volume = self.static_caps.supports_volume;
+        info.volume = self.live_state.volume;
+        info.volume_max = self.static_caps.volume_max;
+        info.supports_mute = self.static_caps.supports_mute;
+        info.muted = self.live_state.muted;
+        info.supports_power = self.static_caps.supports_power;
+        info.power_on = self.live_state.power_on;
+        info.supports_input = self.static_caps.supports_input;
+        info.current_input = self.live_state.current_input;
+        info.inputs = self.static_caps.inputs.clone();
+        info.features = self.live_state.features.clone();
+    }
 }
 
 fn read_vcp(handle: HANDLE, code: u8) -> Option<(u32, u32)> {
@@ -1416,8 +1420,8 @@ fn apply_gamma_ramp(gdi_name: &str, percent: u8) -> Result<(), BackendError> {
             "missing GDI device name for gamma ramp",
         ));
     }
-    let driver: Vec<u16> = "DISPLAY\0".encode_utf16().collect();
-    let device: Vec<u16> = gdi_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let driver = to_wide_null("DISPLAY");
+    let device = to_wide_null(gdi_name);
     let hdc = unsafe {
         CreateDCW(
             PCWSTR(driver.as_ptr()),
@@ -1475,13 +1479,10 @@ fn enumerate_hmonitors() -> HashMap<String, HMONITOR> {
 }
 
 fn open_lcd_handle() -> Option<HANDLE> {
-    let mut path: Vec<u16> = r"\\.\LCD"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let path = to_wide_null(r"\\.\LCD");
     let handle = unsafe {
         CreateFileW(
-            PCWSTR(path.as_mut_ptr()),
+            PCWSTR(path.as_ptr()),
             FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,

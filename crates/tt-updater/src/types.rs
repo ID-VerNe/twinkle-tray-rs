@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tt_core::storage::{StoragePaths, TransactionalFileSaver};
+use tt_core::storage::TransactionalFileSaver;
 
 /// Default GitHub Releases manifest feed URL.
 pub const DEFAULT_FEED_URL: &str =
@@ -70,21 +70,9 @@ impl UpdateState {
         TransactionalFileSaver::read_object::<Self>(path).unwrap_or_default()
     }
 
-    /// Loads updater state from [`StoragePaths::update_state_file`].
-    pub fn load_default() -> Self {
-        Self::load(&StoragePaths::default_paths().update_state_file())
-    }
-
     /// Atomically persists updater state to `path` via [`TransactionalFileSaver`].
     pub fn save(&self, path: &Path) -> Result<(), UpdateError> {
         TransactionalFileSaver::write_object(path, self).map_err(|e| UpdateError::Io(e.to_string()))
-    }
-
-    /// Atomically persists updater state to [`StoragePaths::update_state_file`].
-    pub fn save_default(&self) -> Result<(), UpdateError> {
-        let paths = StoragePaths::default_paths();
-        let _ = paths.ensure_dirs();
-        self.save(&paths.update_state_file())
     }
 }
 
