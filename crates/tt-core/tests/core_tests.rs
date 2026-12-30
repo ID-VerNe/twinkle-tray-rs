@@ -2,16 +2,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tt_core::{
-    apply_linked_delta, apply_linked_delta_with_settings, apply_set_all, average_tray_brightness,
-    clamp_percent, clamp_software_brightness, decode_json_line, encode_json_line,
-    format_tray_tooltip, get_calibrated_value, get_volume_maximum, is_vcp_code_allowed, lerp_step,
-    load_settings, percent_to_raw, percent_to_sdr_nits, raw_to_percent, raw_to_percent_range,
-    remap_from_hardware, remap_to_hardware, resolve_calibration_points, resolve_remap,
-    save_settings, scale_volume, sdr_nits_to_percent, set_monitor_remap, split_extended_minimum,
-    unscale_volume, uses_gamma_slider, AdjustmentTimeRule, AppSettings, BackdropMode,
-    DdcQuarantine, DdcSentinel, Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType,
-    OverlayStyle, Request, Response, RotatingLogger, StoragePaths, ThemeMode,
-    TransactionalFileSaver, WorkerConfig, WorkerMessage, DEFAULT_ALLOWED_VCP_CODES,
+    apply_linked_delta, apply_linked_delta_with_anchor, apply_linked_delta_with_settings,
+    apply_set_all, average_tray_brightness, clamp_percent, clamp_software_brightness,
+    decode_json_line, effective_level, encode_json_line, format_tray_tooltip, get_calibrated_value,
+    get_volume_maximum, is_vcp_code_allowed, lerp_step, load_settings, percent_to_raw,
+    percent_to_sdr_nits, raw_to_percent, raw_to_percent_range, remap_from_hardware,
+    remap_to_hardware, resolve_calibration_points, resolve_remap, save_settings, scale_volume,
+    sdr_nits_to_percent, set_monitor_remap, split_extended_minimum, unscale_volume,
+    uses_gamma_slider, AdjustmentTimeRule, AppSettings, BackdropMode, DdcQuarantine, DdcSentinel,
+    Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType, OverlayStyle, Request, Response,
+    RotatingLogger, StoragePaths, ThemeMode, TransactionalFileSaver, WorkerConfig, WorkerMessage,
+    DEFAULT_ALLOWED_VCP_CODES,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -1069,4 +1070,84 @@ fn load_settings_checked_first_run_corrupt_backup_collisions_and_write_errors() 
     assert!(save_settings(&dir_target, &AppSettings::default()).is_err());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn effective_level_and_anchored_linked_deltas() {
+    let mut m1 = MonitorInfo::mock_monitors()[0].clone();
+    m1.id = "mon1".into();
+    m1.key = "k1".into();
+    m1.brightness = 30;
+    m1.is_hdr = false;
+    m1.disabled = false;
+
+    let mut m2 = MonitorInfo::mock_monitors()[1].clone();
+    m2.id = "mon2".into();
+    m2.key = "k2".into();
+    m2.brightness = 70;
+    m2.is_hdr = true;
+    m2.sdr_white_level_nits = Some(percent_to_sdr_nits(50));
+    m2.disabled = false;
+
+    let mut m3 = m1.clone();
+    m3.id = "mon3".into();
+    m3.key = "k3".into();
+    m3.brightness = 90;
+    m3.disabled = true;
+
+    let mut m4 = m1.clone();
+    m4.id = "mon4".into();
+    m4.key = "k4".into();
+    m4.brightness = 80;
+    m4.disabled = false;
+
+    let mut settings = AppSettings::default();
+    settings.hidden_displays.push("k4".into());
+
+    // Without sdr_as_main_slider, effective_level uses monitor.brightness.
+    assert_eq!(effective_level(&m1, &settings), 30);
+    assert_eq!(effective_level(&m2, &settings), 70);
+
+    // Dragging secondary monitor m2 (+10) with linked=true anchors to m2 (70 -> 80), not m1 (30).
+    let monitors = vec![m1.clone(), m2.clone(), m3.clone(), m4.clone()];
+    let anchored = apply_linked_delta_with_anchor(&monitors, &settings, 10, true, Some("mon2"));
+    assert_eq!(
+        anchored,
+        vec![("mon1".to_string(), 80), ("mon2".to_string(), 80)]
+    );
+
+    // With sdr_as_main_slider enabled for m2, effective_level uses sdr_white_level_nits (50%).
+    settings.sdr_as_main_slider.push("k2".into());
+    assert_eq!(effective_level(&m2, &settings), 50);
+    let anchored_sdr = apply_linked_delta_with_anchor(&monitors, &settings, 15, true, Some("mon2"));
+    assert_eq!(
+        anchored_sdr,
+        vec![("mon1".to_string(), 65), ("mon2".to_string(), 65)]
+    );
+
+    // When sdr_white_level_nits is None on an HDR sdr_as_main_slider monitor, fall back to brightness.
+    let mut m2_no_nits = m2.clone();
+    m2_no_nits.sdr_white_level_nits = None;
+    assert_eq!(effective_level(&m2_no_nits, &settings), 70);
+
+    // When anchor is hidden or disabled, fall back safely to visible[0] (m1 = 30).
+    let hidden_anchor =
+        apply_linked_delta_with_anchor(&monitors, &settings, 10, true, Some("mon4"));
+    assert_eq!(
+        hidden_anchor,
+        vec![("mon1".to_string(), 40), ("mon2".to_string(), 40)]
+    );
+    let disabled_anchor =
+        apply_linked_delta_with_anchor(&monitors, &settings, 10, true, Some("mon3"));
+    assert_eq!(
+        disabled_anchor,
+        vec![("mon1".to_string(), 40), ("mon2".to_string(), 40)]
+    );
+
+    // Unlinked multi-monitor deltas preserve per-monitor offsets and use effective_level.
+    let unlinked = apply_linked_delta_with_settings(&monitors, &settings, -10, false);
+    assert_eq!(
+        unlinked,
+        vec![("mon1".to_string(), 20), ("mon2".to_string(), 40)]
+    );
 }

@@ -17,11 +17,11 @@ use tt_automation::scheduler::{
 };
 use tt_automation::suncalc::{date_to_unix_ms, unix_ms_to_date};
 use tt_core::{
-    apply_linked_delta_with_settings, average_tray_brightness, default_logger,
-    default_settings_path, format_tray_tooltip, format_utc_timestamp, get_calibrated_value,
-    is_vcp_code_allowed, load_settings_checked, remap_from_hardware, remap_to_hardware,
-    resolve_calibration_points, resolve_remap, save_settings, set_monitor_remap,
-    sort_monitors_by_display_order, split_extended_minimum,
+    apply_linked_delta_with_anchor, apply_linked_delta_with_settings, average_tray_brightness,
+    default_logger, default_settings_path, effective_level, format_tray_tooltip,
+    format_utc_timestamp, get_calibrated_value, is_vcp_code_allowed, load_settings_checked,
+    remap_from_hardware, remap_to_hardware, resolve_calibration_points, resolve_remap,
+    save_settings, set_monitor_remap, sort_monitors_by_display_order, split_extended_minimum,
     update_display_order_preserving_disconnected, AdjustmentTimeRule, AppSettings,
     AutomationPriority, BackdropMode, DdcQuarantine, DdcSentinel, HotkeyBinding, MonitorInfo,
     OverlayStyle, ScheduleTransitionSpeed, SettingsWriter, StoragePaths, ThemeMode, WorkerConfig,
@@ -66,7 +66,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, MOD_ALT,
     MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
@@ -78,9 +80,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     IsDialogMessageW, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PeekMessageW,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, SendMessageW,
-    SendNotifyMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SendMessageW, SendNotifyMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, BS_DEFPUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
     GWLP_USERDATA, HTCLIENT, HWND_BROADCAST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_ALPHA,
     MINMAXINFO, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOZORDER,
@@ -239,6 +241,75 @@ const TIMER_OVERLAY_HIDE: usize = 1;
 const TIMER_MEMORY_REFRESH: usize = 2;
 const TIMER_AUTOMATION: usize = 3;
 const TIMER_TRANSITION: usize = 4;
+const TIMER_TRAY_FLUSH: usize = 5;
+const TRAY_UPDATE_MIN_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayRateAction {
+    SendNow,
+    ScheduleTimer(u32),
+    Defer,
+}
+
+#[derive(Debug, Default)]
+struct TrayRateLimiter {
+    last_sent: Option<Instant>,
+    timer_armed: bool,
+}
+
+impl TrayRateLimiter {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn request(&mut self, now: Instant, immediate: bool) -> TrayRateAction {
+        if immediate {
+            self.last_sent = Some(now);
+            self.timer_armed = false;
+            return TrayRateAction::SendNow;
+        }
+        match self.last_sent {
+            None => {
+                self.last_sent = Some(now);
+                self.timer_armed = false;
+                TrayRateAction::SendNow
+            }
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev);
+                if elapsed >= TRAY_UPDATE_MIN_INTERVAL {
+                    self.last_sent = Some(now);
+                    self.timer_armed = false;
+                    TrayRateAction::SendNow
+                } else if self.timer_armed {
+                    TrayRateAction::Defer
+                } else {
+                    self.timer_armed = true;
+                    let remaining = TRAY_UPDATE_MIN_INTERVAL
+                        .saturating_sub(elapsed)
+                        .as_millis()
+                        .clamp(1, u32::MAX as u128) as u32;
+                    TrayRateAction::ScheduleTimer(remaining)
+                }
+            }
+        }
+    }
+
+    fn on_timer_fired(&mut self, now: Instant) -> bool {
+        if !self.timer_armed {
+            return false;
+        }
+        self.timer_armed = false;
+        self.last_sent = Some(now);
+        true
+    }
+}
+
+fn compute_overlay_position(work: RECT, w: i32, h: i32, gap: i32) -> (i32, i32) {
+    let max_x = (work.right - w).max(work.left);
+    let x = (work.left + ((work.right - work.left) - w) / 2).clamp(work.left, max_x);
+    let y = (work.bottom - h - gap).max(work.top + gap);
+    (x, y)
+}
 const WAKE_CATCHUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const HOTKEY_UP_ID: i32 = 1;
@@ -371,6 +442,8 @@ struct AppState {
     language_dropdown_open: bool,
 
     tray: Option<TrayIcon>,
+    tray_limiter: TrayRateLimiter,
+    taskbar_created_msg: u32,
     ipc: Option<IpcClient>,
     ipc_reaper: Option<IpcReaper>,
     settings_writer: Option<SettingsWriter>,
@@ -691,14 +764,51 @@ impl AppState {
         }
     }
 
-    fn update_tray_tooltip(&mut self) {
+    fn send_tray_update_now(&mut self) {
         let vis = self.panel_visible_monitors();
         if let Some(tray) = self.tray.as_mut() {
             let tip = format_tray_tooltip(&vis, &self.settings, false);
-            tray.update_tooltip(&tip);
             let avg = average_tray_brightness(&vis, &self.settings);
-            tray.update_style_and_percent(&self.settings.tray_icon_style, avg);
+            let dark_taskbar = taskbar_uses_dark_theme();
+            tray.update(&tip, &self.settings.tray_icon_style, avg, dark_taskbar);
         }
+    }
+
+    fn request_tray_update(&mut self, immediate: bool) {
+        let was_armed = self.tray_limiter.timer_armed;
+        match self.tray_limiter.request(Instant::now(), immediate) {
+            TrayRateAction::SendNow => {
+                if was_armed && !self.panel_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = KillTimer(self.panel_hwnd, TIMER_TRAY_FLUSH);
+                    }
+                }
+                self.send_tray_update_now();
+            }
+            TrayRateAction::ScheduleTimer(delay_ms) => {
+                if !self.panel_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = SetTimer(self.panel_hwnd, TIMER_TRAY_FLUSH, delay_ms, None);
+                    }
+                }
+            }
+            TrayRateAction::Defer => {}
+        }
+    }
+
+    fn flush_tray_update_on_timer(&mut self) {
+        if !self.panel_hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.panel_hwnd, TIMER_TRAY_FLUSH);
+            }
+        }
+        if self.tray_limiter.on_timer_fired(Instant::now()) {
+            self.send_tray_update_now();
+        }
+    }
+
+    fn update_tray_tooltip(&mut self) {
+        self.request_tray_update(true);
     }
 
     fn dispatch_brightness_route(&mut self, index: usize, ui_percent: u8, send_ipc: bool) -> bool {
@@ -996,13 +1106,23 @@ impl AppState {
     }
 
     fn render_overlay(&mut self) {
-        if self.monitors.is_empty() || !unsafe { IsWindowVisible(self.overlay_hwnd).as_bool() } {
+        if !unsafe { IsWindowVisible(self.overlay_hwnd).as_bool() } {
+            return;
+        }
+        let visible = self.panel_visible_monitors();
+        if visible.is_empty() {
+            unsafe {
+                let _ = KillTimer(self.overlay_hwnd, TIMER_OVERLAY_HIDE);
+                let _ = ShowWindow(self.overlay_hwnd, SW_HIDE);
+            }
+            self.overlay_rt.clear();
             return;
         }
         self.ensure_render_resources();
         let dpi = window_dpi(self.overlay_hwnd);
         let classic = self.settings.overlay_style == OverlayStyle::Classic;
-        let (width, height) = overlay_dimensions(self.monitors.len(), classic);
+        let text_scale = self.text_scale;
+        let (width, height) = overlay_dimensions(visible.len(), classic, text_scale);
         let hw = self.settings.hardware_rendering;
         let Some(res) = self.res.as_ref() else {
             return;
@@ -1020,11 +1140,12 @@ impl AppState {
                         res,
                         brushes,
                         &self.palette,
-                        &self.monitors,
+                        &visible,
                         width,
                         height,
                         classic,
                         self.is_rtl,
+                        text_scale,
                     );
                 },
             );
@@ -1220,19 +1341,28 @@ impl AppState {
     }
 
     fn compute_overlay_rect(&self) -> Option<(HWND, i32, i32, i32, i32, u32)> {
-        if self.monitors.is_empty() {
+        let visible = self.panel_visible_monitors();
+        if visible.is_empty() {
             return None;
         }
-        let dpi = window_dpi(self.overlay_hwnd);
-        let scale = dpi / 96.0;
         let classic = self.settings.overlay_style == OverlayStyle::Classic;
-        let (width_dip, height_dip) = overlay_dimensions(self.monitors.len(), classic);
-        let w = (width_dip * scale).round() as i32;
-        let h = (height_dip * scale).round() as i32;
+        let (width_dip, height_dip) = overlay_dimensions(visible.len(), classic, self.text_scale);
         unsafe {
             let mut cursor = POINT::default();
             let _ = GetCursorPos(&mut cursor);
             let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let dpi = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x > 0
+            {
+                dpi_x as f32
+            } else {
+                window_dpi(self.overlay_hwnd)
+            };
+            let scale = dpi / 96.0;
+            let w = (width_dip * scale).round() as i32;
+            let h = (height_dip * scale).round() as i32;
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -1240,9 +1370,7 @@ impl AppState {
             let _ = GetMonitorInfoW(hmon, &mut mi);
             let work = mi.rcWork;
             let gap = (20.0 * scale).round() as i32;
-            let max_x = (work.right - w).max(work.left);
-            let x = (work.left + ((work.right - work.left) - w) / 2).clamp(work.left, max_x);
-            let y = work.bottom - h - gap;
+            let (x, y) = compute_overlay_position(work, w, h, gap);
             let timeout = self
                 .settings
                 .overlay_timeout_ms
@@ -1450,6 +1578,7 @@ impl AppState {
                         if current.is_some() {
                             m.current_input = current;
                         }
+                        self.panel_layout_cache.invalidate();
                         need_panel_repaint = true;
                         need_resize = true;
                     }
@@ -1624,13 +1753,19 @@ impl AppState {
         if resolve_brightness_route(current, &self.settings, clamped) == BrightnessRoute::Blocked {
             return;
         }
-        let delta = clamped as i32 - current.brightness as i32;
+        let delta = clamped as i32 - effective_level(current, &self.settings) as i32;
         if delta == 0 && !force_send {
             return;
         }
 
         let updates = if self.settings.linked_levels {
-            apply_linked_delta_with_settings(&self.monitors, &self.settings, delta, true)
+            apply_linked_delta_with_anchor(
+                &self.monitors,
+                &self.settings,
+                delta,
+                true,
+                Some(&current.id),
+            )
         } else {
             vec![(current.id.clone(), clamped)]
         };
@@ -1649,7 +1784,7 @@ impl AppState {
         }
 
         if should_send {
-            self.update_tray_tooltip();
+            self.request_tray_update(force_send);
         }
         self.render_panel();
     }
@@ -1930,14 +2065,14 @@ impl AppState {
     }
 
     fn sync_overlay_a11y(&mut self) -> Option<A11yQueuedEvents> {
+        let visible = self.panel_visible_monitors();
         let dpi = window_dpi(self.overlay_hwnd);
         let classic = self.settings.overlay_style == OverlayStyle::Classic;
-        let (width, height) = overlay_dimensions(self.monitors.len(), classic);
-        let monitors = &self.monitors;
+        let (width, height) = overlay_dimensions(visible.len(), classic, self.text_scale);
         let settings = &self.settings;
         self.a11y_overlay.as_mut().and_then(|adapter| {
             adapter.update_if_active(|| {
-                build_overlay_tree_update(monitors, settings, width, height, dpi)
+                build_overlay_tree_update(&visible, settings, width, height, dpi)
             })
         })
     }
@@ -2466,7 +2601,7 @@ impl AppState {
         if !changed {
             return Vec::new();
         }
-        self.update_tray_tooltip();
+        self.request_tray_update(false);
         let mut acts = vec![DeferredAction::ShowOverlay, DeferredAction::RenderPanel];
         if cancelled {
             acts.push(DeferredAction::SyncTransitionTimer);
@@ -2475,7 +2610,12 @@ impl AppState {
     }
 
     fn handle_delta_with_step(&mut self, step: i32) -> Vec<DeferredAction> {
-        let updates = apply_linked_delta_with_settings(&self.monitors, &self.settings, step, true);
+        let updates = apply_linked_delta_with_settings(
+            &self.monitors,
+            &self.settings,
+            step,
+            self.settings.linked_levels,
+        );
         if updates.is_empty() {
             return Vec::new();
         }
@@ -2513,9 +2653,39 @@ impl AppState {
         let Some(idx) = self.find_monitor_index_by_target(target) else {
             return Vec::new();
         };
-        let step = self.settings.hotkey_percent.clamp(1, 50) as f64 * sign as f64;
-        let current = self.monitors[idx].brightness as f64;
-        let next = apply_offset(current, step);
+        let step_i32 = self.settings.hotkey_percent.clamp(1, 50) as i32 * sign;
+        let current = effective_level(&self.monitors[idx], &self.settings) as f64;
+        let next = apply_offset(current, step_i32 as f64);
+
+        if self.settings.linked_levels {
+            if self.settings.hotkeys_break_linked_levels {
+                let acts = self.apply_immediate_brightness_updates(std::iter::once((idx, next)));
+                if !acts.is_empty() {
+                    self.settings.linked_levels = false;
+                    self.save_settings();
+                }
+                return acts;
+            }
+            let anchor_id = self.monitors[idx].id.clone();
+            let updates = apply_linked_delta_with_anchor(
+                &self.monitors,
+                &self.settings,
+                step_i32,
+                true,
+                Some(&anchor_id),
+            );
+            let targets: Vec<(usize, u8)> = updates
+                .into_iter()
+                .filter_map(|(id, val)| {
+                    self.monitors
+                        .iter()
+                        .position(|m| m.id == id)
+                        .map(|i| (i, val))
+                })
+                .collect();
+            return self.apply_immediate_brightness_updates(targets);
+        }
+
         self.apply_immediate_brightness_updates(std::iter::once((idx, next)))
     }
 
@@ -2525,16 +2695,35 @@ impl AppState {
         target_monitor: Option<&str>,
     ) -> Vec<DeferredAction> {
         let target_val = level.min(100);
-        let targets: Vec<(usize, u8)> = match target_monitor {
-            Some(key) => self
-                .find_monitor_index_by_target(key)
-                .into_iter()
-                .map(|idx| (idx, target_val))
-                .collect(),
-            None => (0..self.monitors.len())
-                .map(|idx| (idx, target_val))
-                .collect(),
-        };
+        if let Some(key) = target_monitor {
+            let Some(idx) = self.find_monitor_index_by_target(key) else {
+                return Vec::new();
+            };
+            if self.settings.linked_levels {
+                if self.settings.hotkeys_break_linked_levels {
+                    let acts =
+                        self.apply_immediate_brightness_updates(std::iter::once((idx, target_val)));
+                    if !acts.is_empty() {
+                        self.settings.linked_levels = false;
+                        self.save_settings();
+                    }
+                    return acts;
+                }
+                let targets: Vec<(usize, u8)> = self
+                    .panel_visible_indices()
+                    .into_iter()
+                    .map(|i| (i, target_val))
+                    .collect();
+                if targets.is_empty() {
+                    return Vec::new();
+                }
+                return self.apply_immediate_brightness_updates(targets);
+            }
+            return self.apply_immediate_brightness_updates(std::iter::once((idx, target_val)));
+        }
+        let targets: Vec<(usize, u8)> = (0..self.monitors.len())
+            .map(|idx| (idx, target_val))
+            .collect();
         if targets.is_empty() {
             return Vec::new();
         }
@@ -2777,8 +2966,11 @@ impl AppState {
         if completed_any {
             actions.push(DeferredAction::SyncTransitionTimer);
         }
+        let all_done = self.active_transitions.is_empty();
+        if changed || (completed_any && all_done) {
+            self.request_tray_update(all_done);
+        }
         if changed {
-            self.update_tray_tooltip();
             actions.push(DeferredAction::RenderPanel);
         }
         actions
@@ -3406,6 +3598,10 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         vcp_auto_label: pick("TT_VCP_AUTO", "Auto"),
         sun_fixed_label: pick("TT_SUN_FIXED", "Fixed"),
         hotkey_step_label: pick("TT_HOTKEY_STEP", "Hotkey step"),
+        hotkeys_break_linked_label: pick(
+            "SETTINGS_HOTKEYS_BREAK_TITLE",
+            "Hotkeys break linked levels",
+        ),
         overlay_timeout_label: pick("TT_OVERLAY_TIMEOUT", "Overlay"),
         taskbar_pos_label: pick("TT_TASKBAR_POS", "Taskbar"),
         lat_label: pick("TT_LAT", "Lat"),
@@ -3699,6 +3895,15 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     .ok()
                     .and_then(|s| s.compute_overlay_rect());
                 let Some((hwnd, x, y, w, h, timeout)) = params else {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        if unsafe { IsWindowVisible(s.overlay_hwnd).as_bool() } {
+                            unsafe {
+                                let _ = KillTimer(s.overlay_hwnd, TIMER_OVERLAY_HIDE);
+                                let _ = ShowWindow(s.overlay_hwnd, SW_HIDE);
+                            }
+                            s.overlay_rt.clear();
+                        }
+                    }
                     continue;
                 };
                 unsafe {
@@ -4136,6 +4341,8 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             panel_max_height_dip: None,
             language_dropdown_open: false,
             tray: None,
+            tray_limiter: TrayRateLimiter::new(),
+            taskbar_created_msg: 0,
             ipc: None,
             ipc_reaper: None,
             settings_writer: None,
@@ -4351,7 +4558,13 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 post_app_message(panel_hwnd_raw, WM_APP_LIGHT_SENSOR);
             }))));
             s.ipc_reaper = Some(start_ipc_reaper());
-            s.tray = Some(TrayIcon::new(panel_hwnd, taskbar_uses_dark_theme()));
+            s.taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let initial_tip = s.panel_strings.title.to_string();
+            s.tray = Some(TrayIcon::new(
+                panel_hwnd,
+                taskbar_uses_dark_theme(),
+                &initial_tip,
+            ));
             let initial_cfg = s.worker_config();
             s.ipc = Some(IpcClient::start(
                 panel_hwnd,
@@ -5079,6 +5292,10 @@ unsafe extern "system" fn panel_wnd_proc(
                         .map(|mut s| s.step_active_transitions())
                         .unwrap_or_default();
                     execute_actions(state, acts);
+                } else if wparam.0 == TIMER_TRAY_FLUSH {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.flush_tray_update_on_timer();
+                    }
                 }
                 LRESULT(0)
             }
@@ -5227,7 +5444,24 @@ unsafe extern "system" fn panel_wnd_proc(
                 }
                 LRESULT(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                let is_taskbar_created = msg != 0
+                    && state.try_borrow().ok().is_some_and(|s| {
+                        s.taskbar_created_msg != 0 && msg == s.taskbar_created_msg
+                    });
+                if is_taskbar_created {
+                    TASKBAR_RECT_CACHE.refresh();
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        if let Some(tray) = s.tray.as_mut() {
+                            tray.readd();
+                            tray.update_theme(taskbar_uses_dark_theme());
+                        }
+                        s.update_tray_tooltip();
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         },
     )
 }
@@ -5245,6 +5479,33 @@ unsafe extern "system" fn overlay_wnd_proc(
         wparam,
         lparam,
         |hwnd, msg, wparam, lparam, state| match msg {
+            WM_DPICHANGED => {
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    s.overlay_rt.clear();
+                }
+                if IsWindowVisible(hwnd).as_bool() {
+                    let params = state
+                        .try_borrow()
+                        .ok()
+                        .and_then(|s| s.compute_overlay_rect());
+                    if let Some((ov_hwnd, x, y, w, h, _timeout)) = params {
+                        let _ = SetWindowPos(ov_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                        let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
+                            resize_rt(&mut s.overlay_rt, ov_hwnd);
+                            s.render_overlay();
+                            s.sync_overlay_a11y()
+                        } else {
+                            None
+                        };
+                        if let Some(ev) = a11y_ev {
+                            ev.raise();
+                        }
+                    } else {
+                        execute_actions(state, vec![DeferredAction::HideOverlay]);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_GETOBJECT => {
                 let result = state.try_borrow_mut().ok().and_then(|mut s| {
                     let notify = s.panel_hwnd.0 as isize;
@@ -6076,12 +6337,14 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         SettingsHit::MonitorToggleHdrSdr(i) => {
             if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
                 AppState::toggle_in_vec(&mut s.settings.sdr_as_main_slider, &key);
+                s.panel_layout_cache.invalidate();
                 changed = true;
             }
         }
         SettingsHit::MonitorToggleGamma(i) => {
             if let Some(key) = s.monitors.get(i).map(|m| m.key.clone()) {
                 AppState::toggle_in_vec(&mut s.settings.gamma_as_main_slider, &key);
+                s.panel_layout_cache.invalidate();
                 changed = true;
             }
         }
@@ -6273,6 +6536,7 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
                     &s.settings.display_order,
                     &s.monitors,
                 );
+                s.panel_layout_cache.invalidate();
                 acts.push(DeferredAction::ResizePanelIfVisible);
                 changed = true;
             }
@@ -6284,6 +6548,7 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
                     &s.settings.display_order,
                     &s.monitors,
                 );
+                s.panel_layout_cache.invalidate();
                 acts.push(DeferredAction::ResizePanelIfVisible);
                 changed = true;
             }
@@ -6494,6 +6759,10 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         }
         SettingsHit::HotkeyStepPlus => {
             s.settings.hotkey_percent = (s.settings.hotkey_percent + 1).min(25);
+            changed = true;
+        }
+        SettingsHit::ToggleHotkeysBreakLinked => {
+            s.settings.hotkeys_break_linked_levels = !s.settings.hotkeys_break_linked_levels;
             changed = true;
         }
         SettingsHit::HotkeyAdd => {
@@ -7515,5 +7784,102 @@ mod tests {
         assert!(!s.empty_open_settings_label.is_empty());
         assert!(!s.troubleshooting_link_label.is_empty());
         assert!(!s.about_show_intro_label.is_empty());
+        assert!(!s.hotkeys_break_linked_label.is_empty());
+    }
+
+    #[test]
+    fn compute_overlay_position_centers_horizontally_and_clamps_to_work_top() {
+        let work = RECT {
+            left: 100,
+            top: 40,
+            right: 1100,
+            bottom: 840,
+        };
+        // Normal placement near bottom of work area.
+        let (x, y) = compute_overlay_position(work, 216, 108, 20);
+        assert_eq!(x, 100 + (1000 - 216) / 2);
+        assert_eq!(y, 840 - 108 - 20);
+
+        // Tall overlay exceeding work area height clamps cleanly to work.top + gap.
+        let (_x2, y2) = compute_overlay_position(work, 216, 900, 20);
+        assert_eq!(y2, work.top + 20);
+    }
+
+    #[test]
+    fn overlay_visibility_filtering_excludes_hidden_and_closed_lid_internal() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        assert!(monitors.len() >= 2);
+        monitors[0].is_internal = true;
+        monitors[1].is_internal = false;
+
+        let mut settings = AppSettings {
+            hide_closed_lid: true,
+            ..Default::default()
+        };
+        if monitors.len() >= 3 {
+            settings.hidden_displays.push(monitors[2].key.clone());
+        }
+
+        let vis_indices = filter_visible_monitor_indices(&monitors, &settings, true);
+        let vis: Vec<MonitorInfo> = vis_indices
+            .into_iter()
+            .filter_map(|i| monitors.get(i).cloned())
+            .collect();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].id, monitors[1].id);
+
+        let update = build_overlay_tree_update(&vis, &settings, 216.0, 52.0, 96.0);
+        let status_label = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id != OVERLAY_ROOT_ID)
+            .and_then(|(_, n)| n.label())
+            .unwrap_or("");
+        assert!(status_label.contains(&monitors[1].name));
+        assert!(!status_label.contains(&monitors[0].name));
+    }
+
+    #[test]
+    fn tray_rate_limiter_bounds_15ms_burst_and_flushes_final_state() {
+        let mut limiter = TrayRateLimiter::new();
+        let t0 = Instant::now();
+        let mut sent = 0usize;
+        let mut timers_scheduled = 0usize;
+
+        // Simulate a 1-second VeryFast transition burst (67 ticks at 15ms intervals).
+        for step in 0..67u64 {
+            let now = t0 + Duration::from_millis(step * 15);
+            match limiter.request(now, false) {
+                TrayRateAction::SendNow => sent += 1,
+                TrayRateAction::ScheduleTimer(ms) => {
+                    assert!(ms > 0 && ms <= 200);
+                    timers_scheduled += 1;
+                }
+                TrayRateAction::Defer => {}
+            }
+        }
+        assert!(
+            sent <= 5,
+            "1-second burst at 15ms must emit <= 5 immediate updates (got {sent})"
+        );
+        assert!(timers_scheduled >= 1);
+
+        // Final flush via one-shot timer expiration delivers the settled state.
+        let end = t0 + Duration::from_millis(1200);
+        assert!(limiter.on_timer_fired(end));
+        // Second timer fire with no pending update is a no-op.
+        assert!(!limiter.on_timer_fired(end + Duration::from_millis(10)));
+
+        // Immediate flush (e.g. slider release or transition completion) always sends immediately.
+        assert_eq!(
+            limiter.request(end + Duration::from_millis(20), false),
+            TrayRateAction::ScheduleTimer(180)
+        );
+        assert_eq!(
+            limiter.request(end + Duration::from_millis(35), true),
+            TrayRateAction::SendNow
+        );
+        // Timer armed flag was cleared by immediate flush.
+        assert!(!limiter.on_timer_fired(end + Duration::from_millis(200)));
     }
 }

@@ -250,7 +250,7 @@ unsafe fn render_overlay_inner(
     let settings = demo_settings(theme_override);
     let palette = build_palette(resolve_is_dark(settings.theme), read_windows_accent_color());
     let monitors = MonitorInfo::mock_monitors();
-    let (width, height) = overlay_dimensions(monitors.len(), classic);
+    let (width, height) = overlay_dimensions(monitors.len(), classic, 1.0);
 
     render_to_png(&res, output_path, width, height, |rt| {
         let mut brushes = BrushCache::new();
@@ -263,6 +263,7 @@ unsafe fn render_overlay_inner(
             width,
             height,
             classic,
+            1.0,
         );
     })
 }

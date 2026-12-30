@@ -1206,6 +1206,12 @@ fn describe_settings_hit(
             None,
             None,
         ),
+        SettingsHit::ToggleHotkeysBreakLinked => (
+            Role::Switch,
+            s.hotkeys_break_linked_label.to_string(),
+            Some(settings.hotkeys_break_linked_levels),
+            None,
+        ),
         SettingsHit::ToggleLightSensor => (
             Role::Switch,
             s.enable_sensor_label.to_string(),
