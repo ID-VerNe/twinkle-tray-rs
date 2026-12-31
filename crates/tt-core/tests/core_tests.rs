@@ -10,7 +10,7 @@ use tt_core::{
     remap_to_hardware, resolve_calibration_points, resolve_remap, save_settings, scale_volume,
     sdr_nits_to_percent, set_monitor_remap, split_extended_minimum, unscale_volume,
     uses_gamma_slider, AdjustmentTimeRule, AppSettings, BackdropMode, DdcQuarantine, DdcSentinel,
-    Event, HotkeyBinding, InputSource, MonitorInfo, MonitorType, OverlayStyle, Request, Response,
+    Event, HotkeyBinding, MonitorInfo, MonitorType, OverlayStyle, Request, Response,
     RotatingLogger, StoragePaths, ThemeMode, TransactionalFileSaver, WorkerConfig, WorkerMessage,
     DEFAULT_ALLOWED_VCP_CODES,
 };
@@ -100,14 +100,6 @@ fn protocol_json_lines_roundtrip() {
             value: 42,
             max: 100,
         },
-        Response::InputsDiscovered {
-            id: "DISPLAY\\TEST\\1".to_string(),
-            inputs: vec![
-                InputSource::new(0x11, "HDMI 1"),
-                InputSource::new(0x0F, "DP"),
-            ],
-            current: Some(0x0F),
-        },
         Response::Error {
             code: "ddc_failed".to_string(),
             message: "timeout".to_string(),
@@ -138,13 +130,9 @@ fn protocol_json_lines_roundtrip() {
         }
     );
 
-    let events = vec![
-        Event::DisplayChanged,
-        Event::MonitorUpdated(Box::new(monitors[0].clone())),
-        Event::WorkerWarning {
-            message: "fallback".to_string(),
-        },
-    ];
+    let events = vec![Event::WorkerWarning {
+        message: "fallback".to_string(),
+    }];
     for ev in events {
         let line = encode_json_line(&ev).unwrap();
         let decoded: Event = decode_json_line(&line).unwrap();

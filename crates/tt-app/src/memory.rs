@@ -72,11 +72,13 @@ unsafe fn query_handle(handle: windows::Win32::Foundation::HANDLE) -> Option<Mem
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..Default::default()
     };
-    let ok = K32GetProcessMemoryInfo(
-        handle,
-        (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-        counters.cb,
-    );
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            handle,
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            counters.cb,
+        )
+    };
     if ok.as_bool() {
         const MB: f32 = 1024.0 * 1024.0;
         Some(MemoryStats {

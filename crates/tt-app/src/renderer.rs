@@ -1955,69 +1955,69 @@ impl PanelLayout {
         if !hit_rect(self.viewport, x, y) {
             return PanelHit::None;
         }
-        if let Some(r) = self.banner_retry_rect {
-            if hit_rect(r, x, y) {
-                return PanelHit::BannerRetry;
-            }
+        if let Some(r) = self.banner_retry_rect
+            && hit_rect(r, x, y)
+        {
+            return PanelHit::BannerRetry;
         }
-        if let Some(r) = self.banner_reenable_rect {
-            if hit_rect(r, x, y) {
-                return PanelHit::BannerReenableDdc;
-            }
+        if let Some(r) = self.banner_reenable_rect
+            && hit_rect(r, x, y)
+        {
+            return PanelHit::BannerReenableDdc;
         }
-        if let Some(r) = self.banner_dismiss_rect {
-            if hit_rect(r, x, y) {
-                return PanelHit::BannerDismiss;
-            }
+        if let Some(r) = self.banner_dismiss_rect
+            && hit_rect(r, x, y)
+        {
+            return PanelHit::BannerDismiss;
         }
-        if let Some(r) = self.empty_settings_rect {
-            if hit_rect(r, x, y) {
-                return PanelHit::EmptyOpenSettings;
-            }
+        if let Some(r) = self.empty_settings_rect
+            && hit_rect(r, x, y)
+        {
+            return PanelHit::EmptyOpenSettings;
         }
-        if let Some(r) = self.empty_retry_rect {
-            if hit_rect(r, x, y) {
-                return PanelHit::RetryButton;
-            }
+        if let Some(r) = self.empty_retry_rect
+            && hit_rect(r, x, y)
+        {
+            return PanelHit::RetryButton;
         }
-        if let Some(r) = self.empty_troubleshoot_rect {
-            if hit_rect(r, x, y) {
-                return PanelHit::TroubleshootingLink;
-            }
+        if let Some(r) = self.empty_troubleshoot_rect
+            && hit_rect(r, x, y)
+        {
+            return PanelHit::TroubleshootingLink;
         }
         for row in &self.rows {
-            if let Some(r) = row.features_toggle_rect {
-                if hit_rect(r, x, y) {
-                    return PanelHit::FeaturesToggle(row.monitor_id.clone());
-                }
+            if let Some(r) = row.features_toggle_rect
+                && hit_rect(r, x, y)
+            {
+                return PanelHit::FeaturesToggle(row.monitor_id.clone());
             }
-            if let Some(r) = row.power_btn_rect {
-                if hit_rect(r, x, y) {
-                    return PanelHit::PowerButton(row.monitor_id.clone());
-                }
+            if let Some(r) = row.power_btn_rect
+                && hit_rect(r, x, y)
+            {
+                return PanelHit::PowerButton(row.monitor_id.clone());
             }
             if hit_rect(row.brightness_slider.hit, x, y) {
                 return PanelHit::BrightnessSlider(row.monitor_id.clone());
             }
-            if let Some(cs) = row.contrast_slider {
-                if hit_rect(cs.hit, x, y) {
-                    return PanelHit::ContrastSlider(row.monitor_id.clone());
-                }
+            if let Some(cs) = row.contrast_slider
+                && hit_rect(cs.hit, x, y)
+            {
+                return PanelHit::ContrastSlider(row.monitor_id.clone());
             }
-            if let Some(mb) = row.mute_btn_rect {
-                if hit_rect(mb, x, y) {
-                    return PanelHit::MuteToggle(row.monitor_id.clone());
-                }
+            if let Some(mb) = row.mute_btn_rect
+                && hit_rect(mb, x, y)
+            {
+                return PanelHit::MuteToggle(row.monitor_id.clone());
             }
-            if let Some(vs) = row.volume_slider {
-                if hit_rect(vs.hit, x, y) {
-                    return PanelHit::VolumeSlider(row.monitor_id.clone());
-                }
+            if let Some(vs) = row.volume_slider
+                && hit_rect(vs.hit, x, y)
+            {
+                return PanelHit::VolumeSlider(row.monitor_id.clone());
             }
-            if let Some(ss) = row.sdr_slider {
-                if hit_rect(ss.hit, x, y) {
-                    return PanelHit::SdrSlider(row.monitor_id.clone());
-                }
+            if let Some(ss) = row.sdr_slider
+                && hit_rect(ss.hit, x, y)
+            {
+                return PanelHit::SdrSlider(row.monitor_id.clone());
             }
             for pill in &row.input_pills {
                 if hit_rect(pill.rect, x, y) {
@@ -4546,31 +4546,31 @@ impl SettingsLayout {
                 if hit_rect(self.open_settings_btn, x, y) {
                     return SettingsHit::OpenSettingsFile;
                 }
-                if let Some(confirm_r) = self.reset_confirm_btn {
-                    if hit_rect(confirm_r, x, y) {
-                        return SettingsHit::ConfirmResetSettings;
-                    }
+                if let Some(confirm_r) = self.reset_confirm_btn
+                    && hit_rect(confirm_r, x, y)
+                {
+                    return SettingsHit::ConfirmResetSettings;
                 }
-                if let Some(cancel_r) = self.reset_cancel_btn {
-                    if hit_rect(cancel_r, x, y) {
-                        return SettingsHit::CancelResetSettings;
-                    }
+                if let Some(cancel_r) = self.reset_cancel_btn
+                    && hit_rect(cancel_r, x, y)
+                {
+                    return SettingsHit::CancelResetSettings;
                 }
                 if self.reset_confirm_btn.is_none() && hit_rect(self.reset_settings_btn, x, y) {
                     return SettingsHit::ResetSettings;
                 }
-                if let Some(report_r) = self.generate_report_btn {
-                    if hit_rect(report_r, x, y) {
-                        return SettingsHit::GenerateReport;
-                    }
+                if let Some(report_r) = self.generate_report_btn
+                    && hit_rect(report_r, x, y)
+                {
+                    return SettingsHit::GenerateReport;
                 }
                 if !hit_rect(self.viewport, x, y) {
                     return SettingsHit::None;
                 }
-                if let Some(r) = self.warning_dismiss_btn {
-                    if hit_rect(r, x, y) {
-                        return SettingsHit::DismissSettingsWarning;
-                    }
+                if let Some(r) = self.warning_dismiss_btn
+                    && hit_rect(r, x, y)
+                {
+                    return SettingsHit::DismissSettingsWarning;
                 }
                 if hit_rect(self.language_btn, x, y) {
                     return SettingsHit::LanguageSelector;
@@ -4678,15 +4678,15 @@ impl SettingsLayout {
                 if hit_rect(self.toggle_sort_by_layout, x, y) {
                     return SettingsHit::ToggleSortByWindowsLayout;
                 }
-                if let Some(r) = self.monitors_retry_rect {
-                    if hit_rect(r, x, y) {
-                        return SettingsHit::MonitorsRetry;
-                    }
+                if let Some(r) = self.monitors_retry_rect
+                    && hit_rect(r, x, y)
+                {
+                    return SettingsHit::MonitorsRetry;
                 }
-                if let Some(r) = self.monitors_troubleshoot_rect {
-                    if hit_rect(r, x, y) {
-                        return SettingsHit::MonitorsTroubleshootingLink;
-                    }
+                if let Some(r) = self.monitors_troubleshoot_rect
+                    && hit_rect(r, x, y)
+                {
+                    return SettingsHit::MonitorsTroubleshootingLink;
                 }
                 for (i, c) in self.monitor_cards.iter().enumerate() {
                     if hit_rect(c.drag_handle, x, y) {
@@ -5944,64 +5944,70 @@ unsafe fn build_unit_arc_geometry(
     sweep_deg: f32,
     segs: usize,
 ) -> windows::core::Result<ID2D1PathGeometry> {
-    let path = factory.CreatePathGeometry()?;
-    let sink = path.Open()?;
-    for i in 0..=segs {
-        let ang = (start_deg + sweep_deg * (i as f32 / segs as f32)).to_radians();
-        let pt = D2D_POINT_2F {
-            x: ang.cos(),
-            y: ang.sin(),
-        };
-        if i == 0 {
-            sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
-        } else {
-            sink.AddLine(pt);
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        for i in 0..=segs {
+            let ang = (start_deg + sweep_deg * (i as f32 / segs as f32)).to_radians();
+            let pt = D2D_POINT_2F {
+                x: ang.cos(),
+                y: ang.sin(),
+            };
+            if i == 0 {
+                sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
+            } else {
+                sink.AddLine(pt);
+            }
         }
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        Ok(path)
     }
-    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-    sink.Close()?;
-    Ok(path)
 }
 
 unsafe fn build_unit_contrast_half_geometry(
     factory: &ID2D1Factory,
 ) -> windows::core::Result<ID2D1PathGeometry> {
-    let path = factory.CreatePathGeometry()?;
-    let sink = path.Open()?;
-    let k = 0.552_284_8f32;
-    sink.BeginFigure(D2D_POINT_2F { x: 0.0, y: -1.0 }, D2D1_FIGURE_BEGIN_FILLED);
-    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-        point1: D2D_POINT_2F { x: k, y: -1.0 },
-        point2: D2D_POINT_2F { x: 1.0, y: -k },
-        point3: D2D_POINT_2F { x: 1.0, y: 0.0 },
-    });
-    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-        point1: D2D_POINT_2F { x: 1.0, y: k },
-        point2: D2D_POINT_2F { x: k, y: 1.0 },
-        point3: D2D_POINT_2F { x: 0.0, y: 1.0 },
-    });
-    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-    sink.Close()?;
-    Ok(path)
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        let k = 0.552_284_8f32;
+        sink.BeginFigure(D2D_POINT_2F { x: 0.0, y: -1.0 }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: k, y: -1.0 },
+            point2: D2D_POINT_2F { x: 1.0, y: -k },
+            point3: D2D_POINT_2F { x: 1.0, y: 0.0 },
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: 1.0, y: k },
+            point2: D2D_POINT_2F { x: k, y: 1.0 },
+            point3: D2D_POINT_2F { x: 0.0, y: 1.0 },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(path)
+    }
 }
 
 unsafe fn build_unit_volume_body_geometry(
     factory: &ID2D1Factory,
 ) -> windows::core::Result<ID2D1PathGeometry> {
-    let path = factory.CreatePathGeometry()?;
-    let sink = path.Open()?;
-    sink.BeginFigure(
-        D2D_POINT_2F { x: -0.78, y: -0.32 },
-        D2D1_FIGURE_BEGIN_FILLED,
-    );
-    sink.AddLine(D2D_POINT_2F { x: -0.38, y: -0.32 });
-    sink.AddLine(D2D_POINT_2F { x: 0.08, y: -0.72 });
-    sink.AddLine(D2D_POINT_2F { x: 0.08, y: 0.72 });
-    sink.AddLine(D2D_POINT_2F { x: -0.38, y: 0.32 });
-    sink.AddLine(D2D_POINT_2F { x: -0.78, y: 0.32 });
-    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-    sink.Close()?;
-    Ok(path)
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        sink.BeginFigure(
+            D2D_POINT_2F { x: -0.78, y: -0.32 },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        sink.AddLine(D2D_POINT_2F { x: -0.38, y: -0.32 });
+        sink.AddLine(D2D_POINT_2F { x: 0.08, y: -0.72 });
+        sink.AddLine(D2D_POINT_2F { x: 0.08, y: 0.72 });
+        sink.AddLine(D2D_POINT_2F { x: -0.38, y: 0.32 });
+        sink.AddLine(D2D_POINT_2F { x: -0.78, y: 0.32 });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(path)
+    }
 }
 
 struct TextFormatBundle {
@@ -6317,10 +6323,9 @@ fn monitor_display_name<'a>(m: &'a MonitorInfo, settings: &'a AppSettings) -> &'
         .custom_names
         .get(&m.key)
         .or_else(|| settings.custom_names.get(&m.id))
+        && !custom.trim().is_empty()
     {
-        if !custom.trim().is_empty() {
-            return custom.as_str();
-        }
+        return custom.as_str();
     }
     m.name.as_str()
 }
@@ -6487,14 +6492,12 @@ pub fn draw_brightness_panel(
         if state.keyboard_focus_visible
             && *state.focused != PanelHit::None
             && !state.focused.is_footer_button()
-        {
-            if let Some((_, focus_rect)) = layout
+            && let Some((_, focus_rect)) = layout
                 .focus_order()
                 .into_iter()
                 .find(|(hit, _)| hit == state.focused)
-            {
-                draw_focus_ring(rt, brushes, palette, focus_rect, 5.0);
-            }
+        {
+            draw_focus_ring(rt, brushes, palette, focus_rect, 5.0);
         }
 
         if layout.max_scroll > 0.0 {
@@ -6585,14 +6588,14 @@ pub fn draw_brightness_panel(
         );
 
         // Keyboard focus ring for pinned footer controls (unclipped above footer bar)
-        if state.keyboard_focus_visible && state.focused.is_footer_button() {
-            if let Some((_, focus_rect)) = layout
+        if state.keyboard_focus_visible
+            && state.focused.is_footer_button()
+            && let Some((_, focus_rect)) = layout
                 .focus_order()
                 .into_iter()
                 .find(|(hit, _)| hit == state.focused)
-            {
-                draw_focus_ring(rt, brushes, palette, focus_rect, 5.0);
-            }
+        {
+            draw_focus_ring(rt, brushes, palette, focus_rect, 5.0);
         }
 
         // Hover or keyboard-focus tooltip for footer icon buttons (Escape-dismissible)
@@ -6602,10 +6605,9 @@ pub fn draw_brightness_panel(
             state.keyboard_focus_visible,
             state.tooltip_dismissed_for,
             state.strings,
-        ) {
-            if let Some(tip_rect) = layout.footer_tooltip_rect(&target, text) {
-                draw_tooltip(rt, res, brushes, palette, tip_rect, text);
-            }
+        ) && let Some(tip_rect) = layout.footer_tooltip_rect(&target, text)
+        {
+            draw_tooltip(rt, res, brushes, palette, tip_rect, text);
         }
 
         // Outer hairline border
@@ -6821,30 +6823,30 @@ fn draw_empty_state(
             let _ = res.fmt_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
-        if reason == EmptyDisplayReason::NoCompatibleDisplays {
-            if let Some(muted_brush) = brushes.get(rt, palette.text_muted) {
-                let hint_top = empty_base + (74.0 * row_scale).round();
-                let hint_rect = rect(
-                    20.0,
-                    hint_top,
-                    layout.width - 20.0,
-                    hint_top + (44.0 * row_scale).round(),
-                );
-                let _ = res
-                    .fmt_caption
-                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                draw_text(
-                    rt,
-                    res,
-                    &strings.empty_ddc_osd_hint,
-                    &res.fmt_caption,
-                    &hint_rect,
-                    &muted_brush,
-                );
-                let _ = res
-                    .fmt_caption
-                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            }
+        if reason == EmptyDisplayReason::NoCompatibleDisplays
+            && let Some(muted_brush) = brushes.get(rt, palette.text_muted)
+        {
+            let hint_top = empty_base + (74.0 * row_scale).round();
+            let hint_rect = rect(
+                20.0,
+                hint_top,
+                layout.width - 20.0,
+                hint_top + (44.0 * row_scale).round(),
+            );
+            let _ = res
+                .fmt_caption
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw_text(
+                rt,
+                res,
+                &strings.empty_ddc_osd_hint,
+                &res.fmt_caption,
+                &hint_rect,
+                &muted_brush,
+            );
+            let _ = res
+                .fmt_caption
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
         if let Some(settings_rect) = layout.empty_settings_rect {
@@ -7247,15 +7249,13 @@ fn draw_small_icon_btn(
                 };
                 rt.FillRoundedRectangle(&rr, &b);
             }
-            if active {
-                if let Some(border_b) = brushes.get(rt, fg_color) {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
-                        radiusX: 4.0,
-                        radiusY: 4.0,
-                    };
-                    rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
-                }
+            if active && let Some(border_b) = brushes.get(rt, fg_color) {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
             }
         }
         if let Some(brush) = brushes.get(rt, fg_color) {
@@ -7294,13 +7294,13 @@ fn draw_input_pill(
         if let Some(b) = brushes.get(rt, with_alpha(bg, bg.a * alpha)) {
             rt.FillRoundedRectangle(&rr, &b);
         }
-        if !active {
-            if let Some(border) = brushes.get(
+        if !active
+            && let Some(border) = brushes.get(
                 rt,
                 with_alpha(palette.pill_border, palette.pill_border.a * alpha),
-            ) {
-                rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
-            }
+            )
+        {
+            rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
         }
         let fg = if active {
             with_alpha(palette.on_accent_fg, alpha)
@@ -7604,37 +7604,39 @@ unsafe fn draw_scrollbar(
     max_scroll: f32,
     is_rtl: bool,
 ) {
-    if max_scroll <= 0.0 {
-        return;
-    }
-    let vp_h = (viewport.bottom - viewport.top).max(1.0);
-    let total_h = vp_h + max_scroll;
-    let thumb_h = (vp_h * (vp_h / total_h)).clamp(28.0, vp_h);
-    let thumb_top = viewport.top + (scroll_y / max_scroll).clamp(0.0, 1.0) * (vp_h - thumb_h);
-    let sb = if is_rtl {
-        rect(
-            viewport.left + 2.0,
-            thumb_top,
-            viewport.left + 6.0,
-            thumb_top + thumb_h,
-        )
-    } else {
-        rect(
-            viewport.right - 2.0,
-            thumb_top,
-            viewport.right + 2.0,
-            thumb_top + thumb_h,
-        )
-    };
-    if let Some(b) = brushes.get(rt, palette.text_muted) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: sb,
-                radiusX: 2.0,
-                radiusY: 2.0,
-            },
-            &b,
-        );
+    unsafe {
+        if max_scroll <= 0.0 {
+            return;
+        }
+        let vp_h = (viewport.bottom - viewport.top).max(1.0);
+        let total_h = vp_h + max_scroll;
+        let thumb_h = (vp_h * (vp_h / total_h)).clamp(28.0, vp_h);
+        let thumb_top = viewport.top + (scroll_y / max_scroll).clamp(0.0, 1.0) * (vp_h - thumb_h);
+        let sb = if is_rtl {
+            rect(
+                viewport.left + 2.0,
+                thumb_top,
+                viewport.left + 6.0,
+                thumb_top + thumb_h,
+            )
+        } else {
+            rect(
+                viewport.right - 2.0,
+                thumb_top,
+                viewport.right + 2.0,
+                thumb_top + thumb_h,
+            )
+        };
+        if let Some(b) = brushes.get(rt, palette.text_muted) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: sb,
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &b,
+            );
+        }
     }
 }
 
@@ -7749,31 +7751,33 @@ unsafe fn draw_progress_bar(
     fraction: f32,
     radius: f32,
 ) {
-    if let Some(tr) = brushes.get(rt, palette.track_bg) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: bar_rect,
-                radiusX: radius,
-                radiusY: radius,
-            },
-            &tr,
+    unsafe {
+        if let Some(tr) = brushes.get(rt, palette.track_bg) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: bar_rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &tr,
+            );
+        }
+        let fill_r = rect(
+            bar_rect.left,
+            bar_rect.top,
+            bar_rect.left + (bar_rect.right - bar_rect.left) * fraction,
+            bar_rect.bottom,
         );
-    }
-    let fill_r = rect(
-        bar_rect.left,
-        bar_rect.top,
-        bar_rect.left + (bar_rect.right - bar_rect.left) * fraction,
-        bar_rect.bottom,
-    );
-    if let Some(fb) = brushes.get(rt, palette.accent_fill) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: fill_r,
-                radiusX: radius,
-                radiusY: radius,
-            },
-            &fb,
-        );
+        if let Some(fb) = brushes.get(rt, palette.accent_fill) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: fill_r,
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &fb,
+            );
+        }
     }
 }
 
@@ -7969,20 +7973,18 @@ pub fn draw_settings_window(
                     rt.FillRoundedRectangle(&rr, &b);
                 }
             }
-            if active {
-                if let Some(ab) = brushes.get(rt, palette.accent_fill) {
-                    let bar_rect = if layout.is_rtl {
-                        rect(r.right - 4.0, r.top + 8.0, r.right - 1.0, r.bottom - 8.0)
-                    } else {
-                        rect(r.left + 1.0, r.top + 8.0, r.left + 4.0, r.bottom - 8.0)
-                    };
-                    let bar = D2D1_ROUNDED_RECT {
-                        rect: bar_rect,
-                        radiusX: 1.5,
-                        radiusY: 1.5,
-                    };
-                    rt.FillRoundedRectangle(&bar, &ab);
-                }
+            if active && let Some(ab) = brushes.get(rt, palette.accent_fill) {
+                let bar_rect = if layout.is_rtl {
+                    rect(r.right - 4.0, r.top + 8.0, r.right - 1.0, r.bottom - 8.0)
+                } else {
+                    rect(r.left + 1.0, r.top + 8.0, r.left + 4.0, r.bottom - 8.0)
+                };
+                let bar = D2D1_ROUNDED_RECT {
+                    rect: bar_rect,
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                rt.FillRoundedRectangle(&bar, &ab);
             }
             let icon_col = if active {
                 palette.accent_text
@@ -8105,26 +8107,26 @@ pub fn draw_settings_window(
         );
 
         // Keyboard focus ring for the active settings control
-        if state.keyboard_focus_visible && state.focused != SettingsHit::None {
-            if let Some((_, focus_rect)) = layout
+        if state.keyboard_focus_visible
+            && state.focused != SettingsHit::None
+            && let Some((_, focus_rect)) = layout
                 .focus_order(state.settings)
                 .into_iter()
                 .find(|(hit, _)| *hit == state.focused)
-            {
-                let clip_rect = if matches!(state.focused, SettingsHit::Tab(_)) {
-                    Some(layout.sidebar_viewport)
-                } else if is_scrollable_settings_hit(state.active_tab, state.focused) {
-                    Some(layout.viewport)
-                } else {
-                    None
-                };
-                if let Some(cr) = clip_rect {
-                    rt.PushAxisAlignedClip(&cr, D2D1_ANTIALIAS_MODE_ALIASED);
-                }
-                draw_focus_ring(rt, brushes, palette, focus_rect, 5.0);
-                if clip_rect.is_some() {
-                    rt.PopAxisAlignedClip();
-                }
+        {
+            let clip_rect = if matches!(state.focused, SettingsHit::Tab(_)) {
+                Some(layout.sidebar_viewport)
+            } else if is_scrollable_settings_hit(state.active_tab, state.focused) {
+                Some(layout.viewport)
+            } else {
+                None
+            };
+            if let Some(cr) = clip_rect {
+                rt.PushAxisAlignedClip(&cr, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            draw_focus_ring(rt, brushes, palette, focus_rect, 5.0);
+            if clip_rect.is_some() {
+                rt.PopAxisAlignedClip();
             }
         }
     }
@@ -8139,543 +8141,551 @@ unsafe fn draw_tab_general(
     layout: &SettingsLayout,
     tab_brushes: TabBrushes<'_>,
 ) {
-    let text_brush = tab_brushes.text;
-    let muted_brush = tab_brushes.muted;
-    let cl = layout.content_left;
-    let cr = layout.content_right;
-    let is_rtl = layout.is_rtl;
-    let s = state.strings;
+    unsafe {
+        let text_brush = tab_brushes.text;
+        let muted_brush = tab_brushes.muted;
+        let cl = layout.content_left;
+        let cr = layout.content_right;
+        let is_rtl = layout.is_rtl;
+        let s = state.strings;
 
-    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+        rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    if let (Some(warn_msg), Some(br)) = (state.settings_warning, layout.warning_banner_rect) {
-        let fill = with_alpha(palette.status_warn, 0.14);
-        let border = palette.status_warn_border;
-        let rr = D2D1_ROUNDED_RECT {
-            rect: br,
-            radiusX: 6.0,
-            radiusY: 6.0,
-        };
-        if let Some(bg_brush) = brushes.get(rt, fill) {
-            rt.FillRoundedRectangle(&rr, &bg_brush);
-        }
-        if let Some(border_brush) = brushes.get(rt, border) {
-            rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
-        }
-        let msg_rect = if let Some(d) = layout.warning_dismiss_btn {
-            if is_rtl {
+        if let (Some(warn_msg), Some(br)) = (state.settings_warning, layout.warning_banner_rect) {
+            let fill = with_alpha(palette.status_warn, 0.14);
+            let border = palette.status_warn_border;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: br,
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            if let Some(bg_brush) = brushes.get(rt, fill) {
+                rt.FillRoundedRectangle(&rr, &bg_brush);
+            }
+            if let Some(border_brush) = brushes.get(rt, border) {
+                rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+            }
+            let msg_rect = if let Some(d) = layout.warning_dismiss_btn {
+                if is_rtl {
+                    rect(
+                        d.right + 8.0,
+                        br.top + 2.0,
+                        br.right - 10.0,
+                        br.bottom - 2.0,
+                    )
+                } else {
+                    rect(br.left + 10.0, br.top + 2.0, d.left - 8.0, br.bottom - 2.0)
+                }
+            } else {
                 rect(
-                    d.right + 8.0,
+                    br.left + 10.0,
                     br.top + 2.0,
                     br.right - 10.0,
                     br.bottom - 2.0,
                 )
-            } else {
-                rect(br.left + 10.0, br.top + 2.0, d.left - 8.0, br.bottom - 2.0)
-            }
-        } else {
-            rect(
-                br.left + 10.0,
-                br.top + 2.0,
-                br.right - 10.0,
-                br.bottom - 2.0,
-            )
-        };
-        draw_text(rt, res, warn_msg, &res.fmt_caption, &msg_rect, text_brush);
-        if let Some(dismiss_r) = layout.warning_dismiss_btn {
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                dismiss_r,
-                &s.dismiss_label,
-                false,
-                state.hovered == SettingsHit::DismissSettingsWarning,
-            );
-        }
-    }
-
-    // Language selector row + expandable native endonym list
-    let lang_label_rect = row_label_rect(cl, cr, layout.language_btn, is_rtl, 0.0);
-    draw_text(
-        rt,
-        res,
-        &s.language_label,
-        &res.fmt_body,
-        &lang_label_rect,
-        text_brush,
-    );
-    let current_lang_name = if state.settings.language.eq_ignore_ascii_case("system") {
-        s.language_system_label.as_ref()
-    } else {
-        tt_i18n::LANGUAGES
-            .iter()
-            .find(|l| l.code.eq_ignore_ascii_case(&state.settings.language))
-            .map(|l| l.name)
-            .unwrap_or(s.language_system_label.as_ref())
-    };
-    let lang_chevron = if layout.language_option_rects.is_empty() {
-        "▾"
-    } else {
-        "▴"
-    };
-    let lang_btn_label = format!("{current_lang_name}  {lang_chevron}");
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.language_btn,
-        &lang_btn_label,
-        !layout.language_option_rects.is_empty(),
-        state.hovered == SettingsHit::LanguageSelector,
-    );
-    if !layout.language_option_rects.is_empty() {
-        for (i, &opt_r) in layout.language_option_rects.iter().enumerate() {
-            if opt_r.bottom < layout.viewport.top - 4.0 || opt_r.top > layout.viewport.bottom + 4.0
-            {
-                continue;
-            }
-            let (opt_label, is_selected) = if i == 0 {
-                (
-                    s.language_system_label.as_ref(),
-                    state.settings.language.eq_ignore_ascii_case("system"),
-                )
-            } else if let Some(lang) = tt_i18n::LANGUAGES.get(i - 1) {
-                (
-                    lang.name,
-                    state.settings.language.eq_ignore_ascii_case(lang.code),
-                )
-            } else {
-                continue;
             };
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                opt_r,
-                opt_label,
-                is_selected,
-                state.hovered == SettingsHit::LanguageOption(i),
-            );
+            draw_text(rt, res, warn_msg, &res.fmt_caption, &msg_rect, text_brush);
+            if let Some(dismiss_r) = layout.warning_dismiss_btn {
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    dismiss_r,
+                    &s.dismiss_label,
+                    false,
+                    state.hovered == SettingsHit::DismissSettingsWarning,
+                );
+            }
         }
-    }
 
-    let seg_ctx = SegmentRowCtx {
-        rt,
-        res,
-        palette,
-        text_brush,
-        content_left: cl,
-        content_right: cr,
-        is_rtl,
-        hovered: state.hovered,
-    };
-
-    draw_labeled_segment_row(
-        &seg_ctx,
-        brushes,
-        &s.theme_label,
-        &[
-            (
-                layout.theme_btns[0],
-                s.theme_system_label.as_ref(),
-                state.settings.theme == ThemeMode::System,
-                SettingsHit::ThemeSystem,
-            ),
-            (
-                layout.theme_btns[1],
-                s.theme_dark_label.as_ref(),
-                state.settings.theme == ThemeMode::Dark,
-                SettingsHit::ThemeDark,
-            ),
-            (
-                layout.theme_btns[2],
-                s.theme_light_label.as_ref(),
-                state.settings.theme == ThemeMode::Light,
-                SettingsHit::ThemeLight,
-            ),
-        ],
-    );
-
-    draw_labeled_segment_row(
-        &seg_ctx,
-        brushes,
-        &s.backdrop_label,
-        &[
-            (
-                layout.backdrop_btns[0],
-                s.backdrop_mica_label.as_ref(),
-                state.settings.backdrop == BackdropMode::Mica,
-                SettingsHit::BackdropMica,
-            ),
-            (
-                layout.backdrop_btns[1],
-                s.backdrop_acrylic_label.as_ref(),
-                state.settings.backdrop == BackdropMode::Acrylic,
-                SettingsHit::BackdropAcrylic,
-            ),
-            (
-                layout.backdrop_btns[2],
-                s.backdrop_solid_label.as_ref(),
-                state.settings.backdrop == BackdropMode::Solid,
-                SettingsHit::BackdropSolid,
-            ),
-        ],
-    );
-
-    draw_labeled_segment_row(
-        &seg_ctx,
-        brushes,
-        &s.overlay_style_label,
-        &[
-            (
-                layout.overlay_style_btns[0],
-                s.overlay_win11_label.as_ref(),
-                state.settings.overlay_style == OverlayStyle::Win11,
-                SettingsHit::OverlayStyleWin11,
-            ),
-            (
-                layout.overlay_style_btns[1],
-                s.overlay_classic_label.as_ref(),
-                state.settings.overlay_style == OverlayStyle::Classic,
-                SettingsHit::OverlayStyleClassic,
-            ),
-        ],
-    );
-
-    let is_percent = state
-        .settings
-        .tray_icon_style
-        .eq_ignore_ascii_case("percent");
-    draw_labeled_segment_row(
-        &seg_ctx,
-        brushes,
-        &s.tray_style_label,
-        &[
-            (
-                layout.tray_style_btns[0],
-                s.tray_sun_label.as_ref(),
-                !is_percent,
-                SettingsHit::TrayStyleSun,
-            ),
-            (
-                layout.tray_style_btns[1],
-                s.tray_percent_label.as_ref(),
-                is_percent,
-                SettingsHit::TrayStylePercent,
-            ),
-        ],
-    );
-
-    let is_ddc_sleep = state.settings.sleep_action.eq_ignore_ascii_case("ddc");
-    draw_labeled_segment_row(
-        &seg_ctx,
-        brushes,
-        &s.sleep_action_label,
-        &[
-            (
-                layout.sleep_action_btns[0],
-                s.sleep_windows_label.as_ref(),
-                !is_ddc_sleep,
-                SettingsHit::SleepActionWindows,
-            ),
-            (
-                layout.sleep_action_btns[1],
-                s.sleep_ddc_label.as_ref(),
-                is_ddc_sleep,
-                SettingsHit::SleepActionDdc,
-            ),
-        ],
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.taskbar_pos_label,
-        &res.fmt_body,
-        &row_label_rect(cl, cr, layout.taskbar_pos_btn, is_rtl, 0.0),
-        text_brush,
-    );
-    let tb_label = match state
-        .settings
-        .override_taskbar_position
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("bottom") => s.taskbar_bottom_label.as_ref(),
-        Some("top") => s.taskbar_top_label.as_ref(),
-        Some("left") => s.taskbar_left_label.as_ref(),
-        Some("right") => s.taskbar_right_label.as_ref(),
-        _ => s.taskbar_auto_label.as_ref(),
-    };
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.taskbar_pos_btn,
-        tb_label,
-        state.settings.override_taskbar_position.is_some(),
-        state.hovered == SettingsHit::TaskbarPosCycle,
-    );
-
-    draw_labeled_segment_row(
-        &seg_ctx,
-        brushes,
-        &s.taskbar_scroll_label,
-        &[
-            (
-                layout.taskbar_scroll_btns[0],
-                s.taskbar_scroll_off_label.as_ref(),
-                state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::Off,
-                SettingsHit::TaskbarScrollOff,
-            ),
-            (
-                layout.taskbar_scroll_btns[1],
-                s.taskbar_scroll_tray_label.as_ref(),
-                state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::TrayIconOnly,
-                SettingsHit::TaskbarScrollTrayOnly,
-            ),
-            (
-                layout.taskbar_scroll_btns[2],
-                s.taskbar_scroll_full_label.as_ref(),
-                state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::FullTaskbar,
-                SettingsHit::TaskbarScrollFull,
-            ),
-        ],
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.tray_middle_click_label,
-        &res.fmt_body,
-        &row_label_rect(cl, cr, layout.tray_middle_click_btn, is_rtl, 0.0),
-        text_brush,
-    );
-    let mid_label = match state.settings.tray_middle_click_action {
-        tt_core::TrayMiddleClickAction::None => s.tray_middle_none_label.as_ref(),
-        tt_core::TrayMiddleClickAction::TogglePanel => s.tray_middle_toggle_label.as_ref(),
-        tt_core::TrayMiddleClickAction::SleepDisplays => s.tray_middle_sleep_label.as_ref(),
-        tt_core::TrayMiddleClickAction::RefreshMonitors => s.tray_middle_refresh_label.as_ref(),
-    };
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.tray_middle_click_btn,
-        mid_label,
-        state.settings.tray_middle_click_action != tt_core::TrayMiddleClickAction::None,
-        state.hovered == SettingsHit::TrayMiddleClickCycle,
-    );
-
-    let toggles = [
-        (
-            s.auto_launch_label.as_ref(),
-            layout.toggle_auto_launch,
-            state.settings.auto_launch,
-            SettingsHit::ToggleAutoLaunch,
-        ),
-        (
-            s.linked_brightness_label.as_ref(),
-            layout.toggle_linked,
-            state.settings.linked_levels,
-            SettingsHit::ToggleLinked,
-        ),
-        (
-            s.show_percentage_label.as_ref(),
-            layout.toggle_percentage,
-            state.settings.show_percentage,
-            SettingsHit::TogglePercentage,
-        ),
-        (
-            s.compact_panel_label.as_ref(),
-            layout.toggle_compact,
-            state.settings.compact_panel,
-            SettingsHit::ToggleCompactPanel,
-        ),
-        (
-            s.hide_closed_lid_label.as_ref(),
-            layout.toggle_hide_lid,
-            state.settings.hide_closed_lid,
-            SettingsHit::ToggleHideClosedLid,
-        ),
-        (
-            s.hardware_rendering_label.as_ref(),
-            layout.toggle_hardware_rendering,
-            state.settings.hardware_rendering,
-            SettingsHit::ToggleHardwareRendering,
-        ),
-        (
-            s.use_mock_label.as_ref(),
-            layout.toggle_mock,
-            state.settings.use_mock_monitors,
-            SettingsHit::ToggleMock,
-        ),
-        (
-            s.invert_scroll_label.as_ref(),
-            layout.toggle_invert_scroll,
-            state.settings.invert_scroll,
-            SettingsHit::ToggleInvertScroll,
-        ),
-        (
-            s.disable_overlay_label.as_ref(),
-            layout.toggle_disable_overlay,
-            state.settings.disable_overlay,
-            SettingsHit::ToggleDisableOverlay,
-        ),
-    ];
-    for (label, tr, on, hit) in toggles {
+        // Language selector row + expandable native endonym list
+        let lang_label_rect = row_label_rect(cl, cr, layout.language_btn, is_rtl, 0.0);
         draw_text(
             rt,
             res,
-            label,
+            &s.language_label,
             &res.fmt_body,
-            &row_label_rect(cl, cr, tr, is_rtl, 3.0),
+            &lang_label_rect,
             text_brush,
         );
-        draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
-    }
-
-    draw_text(
-        rt,
-        res,
-        &s.scroll_step_label,
-        &res.fmt_body,
-        &layout.scroll_step_label_rect,
-        text_brush,
-    );
-    let scroll_val = format!("{}", state.settings.scroll_amount);
-    draw_stepper_control(
-        rt,
-        res,
-        brushes,
-        palette,
-        &StepperSpec {
-            minus_rect: layout.scroll_minus,
-            val_rect: stepper_val_rect(layout.scroll_minus, layout.scroll_plus),
-            plus_rect: layout.scroll_plus,
-            value: &scroll_val,
-            val_fmt: &res.fmt_button,
-            val_brush: text_brush,
-            minus_hovered: state.hovered == SettingsHit::ScrollMinus,
-            plus_hovered: state.hovered == SettingsHit::ScrollPlus,
-        },
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.overlay_timeout_label,
-        &res.fmt_body,
-        &layout.overlay_timeout_label_rect,
-        text_brush,
-    );
-    let secs = state.settings.overlay_timeout_ms as f32 / 1000.0;
-    let ov_val = format!("{secs:.1}s");
-    draw_stepper_control(
-        rt,
-        res,
-        brushes,
-        palette,
-        &StepperSpec {
-            minus_rect: layout.overlay_timeout_minus,
-            val_rect: stepper_val_rect(layout.overlay_timeout_minus, layout.overlay_timeout_plus),
-            plus_rect: layout.overlay_timeout_plus,
-            value: &ov_val,
-            val_fmt: &res.fmt_button,
-            val_brush: text_brush,
-            minus_hovered: state.hovered == SettingsHit::OverlayTimeoutMinus,
-            plus_hovered: state.hovered == SettingsHit::OverlayTimeoutPlus,
-        },
-    );
-
-    rt.PopAxisAlignedClip();
-    draw_scrollbar(
-        rt,
-        brushes,
-        palette,
-        layout.viewport,
-        layout.scroll_y,
-        layout.max_scroll,
-        is_rtl,
-    );
-
-    // Pinned bottom utility buttons (always visible below viewport)
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.open_settings_btn,
-        &s.open_settings_label,
-        false,
-        state.hovered == SettingsHit::OpenSettingsFile,
-    );
-    if let (Some(confirm_r), Some(cancel_r)) = (layout.reset_confirm_btn, layout.reset_cancel_btn) {
-        draw_danger_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            confirm_r,
-            &s.confirm_reset_label,
-            true,
-            state.hovered == SettingsHit::ConfirmResetSettings,
-        );
+        let current_lang_name = if state.settings.language.eq_ignore_ascii_case("system") {
+            s.language_system_label.as_ref()
+        } else {
+            tt_i18n::LANGUAGES
+                .iter()
+                .find(|l| l.code.eq_ignore_ascii_case(&state.settings.language))
+                .map(|l| l.name)
+                .unwrap_or(s.language_system_label.as_ref())
+        };
+        let lang_chevron = if layout.language_option_rects.is_empty() {
+            "▾"
+        } else {
+            "▴"
+        };
+        let lang_btn_label = format!("{current_lang_name}  {lang_chevron}");
         draw_segment_button(
             rt,
             res,
             brushes,
             palette,
-            cancel_r,
-            &s.cancel_label,
-            false,
-            state.hovered == SettingsHit::CancelResetSettings,
+            layout.language_btn,
+            &lang_btn_label,
+            !layout.language_option_rects.is_empty(),
+            state.hovered == SettingsHit::LanguageSelector,
         );
-    } else {
-        draw_danger_button(
+        if !layout.language_option_rects.is_empty() {
+            for (i, &opt_r) in layout.language_option_rects.iter().enumerate() {
+                if opt_r.bottom < layout.viewport.top - 4.0
+                    || opt_r.top > layout.viewport.bottom + 4.0
+                {
+                    continue;
+                }
+                let (opt_label, is_selected) = if i == 0 {
+                    (
+                        s.language_system_label.as_ref(),
+                        state.settings.language.eq_ignore_ascii_case("system"),
+                    )
+                } else if let Some(lang) = tt_i18n::LANGUAGES.get(i - 1) {
+                    (
+                        lang.name,
+                        state.settings.language.eq_ignore_ascii_case(lang.code),
+                    )
+                } else {
+                    continue;
+                };
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    opt_r,
+                    opt_label,
+                    is_selected,
+                    state.hovered == SettingsHit::LanguageOption(i),
+                );
+            }
+        }
+
+        let seg_ctx = SegmentRowCtx {
             rt,
             res,
-            brushes,
             palette,
-            layout.reset_settings_btn,
-            &s.reset_settings_label,
-            false,
-            state.hovered == SettingsHit::ResetSettings,
-        );
-    }
-    if let Some(report_r) = layout.generate_report_btn {
-        draw_segment_button(
-            rt,
-            res,
+            text_brush,
+            content_left: cl,
+            content_right: cr,
+            is_rtl,
+            hovered: state.hovered,
+        };
+
+        draw_labeled_segment_row(
+            &seg_ctx,
             brushes,
-            palette,
-            report_r,
-            &s.generate_report_label,
-            false,
-            state.hovered == SettingsHit::GenerateReport,
+            &s.theme_label,
+            &[
+                (
+                    layout.theme_btns[0],
+                    s.theme_system_label.as_ref(),
+                    state.settings.theme == ThemeMode::System,
+                    SettingsHit::ThemeSystem,
+                ),
+                (
+                    layout.theme_btns[1],
+                    s.theme_dark_label.as_ref(),
+                    state.settings.theme == ThemeMode::Dark,
+                    SettingsHit::ThemeDark,
+                ),
+                (
+                    layout.theme_btns[2],
+                    s.theme_light_label.as_ref(),
+                    state.settings.theme == ThemeMode::Light,
+                    SettingsHit::ThemeLight,
+                ),
+            ],
         );
-    }
-    if let Some(status) = state.report_status {
+
+        draw_labeled_segment_row(
+            &seg_ctx,
+            brushes,
+            &s.backdrop_label,
+            &[
+                (
+                    layout.backdrop_btns[0],
+                    s.backdrop_mica_label.as_ref(),
+                    state.settings.backdrop == BackdropMode::Mica,
+                    SettingsHit::BackdropMica,
+                ),
+                (
+                    layout.backdrop_btns[1],
+                    s.backdrop_acrylic_label.as_ref(),
+                    state.settings.backdrop == BackdropMode::Acrylic,
+                    SettingsHit::BackdropAcrylic,
+                ),
+                (
+                    layout.backdrop_btns[2],
+                    s.backdrop_solid_label.as_ref(),
+                    state.settings.backdrop == BackdropMode::Solid,
+                    SettingsHit::BackdropSolid,
+                ),
+            ],
+        );
+
+        draw_labeled_segment_row(
+            &seg_ctx,
+            brushes,
+            &s.overlay_style_label,
+            &[
+                (
+                    layout.overlay_style_btns[0],
+                    s.overlay_win11_label.as_ref(),
+                    state.settings.overlay_style == OverlayStyle::Win11,
+                    SettingsHit::OverlayStyleWin11,
+                ),
+                (
+                    layout.overlay_style_btns[1],
+                    s.overlay_classic_label.as_ref(),
+                    state.settings.overlay_style == OverlayStyle::Classic,
+                    SettingsHit::OverlayStyleClassic,
+                ),
+            ],
+        );
+
+        let is_percent = state
+            .settings
+            .tray_icon_style
+            .eq_ignore_ascii_case("percent");
+        draw_labeled_segment_row(
+            &seg_ctx,
+            brushes,
+            &s.tray_style_label,
+            &[
+                (
+                    layout.tray_style_btns[0],
+                    s.tray_sun_label.as_ref(),
+                    !is_percent,
+                    SettingsHit::TrayStyleSun,
+                ),
+                (
+                    layout.tray_style_btns[1],
+                    s.tray_percent_label.as_ref(),
+                    is_percent,
+                    SettingsHit::TrayStylePercent,
+                ),
+            ],
+        );
+
+        let is_ddc_sleep = state.settings.sleep_action.eq_ignore_ascii_case("ddc");
+        draw_labeled_segment_row(
+            &seg_ctx,
+            brushes,
+            &s.sleep_action_label,
+            &[
+                (
+                    layout.sleep_action_btns[0],
+                    s.sleep_windows_label.as_ref(),
+                    !is_ddc_sleep,
+                    SettingsHit::SleepActionWindows,
+                ),
+                (
+                    layout.sleep_action_btns[1],
+                    s.sleep_ddc_label.as_ref(),
+                    is_ddc_sleep,
+                    SettingsHit::SleepActionDdc,
+                ),
+            ],
+        );
+
         draw_text(
             rt,
             res,
-            status,
-            &res.fmt_caption,
-            &rect(
-                layout.content_left,
-                layout.open_settings_btn.top - 18.0,
-                layout.content_right,
-                layout.open_settings_btn.top - 2.0,
-            ),
-            muted_brush,
+            &s.taskbar_pos_label,
+            &res.fmt_body,
+            &row_label_rect(cl, cr, layout.taskbar_pos_btn, is_rtl, 0.0),
+            text_brush,
         );
+        let tb_label = match state
+            .settings
+            .override_taskbar_position
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("bottom") => s.taskbar_bottom_label.as_ref(),
+            Some("top") => s.taskbar_top_label.as_ref(),
+            Some("left") => s.taskbar_left_label.as_ref(),
+            Some("right") => s.taskbar_right_label.as_ref(),
+            _ => s.taskbar_auto_label.as_ref(),
+        };
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.taskbar_pos_btn,
+            tb_label,
+            state.settings.override_taskbar_position.is_some(),
+            state.hovered == SettingsHit::TaskbarPosCycle,
+        );
+
+        draw_labeled_segment_row(
+            &seg_ctx,
+            brushes,
+            &s.taskbar_scroll_label,
+            &[
+                (
+                    layout.taskbar_scroll_btns[0],
+                    s.taskbar_scroll_off_label.as_ref(),
+                    state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::Off,
+                    SettingsHit::TaskbarScrollOff,
+                ),
+                (
+                    layout.taskbar_scroll_btns[1],
+                    s.taskbar_scroll_tray_label.as_ref(),
+                    state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::TrayIconOnly,
+                    SettingsHit::TaskbarScrollTrayOnly,
+                ),
+                (
+                    layout.taskbar_scroll_btns[2],
+                    s.taskbar_scroll_full_label.as_ref(),
+                    state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::FullTaskbar,
+                    SettingsHit::TaskbarScrollFull,
+                ),
+            ],
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.tray_middle_click_label,
+            &res.fmt_body,
+            &row_label_rect(cl, cr, layout.tray_middle_click_btn, is_rtl, 0.0),
+            text_brush,
+        );
+        let mid_label = match state.settings.tray_middle_click_action {
+            tt_core::TrayMiddleClickAction::None => s.tray_middle_none_label.as_ref(),
+            tt_core::TrayMiddleClickAction::TogglePanel => s.tray_middle_toggle_label.as_ref(),
+            tt_core::TrayMiddleClickAction::SleepDisplays => s.tray_middle_sleep_label.as_ref(),
+            tt_core::TrayMiddleClickAction::RefreshMonitors => s.tray_middle_refresh_label.as_ref(),
+        };
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.tray_middle_click_btn,
+            mid_label,
+            state.settings.tray_middle_click_action != tt_core::TrayMiddleClickAction::None,
+            state.hovered == SettingsHit::TrayMiddleClickCycle,
+        );
+
+        let toggles = [
+            (
+                s.auto_launch_label.as_ref(),
+                layout.toggle_auto_launch,
+                state.settings.auto_launch,
+                SettingsHit::ToggleAutoLaunch,
+            ),
+            (
+                s.linked_brightness_label.as_ref(),
+                layout.toggle_linked,
+                state.settings.linked_levels,
+                SettingsHit::ToggleLinked,
+            ),
+            (
+                s.show_percentage_label.as_ref(),
+                layout.toggle_percentage,
+                state.settings.show_percentage,
+                SettingsHit::TogglePercentage,
+            ),
+            (
+                s.compact_panel_label.as_ref(),
+                layout.toggle_compact,
+                state.settings.compact_panel,
+                SettingsHit::ToggleCompactPanel,
+            ),
+            (
+                s.hide_closed_lid_label.as_ref(),
+                layout.toggle_hide_lid,
+                state.settings.hide_closed_lid,
+                SettingsHit::ToggleHideClosedLid,
+            ),
+            (
+                s.hardware_rendering_label.as_ref(),
+                layout.toggle_hardware_rendering,
+                state.settings.hardware_rendering,
+                SettingsHit::ToggleHardwareRendering,
+            ),
+            (
+                s.use_mock_label.as_ref(),
+                layout.toggle_mock,
+                state.settings.use_mock_monitors,
+                SettingsHit::ToggleMock,
+            ),
+            (
+                s.invert_scroll_label.as_ref(),
+                layout.toggle_invert_scroll,
+                state.settings.invert_scroll,
+                SettingsHit::ToggleInvertScroll,
+            ),
+            (
+                s.disable_overlay_label.as_ref(),
+                layout.toggle_disable_overlay,
+                state.settings.disable_overlay,
+                SettingsHit::ToggleDisableOverlay,
+            ),
+        ];
+        for (label, tr, on, hit) in toggles {
+            draw_text(
+                rt,
+                res,
+                label,
+                &res.fmt_body,
+                &row_label_rect(cl, cr, tr, is_rtl, 3.0),
+                text_brush,
+            );
+            draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
+        }
+
+        draw_text(
+            rt,
+            res,
+            &s.scroll_step_label,
+            &res.fmt_body,
+            &layout.scroll_step_label_rect,
+            text_brush,
+        );
+        let scroll_val = format!("{}", state.settings.scroll_amount);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.scroll_minus,
+                val_rect: stepper_val_rect(layout.scroll_minus, layout.scroll_plus),
+                plus_rect: layout.scroll_plus,
+                value: &scroll_val,
+                val_fmt: &res.fmt_button,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::ScrollMinus,
+                plus_hovered: state.hovered == SettingsHit::ScrollPlus,
+            },
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.overlay_timeout_label,
+            &res.fmt_body,
+            &layout.overlay_timeout_label_rect,
+            text_brush,
+        );
+        let secs = state.settings.overlay_timeout_ms as f32 / 1000.0;
+        let ov_val = format!("{secs:.1}s");
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.overlay_timeout_minus,
+                val_rect: stepper_val_rect(
+                    layout.overlay_timeout_minus,
+                    layout.overlay_timeout_plus,
+                ),
+                plus_rect: layout.overlay_timeout_plus,
+                value: &ov_val,
+                val_fmt: &res.fmt_button,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::OverlayTimeoutMinus,
+                plus_hovered: state.hovered == SettingsHit::OverlayTimeoutPlus,
+            },
+        );
+
+        rt.PopAxisAlignedClip();
+        draw_scrollbar(
+            rt,
+            brushes,
+            palette,
+            layout.viewport,
+            layout.scroll_y,
+            layout.max_scroll,
+            is_rtl,
+        );
+
+        // Pinned bottom utility buttons (always visible below viewport)
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.open_settings_btn,
+            &s.open_settings_label,
+            false,
+            state.hovered == SettingsHit::OpenSettingsFile,
+        );
+        if let (Some(confirm_r), Some(cancel_r)) =
+            (layout.reset_confirm_btn, layout.reset_cancel_btn)
+        {
+            draw_danger_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                confirm_r,
+                &s.confirm_reset_label,
+                true,
+                state.hovered == SettingsHit::ConfirmResetSettings,
+            );
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                cancel_r,
+                &s.cancel_label,
+                false,
+                state.hovered == SettingsHit::CancelResetSettings,
+            );
+        } else {
+            draw_danger_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                layout.reset_settings_btn,
+                &s.reset_settings_label,
+                false,
+                state.hovered == SettingsHit::ResetSettings,
+            );
+        }
+        if let Some(report_r) = layout.generate_report_btn {
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                report_r,
+                &s.generate_report_label,
+                false,
+                state.hovered == SettingsHit::GenerateReport,
+            );
+        }
+        if let Some(status) = state.report_status {
+            draw_text(
+                rt,
+                res,
+                status,
+                &res.fmt_caption,
+                &rect(
+                    layout.content_left,
+                    layout.open_settings_btn.top - 18.0,
+                    layout.content_right,
+                    layout.open_settings_btn.top - 2.0,
+                ),
+                muted_brush,
+            );
+        }
     }
 }
 
@@ -8695,115 +8705,120 @@ unsafe fn draw_tab_monitors(
     layout: &SettingsLayout,
     tab_brushes: TabBrushes<'_>,
 ) {
-    let TabBrushes {
-        text: text_brush,
-        sec: sec_brush,
-        muted: muted_brush,
-    } = tab_brushes;
-    let s = state.strings;
-    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+    unsafe {
+        let TabBrushes {
+            text: text_brush,
+            sec: sec_brush,
+            muted: muted_brush,
+        } = tab_brushes;
+        let s = state.strings;
+        rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    if let (Some(reason), Some(card)) = (layout.monitors_empty_reason, layout.monitors_empty_card) {
-        draw_card_bg(rt, brushes, palette, card);
-        let headline = match reason {
-            EmptyDisplayReason::NoDisplays => s.no_monitors.as_ref(),
-            EmptyDisplayReason::NoCompatibleDisplays => s.no_compatible_displays.as_ref(),
-            EmptyDisplayReason::AllDisplaysHidden => s.empty_all_hidden.as_ref(),
-        };
-        let row_scale = 1.0 + (layout.text_scale - 1.0) * 0.45;
-        draw_text(
-            rt,
-            res,
-            headline,
-            &res.fmt_body_semibold,
-            &rect(
-                card.left + 14.0,
-                card.top + 10.0,
-                card.right - 14.0,
-                card.top + (52.0 * row_scale).round(),
-            ),
-            text_brush,
-        );
-        if reason == EmptyDisplayReason::NoCompatibleDisplays {
+        if let (Some(reason), Some(card)) =
+            (layout.monitors_empty_reason, layout.monitors_empty_card)
+        {
+            draw_card_bg(rt, brushes, palette, card);
+            let headline = match reason {
+                EmptyDisplayReason::NoDisplays => s.no_monitors.as_ref(),
+                EmptyDisplayReason::NoCompatibleDisplays => s.no_compatible_displays.as_ref(),
+                EmptyDisplayReason::AllDisplaysHidden => s.empty_all_hidden.as_ref(),
+            };
+            let row_scale = 1.0 + (layout.text_scale - 1.0) * 0.45;
             draw_text(
                 rt,
                 res,
-                &s.empty_ddc_osd_hint,
-                &res.fmt_caption,
+                headline,
+                &res.fmt_body_semibold,
                 &rect(
                     card.left + 14.0,
-                    card.top + (52.0 * row_scale).round(),
+                    card.top + 10.0,
                     card.right - 14.0,
-                    card.top + (94.0 * row_scale).round(),
+                    card.top + (52.0 * row_scale).round(),
                 ),
-                sec_brush,
+                text_brush,
             );
+            if reason == EmptyDisplayReason::NoCompatibleDisplays {
+                draw_text(
+                    rt,
+                    res,
+                    &s.empty_ddc_osd_hint,
+                    &res.fmt_caption,
+                    &rect(
+                        card.left + 14.0,
+                        card.top + (52.0 * row_scale).round(),
+                        card.right - 14.0,
+                        card.top + (94.0 * row_scale).round(),
+                    ),
+                    sec_brush,
+                );
+            }
+            if let Some(retry_r) = layout.monitors_retry_rect {
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    retry_r,
+                    &s.retry,
+                    false,
+                    state.hovered == SettingsHit::MonitorsRetry,
+                );
+            }
+            if let Some(link_r) = layout.monitors_troubleshoot_rect {
+                draw_link_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    link_r,
+                    &s.troubleshooting_link_label,
+                    state.hovered == SettingsHit::MonitorsTroubleshootingLink,
+                    false,
+                );
+            }
         }
-        if let Some(retry_r) = layout.monitors_retry_rect {
-            draw_segment_button(
+
+        let is_rtl = layout.is_rtl;
+        let cl = layout.content_left;
+        let cr = layout.content_right;
+        if layout.toggle_sort_by_layout.bottom >= layout.viewport.top
+            && layout.toggle_sort_by_layout.top <= layout.viewport.bottom
+        {
+            draw_text(
                 rt,
                 res,
-                brushes,
-                palette,
-                retry_r,
-                &s.retry,
-                false,
-                state.hovered == SettingsHit::MonitorsRetry,
+                &s.sort_by_layout_label,
+                &res.fmt_body,
+                &row_label_rect(cl, cr, layout.toggle_sort_by_layout, is_rtl, 3.0),
+                text_brush,
             );
-        }
-        if let Some(link_r) = layout.monitors_troubleshoot_rect {
-            draw_link_button(
+            draw_toggle(
                 rt,
-                res,
                 brushes,
                 palette,
-                link_r,
-                &s.troubleshooting_link_label,
-                state.hovered == SettingsHit::MonitorsTroubleshootingLink,
-                false,
+                layout.toggle_sort_by_layout,
+                state.settings.sort_by_windows_layout,
+                state.hovered == SettingsHit::ToggleSortByWindowsLayout,
             );
         }
-    }
 
-    let is_rtl = layout.is_rtl;
-    let cl = layout.content_left;
-    let cr = layout.content_right;
-    if layout.toggle_sort_by_layout.bottom >= layout.viewport.top
-        && layout.toggle_sort_by_layout.top <= layout.viewport.bottom
-    {
-        draw_text(
-            rt,
-            res,
-            &s.sort_by_layout_label,
-            &res.fmt_body,
-            &row_label_rect(cl, cr, layout.toggle_sort_by_layout, is_rtl, 3.0),
-            text_brush,
-        );
-        draw_toggle(
-            rt,
-            brushes,
-            palette,
-            layout.toggle_sort_by_layout,
-            state.settings.sort_by_windows_layout,
-            state.hovered == SettingsHit::ToggleSortByWindowsLayout,
-        );
-    }
-
-    if state.monitors.is_empty() {
-        rt.PopAxisAlignedClip();
-        return;
-    }
-
-    for (i, card_l) in layout.monitor_cards.iter().enumerate() {
-        let Some(m) = state.monitors.get(i) else {
-            break;
-        };
-        if card_l.card.bottom < layout.viewport.top || card_l.card.top > layout.viewport.bottom {
-            continue;
+        if state.monitors.is_empty() {
+            rt.PopAxisAlignedClip();
+            return;
         }
-        draw_card_bg(rt, brushes, palette, card_l.card);
-        if state.dragging_monitor == Some(i) {
-            if let Some(stroke) = brushes.get(rt, palette.accent_fill) {
+
+        for (i, card_l) in layout.monitor_cards.iter().enumerate() {
+            let Some(m) = state.monitors.get(i) else {
+                break;
+            };
+            if card_l.card.bottom < layout.viewport.top || card_l.card.top > layout.viewport.bottom
+            {
+                continue;
+            }
+            draw_card_bg(rt, brushes, palette, card_l.card);
+            if state.dragging_monitor == Some(i)
+                && let Some(stroke) = brushes.get(rt, palette.accent_fill)
+            {
                 rt.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: card_l.card,
@@ -8815,280 +8830,280 @@ unsafe fn draw_tab_monitors(
                     None,
                 );
             }
-        }
 
-        // 6-dot drag grip handle
-        let grip_color = if state.dragging_monitor == Some(i)
-            || state.hovered == SettingsHit::MonitorDragHandle(i)
-        {
-            palette.accent_fill
-        } else {
-            palette.text_secondary
-        };
-        if let Some(gb) = brushes.get(rt, grip_color) {
-            let cx = (card_l.drag_handle.left + card_l.drag_handle.right) * 0.5;
-            let cy = (card_l.drag_handle.top + card_l.drag_handle.bottom) * 0.5;
-            for row in [-4.5_f32, 0.0, 4.5] {
-                for col in [-2.5_f32, 2.5] {
-                    let dot = rect(
-                        cx + col - 1.2,
-                        cy + row - 1.2,
-                        cx + col + 1.2,
-                        cy + row + 1.2,
-                    );
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: dot,
-                            radiusX: 1.2,
-                            radiusY: 1.2,
-                        },
-                        &gb,
-                    );
+            // 6-dot drag grip handle
+            let grip_color = if state.dragging_monitor == Some(i)
+                || state.hovered == SettingsHit::MonitorDragHandle(i)
+            {
+                palette.accent_fill
+            } else {
+                palette.text_secondary
+            };
+            if let Some(gb) = brushes.get(rt, grip_color) {
+                let cx = (card_l.drag_handle.left + card_l.drag_handle.right) * 0.5;
+                let cy = (card_l.drag_handle.top + card_l.drag_handle.bottom) * 0.5;
+                for row in [-4.5_f32, 0.0, 4.5] {
+                    for col in [-2.5_f32, 2.5] {
+                        let dot = rect(
+                            cx + col - 1.2,
+                            cy + row - 1.2,
+                            cx + col + 1.2,
+                            cy + row + 1.2,
+                        );
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: dot,
+                                radiusX: 1.2,
+                                radiusY: 1.2,
+                            },
+                            &gb,
+                        );
+                    }
                 }
             }
-        }
 
-        let name = monitor_display_name(m, state.settings);
-        let badge = monitor_badge_text(m, state.settings);
-        draw_text(
-            rt,
-            res,
-            name,
-            &res.fmt_body_semibold,
-            &card_l.name_rect,
-            text_brush,
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.rename_btn,
-            &s.rename_label,
-            false,
-            state.hovered == SettingsHit::MonitorRename(i),
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.move_up,
-            "↑",
-            false,
-            state.hovered == SettingsHit::MonitorMoveUp(i),
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.move_down,
-            "↓",
-            false,
-            state.hovered == SettingsHit::MonitorMoveDown(i),
-        );
-        if let Some(bg) = brushes.get(rt, palette.badge_bg) {
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: card_l.badge_rect,
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+            let name = monitor_display_name(m, state.settings);
+            let badge = monitor_badge_text(m, state.settings);
+            draw_text(
+                rt,
+                res,
+                name,
+                &res.fmt_body_semibold,
+                &card_l.name_rect,
+                text_brush,
+            );
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.rename_btn,
+                &s.rename_label,
+                false,
+                state.hovered == SettingsHit::MonitorRename(i),
+            );
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.move_up,
+                "↑",
+                false,
+                state.hovered == SettingsHit::MonitorMoveUp(i),
+            );
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.move_down,
+                "↓",
+                false,
+                state.hovered == SettingsHit::MonitorMoveDown(i),
+            );
+            if let Some(bg) = brushes.get(rt, palette.badge_bg) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: card_l.badge_rect,
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    },
+                    &bg,
+                );
+            }
+            draw_text(
+                rt,
+                res,
+                &format!("{badge} · {}", m.connector),
+                &res.fmt_badge,
+                &card_l.badge_rect,
+                sec_brush,
+            );
+
+            let (min_r, max_r) = resolve_remap(state.settings, m);
+            let info = format!(
+                "{}: {}%   ·   {}: {}%   ·   {}: {}/{}",
+                s.brightness_label,
+                m.brightness,
+                s.contrast_label,
+                m.contrast,
+                s.raw_label,
+                m.brightness_raw,
+                m.effective_max()
+            );
+            draw_text(
+                rt,
+                res,
+                &info,
+                &res.fmt_caption,
+                &card_l.info_rect,
+                muted_brush,
+            );
+
+            // Interactive Min / Max brightness steppers
+            draw_text(
+                rt,
+                res,
+                &s.min_label,
+                &res.fmt_caption,
+                &card_l.min_label_rect,
+                sec_brush,
+            );
+            let min_val = format!("{min_r}%");
+            draw_stepper_control(
+                rt,
+                res,
+                brushes,
+                palette,
+                &StepperSpec {
+                    minus_rect: card_l.min_minus,
+                    val_rect: card_l.min_val,
+                    plus_rect: card_l.min_plus,
+                    value: &min_val,
+                    val_fmt: &res.fmt_button,
+                    val_brush: text_brush,
+                    minus_hovered: state.hovered == SettingsHit::MonitorMinMinus(i),
+                    plus_hovered: state.hovered == SettingsHit::MonitorMinPlus(i),
                 },
-                &bg,
+            );
+
+            draw_text(
+                rt,
+                res,
+                &s.max_label,
+                &res.fmt_caption,
+                &card_l.max_label_rect,
+                sec_brush,
+            );
+            let max_val = format!("{max_r}%");
+            draw_stepper_control(
+                rt,
+                res,
+                brushes,
+                palette,
+                &StepperSpec {
+                    minus_rect: card_l.max_minus,
+                    val_rect: card_l.max_val,
+                    plus_rect: card_l.max_plus,
+                    value: &max_val,
+                    val_fmt: &res.fmt_button,
+                    val_brush: text_brush,
+                    minus_hovered: state.hovered == SettingsHit::MonitorMaxMinus(i),
+                    plus_hovered: state.hovered == SettingsHit::MonitorMaxPlus(i),
+                },
+            );
+
+            let vcp_override = state
+                .settings
+                .user_vcp_overrides
+                .get(&m.id)
+                .or_else(|| state.settings.user_vcp_overrides.get(&m.key))
+                .copied();
+            let vcp_label = match vcp_override {
+                Some(code) => format!("VCP: 0x{code:02X}"),
+                None => s.vcp_auto_label.to_string(),
+            };
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.vcp_btn,
+                &vcp_label,
+                vcp_override.is_some(),
+                state.hovered == SettingsHit::MonitorCycleVcp(i),
+            );
+
+            let hidden = state
+                .settings
+                .hidden_displays
+                .iter()
+                .any(|k| k == &m.key || k == &m.id);
+            let ddc_off = state
+                .settings
+                .disabled_ddc_displays
+                .iter()
+                .any(|k| k == &m.key || k == &m.id);
+            let hdr_sdr = state
+                .settings
+                .sdr_as_main_slider
+                .iter()
+                .any(|k| k == &m.key || k == &m.id);
+            let gamma = state
+                .settings
+                .gamma_as_main_slider
+                .iter()
+                .any(|k| k == &m.key || k == &m.id);
+            let extend_min = state
+                .settings
+                .extend_minimum_displays
+                .iter()
+                .any(|k| k == &m.key || k == &m.id);
+
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.toggle_hide,
+                if hidden {
+                    &s.hidden_label
+                } else {
+                    &s.hide_label
+                },
+                hidden,
+                state.hovered == SettingsHit::MonitorToggleHide(i),
+            );
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.toggle_disable_ddc,
+                if ddc_off {
+                    &s.ddc_off_label
+                } else {
+                    &s.ddc_on_label
+                },
+                ddc_off,
+                state.hovered == SettingsHit::MonitorToggleDisableDdc(i),
+            );
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.toggle_hdr_sdr,
+                &s.hdr_sdr_label,
+                hdr_sdr,
+                state.hovered == SettingsHit::MonitorToggleHdrSdr(i),
+            );
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.toggle_gamma,
+                &s.gamma_label,
+                gamma,
+                state.hovered == SettingsHit::MonitorToggleGamma(i),
+            );
+            draw_segment_button(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.toggle_extend_min,
+                &s.extend_min_label,
+                extend_min,
+                state.hovered == SettingsHit::MonitorToggleExtendMin(i),
             );
         }
-        draw_text(
-            rt,
-            res,
-            &format!("{badge} · {}", m.connector),
-            &res.fmt_badge,
-            &card_l.badge_rect,
-            sec_brush,
-        );
 
-        let (min_r, max_r) = resolve_remap(state.settings, m);
-        let info = format!(
-            "{}: {}%   ·   {}: {}%   ·   {}: {}/{}",
-            s.brightness_label,
-            m.brightness,
-            s.contrast_label,
-            m.contrast,
-            s.raw_label,
-            m.brightness_raw,
-            m.effective_max()
-        );
-        draw_text(
-            rt,
-            res,
-            &info,
-            &res.fmt_caption,
-            &card_l.info_rect,
-            muted_brush,
-        );
-
-        // Interactive Min / Max brightness steppers
-        draw_text(
-            rt,
-            res,
-            &s.min_label,
-            &res.fmt_caption,
-            &card_l.min_label_rect,
-            sec_brush,
-        );
-        let min_val = format!("{min_r}%");
-        draw_stepper_control(
-            rt,
-            res,
-            brushes,
-            palette,
-            &StepperSpec {
-                minus_rect: card_l.min_minus,
-                val_rect: card_l.min_val,
-                plus_rect: card_l.min_plus,
-                value: &min_val,
-                val_fmt: &res.fmt_button,
-                val_brush: text_brush,
-                minus_hovered: state.hovered == SettingsHit::MonitorMinMinus(i),
-                plus_hovered: state.hovered == SettingsHit::MonitorMinPlus(i),
-            },
-        );
-
-        draw_text(
-            rt,
-            res,
-            &s.max_label,
-            &res.fmt_caption,
-            &card_l.max_label_rect,
-            sec_brush,
-        );
-        let max_val = format!("{max_r}%");
-        draw_stepper_control(
-            rt,
-            res,
-            brushes,
-            palette,
-            &StepperSpec {
-                minus_rect: card_l.max_minus,
-                val_rect: card_l.max_val,
-                plus_rect: card_l.max_plus,
-                value: &max_val,
-                val_fmt: &res.fmt_button,
-                val_brush: text_brush,
-                minus_hovered: state.hovered == SettingsHit::MonitorMaxMinus(i),
-                plus_hovered: state.hovered == SettingsHit::MonitorMaxPlus(i),
-            },
-        );
-
-        let vcp_override = state
-            .settings
-            .user_vcp_overrides
-            .get(&m.id)
-            .or_else(|| state.settings.user_vcp_overrides.get(&m.key))
-            .copied();
-        let vcp_label = match vcp_override {
-            Some(code) => format!("VCP: 0x{code:02X}"),
-            None => s.vcp_auto_label.to_string(),
-        };
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.vcp_btn,
-            &vcp_label,
-            vcp_override.is_some(),
-            state.hovered == SettingsHit::MonitorCycleVcp(i),
-        );
-
-        let hidden = state
-            .settings
-            .hidden_displays
-            .iter()
-            .any(|k| k == &m.key || k == &m.id);
-        let ddc_off = state
-            .settings
-            .disabled_ddc_displays
-            .iter()
-            .any(|k| k == &m.key || k == &m.id);
-        let hdr_sdr = state
-            .settings
-            .sdr_as_main_slider
-            .iter()
-            .any(|k| k == &m.key || k == &m.id);
-        let gamma = state
-            .settings
-            .gamma_as_main_slider
-            .iter()
-            .any(|k| k == &m.key || k == &m.id);
-        let extend_min = state
-            .settings
-            .extend_minimum_displays
-            .iter()
-            .any(|k| k == &m.key || k == &m.id);
-
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.toggle_hide,
-            if hidden {
-                &s.hidden_label
-            } else {
-                &s.hide_label
-            },
-            hidden,
-            state.hovered == SettingsHit::MonitorToggleHide(i),
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.toggle_disable_ddc,
-            if ddc_off {
-                &s.ddc_off_label
-            } else {
-                &s.ddc_on_label
-            },
-            ddc_off,
-            state.hovered == SettingsHit::MonitorToggleDisableDdc(i),
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.toggle_hdr_sdr,
-            &s.hdr_sdr_label,
-            hdr_sdr,
-            state.hovered == SettingsHit::MonitorToggleHdrSdr(i),
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.toggle_gamma,
-            &s.gamma_label,
-            gamma,
-            state.hovered == SettingsHit::MonitorToggleGamma(i),
-        );
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            card_l.toggle_extend_min,
-            &s.extend_min_label,
-            extend_min,
-            state.hovered == SettingsHit::MonitorToggleExtendMin(i),
-        );
-    }
-
-    if state.dragging_monitor.is_some() {
-        if let Some(slot) = state.drag_insert_index {
+        if state.dragging_monitor.is_some()
+            && let Some(slot) = state.drag_insert_index
+        {
             let indicator_y = if layout.monitor_cards.is_empty() {
                 None
             } else if slot == 0 {
@@ -9105,40 +9120,40 @@ unsafe fn draw_tab_monitors(
                 let next_top = layout.monitor_cards[slot].card.top;
                 Some((prev_bot + next_top) * 0.5)
             };
-            if let Some(iy) = indicator_y {
-                if iy >= layout.viewport.top && iy <= layout.viewport.bottom {
-                    if let Some(accent) = brushes.get(rt, palette.accent_fill) {
-                        let line_rect = rect(
-                            layout.content_left,
-                            iy - 1.5,
-                            layout.content_right,
-                            iy + 1.5,
-                        );
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: line_rect,
-                                radiusX: 1.5,
-                                radiusY: 1.5,
-                            },
-                            &accent,
-                        );
-                    }
-                }
+            if let Some(iy) = indicator_y
+                && iy >= layout.viewport.top
+                && iy <= layout.viewport.bottom
+                && let Some(accent) = brushes.get(rt, palette.accent_fill)
+            {
+                let line_rect = rect(
+                    layout.content_left,
+                    iy - 1.5,
+                    layout.content_right,
+                    iy + 1.5,
+                );
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: line_rect,
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    &accent,
+                );
             }
         }
+
+        rt.PopAxisAlignedClip();
+
+        draw_scrollbar(
+            rt,
+            brushes,
+            palette,
+            layout.viewport,
+            layout.scroll_y,
+            layout.max_scroll,
+            layout.is_rtl,
+        );
     }
-
-    rt.PopAxisAlignedClip();
-
-    draw_scrollbar(
-        rt,
-        brushes,
-        palette,
-        layout.viewport,
-        layout.scroll_y,
-        layout.max_scroll,
-        layout.is_rtl,
-    );
 }
 
 unsafe fn draw_tab_features(
@@ -9150,82 +9165,84 @@ unsafe fn draw_tab_features(
     layout: &SettingsLayout,
     tab_brushes: TabBrushes<'_>,
 ) {
-    let text_brush = tab_brushes.text;
-    let muted_brush = tab_brushes.muted;
-    let s = state.strings;
-    let is_rtl = layout.is_rtl;
-    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
-    let items = [
-        (
-            s.feat_contrast_title.as_ref(),
-            s.feat_contrast_desc.as_ref(),
-            layout.toggle_feat_contrast,
-            state.settings.enable_contrast,
-            SettingsHit::ToggleFeatureContrast,
-        ),
-        (
-            s.feat_volume_title.as_ref(),
-            s.feat_volume_desc.as_ref(),
-            layout.toggle_feat_volume,
-            state.settings.enable_volume,
-            SettingsHit::ToggleFeatureVolume,
-        ),
-        (
-            s.feat_input_title.as_ref(),
-            s.feat_input_desc.as_ref(),
-            layout.toggle_feat_input,
-            state.settings.enable_input_switch,
-            SettingsHit::ToggleFeatureInput,
-        ),
-        (
-            s.feat_power_title.as_ref(),
-            s.feat_power_desc.as_ref(),
-            layout.toggle_feat_power,
-            state.settings.enable_power,
-            SettingsHit::ToggleFeaturePower,
-        ),
-    ];
-    for (title, sub, tr, on, hit) in items {
-        let card = rect(
-            layout.content_left,
-            tr.top - 10.0,
-            layout.content_right,
-            tr.bottom + 14.0,
-        );
-        draw_card_bg(rt, brushes, palette, card);
-        let (text_left, text_right) = if is_rtl {
-            (tr.right + 12.0, card.right - 14.0)
-        } else {
-            (card.left + 14.0, tr.left - 12.0)
-        };
-        draw_text(
+    unsafe {
+        let text_brush = tab_brushes.text;
+        let muted_brush = tab_brushes.muted;
+        let s = state.strings;
+        let is_rtl = layout.is_rtl;
+        rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+        let items = [
+            (
+                s.feat_contrast_title.as_ref(),
+                s.feat_contrast_desc.as_ref(),
+                layout.toggle_feat_contrast,
+                state.settings.enable_contrast,
+                SettingsHit::ToggleFeatureContrast,
+            ),
+            (
+                s.feat_volume_title.as_ref(),
+                s.feat_volume_desc.as_ref(),
+                layout.toggle_feat_volume,
+                state.settings.enable_volume,
+                SettingsHit::ToggleFeatureVolume,
+            ),
+            (
+                s.feat_input_title.as_ref(),
+                s.feat_input_desc.as_ref(),
+                layout.toggle_feat_input,
+                state.settings.enable_input_switch,
+                SettingsHit::ToggleFeatureInput,
+            ),
+            (
+                s.feat_power_title.as_ref(),
+                s.feat_power_desc.as_ref(),
+                layout.toggle_feat_power,
+                state.settings.enable_power,
+                SettingsHit::ToggleFeaturePower,
+            ),
+        ];
+        for (title, sub, tr, on, hit) in items {
+            let card = rect(
+                layout.content_left,
+                tr.top - 10.0,
+                layout.content_right,
+                tr.bottom + 14.0,
+            );
+            draw_card_bg(rt, brushes, palette, card);
+            let (text_left, text_right) = if is_rtl {
+                (tr.right + 12.0, card.right - 14.0)
+            } else {
+                (card.left + 14.0, tr.left - 12.0)
+            };
+            draw_text(
+                rt,
+                res,
+                title,
+                &res.fmt_body_semibold,
+                &rect(text_left, card.top + 4.0, text_right, card.top + 26.0),
+                text_brush,
+            );
+            draw_text(
+                rt,
+                res,
+                sub,
+                &res.fmt_caption,
+                &rect(text_left, card.top + 22.0, text_right, card.bottom - 4.0),
+                muted_brush,
+            );
+            draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
+        }
+        rt.PopAxisAlignedClip();
+        draw_scrollbar(
             rt,
-            res,
-            title,
-            &res.fmt_body_semibold,
-            &rect(text_left, card.top + 4.0, text_right, card.top + 26.0),
-            text_brush,
+            brushes,
+            palette,
+            layout.viewport,
+            layout.scroll_y,
+            layout.max_scroll,
+            is_rtl,
         );
-        draw_text(
-            rt,
-            res,
-            sub,
-            &res.fmt_caption,
-            &rect(text_left, card.top + 22.0, text_right, card.bottom - 4.0),
-            muted_brush,
-        );
-        draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
     }
-    rt.PopAxisAlignedClip();
-    draw_scrollbar(
-        rt,
-        brushes,
-        palette,
-        layout.viewport,
-        layout.scroll_y,
-        layout.max_scroll,
-        is_rtl,
-    );
 }
 
 unsafe fn draw_tab_time(
@@ -9237,543 +9254,556 @@ unsafe fn draw_tab_time(
     layout: &SettingsLayout,
     tab_brushes: TabBrushes<'_>,
 ) {
-    let TabBrushes {
-        text: text_brush,
-        sec: sec_brush,
-        muted: muted_brush,
-    } = tab_brushes;
-    let s = state.strings;
-    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
-    if state.settings.adjustment_times.is_empty() {
-        draw_text(
-            rt,
-            res,
-            &s.no_rules_hint,
-            &res.fmt_body,
-            &rect(
-                layout.content_left,
-                80.0 - layout.scroll_y,
-                layout.content_right,
-                118.0 - layout.scroll_y,
-            ),
-            muted_brush,
-        );
-    } else {
-        for (i, row_l) in layout.time_rows.iter().enumerate() {
-            let Some(rule) = state.settings.adjustment_times.get(i) else {
-                break;
-            };
-            if row_l.row.bottom < layout.viewport.top || row_l.row.top > layout.viewport.bottom {
-                continue;
-            }
-            draw_card_bg(rt, brushes, palette, row_l.row);
-            let time_or_offset_val: Cow<'_, str> = if rule.sun_event.is_some() {
-                if rule.offset_minutes == 0 {
-                    Cow::Borrowed("0m")
-                } else {
-                    Cow::Owned(format!("{:+}m", rule.offset_minutes))
+    unsafe {
+        let TabBrushes {
+            text: text_brush,
+            sec: sec_brush,
+            muted: muted_brush,
+        } = tab_brushes;
+        let s = state.strings;
+        rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+        if state.settings.adjustment_times.is_empty() {
+            draw_text(
+                rt,
+                res,
+                &s.no_rules_hint,
+                &res.fmt_body,
+                &rect(
+                    layout.content_left,
+                    80.0 - layout.scroll_y,
+                    layout.content_right,
+                    118.0 - layout.scroll_y,
+                ),
+                muted_brush,
+            );
+        } else {
+            for (i, row_l) in layout.time_rows.iter().enumerate() {
+                let Some(rule) = state.settings.adjustment_times.get(i) else {
+                    break;
+                };
+                if row_l.row.bottom < layout.viewport.top || row_l.row.top > layout.viewport.bottom
+                {
+                    continue;
                 }
-            } else {
-                Cow::Borrowed(rule.time.as_str())
-            };
-            let time_val_brush =
-                if state.hovered == SettingsHit::TimeRuleEditTime(i) && rule.sun_event.is_none() {
+                draw_card_bg(rt, brushes, palette, row_l.row);
+                let time_or_offset_val: Cow<'_, str> = if rule.sun_event.is_some() {
+                    if rule.offset_minutes == 0 {
+                        Cow::Borrowed("0m")
+                    } else {
+                        Cow::Owned(format!("{:+}m", rule.offset_minutes))
+                    }
+                } else {
+                    Cow::Borrowed(rule.time.as_str())
+                };
+                let time_val_brush = if state.hovered == SettingsHit::TimeRuleEditTime(i)
+                    && rule.sun_event.is_none()
+                {
                     brushes
                         .get(rt, palette.accent_text)
                         .unwrap_or_else(|| text_brush.clone())
                 } else {
                     text_brush.clone()
                 };
-            draw_stepper_control(
-                rt,
-                res,
-                brushes,
-                palette,
-                &StepperSpec {
-                    minus_rect: row_l.time_minus,
-                    val_rect: row_l.time_val,
-                    plus_rect: row_l.time_plus,
-                    value: &time_or_offset_val,
-                    val_fmt: &res.fmt_button,
-                    val_brush: &time_val_brush,
-                    minus_hovered: state.hovered == SettingsHit::TimeRuleTimeMinus(i),
-                    plus_hovered: state.hovered == SettingsHit::TimeRuleTimePlus(i),
-                },
-            );
-
-            let bright_val = format!("{}%", rule.brightness);
-            draw_stepper_control(
-                rt,
-                res,
-                brushes,
-                palette,
-                &StepperSpec {
-                    minus_rect: row_l.bright_minus,
-                    val_rect: row_l.bright_val,
-                    plus_rect: row_l.bright_plus,
-                    value: &bright_val,
-                    val_fmt: &res.fmt_button,
-                    val_brush: sec_brush,
-                    minus_hovered: state.hovered == SettingsHit::TimeRuleBrightMinus(i),
-                    plus_hovered: state.hovered == SettingsHit::TimeRuleBrightPlus(i),
-                },
-            );
-
-            let sun_lbl = match rule.sun_event.as_deref().filter(|v| !v.is_empty()) {
-                Some("sunrise") => s.sun_sunrise_label.as_ref(),
-                Some("sunset") => s.sun_sunset_label.as_ref(),
-                Some("goldenHour") => s.sun_golden_hour_label.as_ref(),
-                Some("dusk") => s.sun_dusk_label.as_ref(),
-                Some(other) => other,
-                None => s.sun_fixed_label.as_ref(),
-            };
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                row_l.sun_btn,
-                sun_lbl,
-                rule.sun_event.is_some(),
-                state.hovered == SettingsHit::TimeRuleCycleSun(i),
-            );
-
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                row_l.monitors_btn,
-                &s.time_monitors_label,
-                !row_l.monitor_rows.is_empty() || !rule.individual_monitors.is_empty(),
-                state.hovered == SettingsHit::TimeRuleMonitorsToggle(i),
-            );
-
-            draw_toggle(
-                rt,
-                brushes,
-                palette,
-                row_l.toggle,
-                rule.enabled,
-                state.hovered == SettingsHit::TimeRuleToggle(i),
-            );
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                row_l.remove_btn,
-                "×",
-                false,
-                state.hovered == SettingsHit::TimeRuleRemove(i),
-            );
-
-            for (mi, mrow) in row_l.monitor_rows.iter().enumerate() {
-                let Some(mon) = state.monitors.get(mi) else {
-                    break;
-                };
-                let mon_name = monitor_display_name(mon, state.settings);
-                draw_text(
-                    rt,
-                    res,
-                    mon_name,
-                    &res.fmt_caption,
-                    &mrow.name_rect,
-                    sec_brush,
-                );
-                let overridden = rule
-                    .individual_monitors
-                    .get(&mon.key)
-                    .or_else(|| rule.individual_monitors.get(&mon.id))
-                    .copied();
-                let level = overridden.unwrap_or(rule.brightness);
-                let level_txt = format!("{level}%");
                 draw_stepper_control(
                     rt,
                     res,
                     brushes,
                     palette,
                     &StepperSpec {
-                        minus_rect: mrow.minus,
-                        val_rect: mrow.val,
-                        plus_rect: mrow.plus,
-                        value: &level_txt,
-                        val_fmt: &res.fmt_badge,
-                        val_brush: if overridden.is_some() {
-                            text_brush
-                        } else {
-                            muted_brush
-                        },
-                        minus_hovered: state.hovered == SettingsHit::TimeRuleMonitorMinus(i, mi),
-                        plus_hovered: state.hovered == SettingsHit::TimeRuleMonitorPlus(i, mi),
+                        minus_rect: row_l.time_minus,
+                        val_rect: row_l.time_val,
+                        plus_rect: row_l.time_plus,
+                        value: &time_or_offset_val,
+                        val_fmt: &res.fmt_button,
+                        val_brush: &time_val_brush,
+                        minus_hovered: state.hovered == SettingsHit::TimeRuleTimeMinus(i),
+                        plus_hovered: state.hovered == SettingsHit::TimeRuleTimePlus(i),
                     },
                 );
+
+                let bright_val = format!("{}%", rule.brightness);
+                draw_stepper_control(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    &StepperSpec {
+                        minus_rect: row_l.bright_minus,
+                        val_rect: row_l.bright_val,
+                        plus_rect: row_l.bright_plus,
+                        value: &bright_val,
+                        val_fmt: &res.fmt_button,
+                        val_brush: sec_brush,
+                        minus_hovered: state.hovered == SettingsHit::TimeRuleBrightMinus(i),
+                        plus_hovered: state.hovered == SettingsHit::TimeRuleBrightPlus(i),
+                    },
+                );
+
+                let sun_lbl = match rule.sun_event.as_deref().filter(|v| !v.is_empty()) {
+                    Some("sunrise") => s.sun_sunrise_label.as_ref(),
+                    Some("sunset") => s.sun_sunset_label.as_ref(),
+                    Some("goldenHour") => s.sun_golden_hour_label.as_ref(),
+                    Some("dusk") => s.sun_dusk_label.as_ref(),
+                    Some(other) => other,
+                    None => s.sun_fixed_label.as_ref(),
+                };
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    row_l.sun_btn,
+                    sun_lbl,
+                    rule.sun_event.is_some(),
+                    state.hovered == SettingsHit::TimeRuleCycleSun(i),
+                );
+
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    row_l.monitors_btn,
+                    &s.time_monitors_label,
+                    !row_l.monitor_rows.is_empty() || !rule.individual_monitors.is_empty(),
+                    state.hovered == SettingsHit::TimeRuleMonitorsToggle(i),
+                );
+
+                draw_toggle(
+                    rt,
+                    brushes,
+                    palette,
+                    row_l.toggle,
+                    rule.enabled,
+                    state.hovered == SettingsHit::TimeRuleToggle(i),
+                );
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    row_l.remove_btn,
+                    "×",
+                    false,
+                    state.hovered == SettingsHit::TimeRuleRemove(i),
+                );
+
+                for (mi, mrow) in row_l.monitor_rows.iter().enumerate() {
+                    let Some(mon) = state.monitors.get(mi) else {
+                        break;
+                    };
+                    let mon_name = monitor_display_name(mon, state.settings);
+                    draw_text(
+                        rt,
+                        res,
+                        mon_name,
+                        &res.fmt_caption,
+                        &mrow.name_rect,
+                        sec_brush,
+                    );
+                    let overridden = rule
+                        .individual_monitors
+                        .get(&mon.key)
+                        .or_else(|| rule.individual_monitors.get(&mon.id))
+                        .copied();
+                    let level = overridden.unwrap_or(rule.brightness);
+                    let level_txt = format!("{level}%");
+                    draw_stepper_control(
+                        rt,
+                        res,
+                        brushes,
+                        palette,
+                        &StepperSpec {
+                            minus_rect: mrow.minus,
+                            val_rect: mrow.val,
+                            plus_rect: mrow.plus,
+                            value: &level_txt,
+                            val_fmt: &res.fmt_badge,
+                            val_brush: if overridden.is_some() {
+                                text_brush
+                            } else {
+                                muted_brush
+                            },
+                            minus_hovered: state.hovered
+                                == SettingsHit::TimeRuleMonitorMinus(i, mi),
+                            plus_hovered: state.hovered == SettingsHit::TimeRuleMonitorPlus(i, mi),
+                        },
+                    );
+                }
             }
         }
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.time_add_btn,
+            &s.add_rule_label,
+            false,
+            state.hovered == SettingsHit::TimeRuleAdd,
+        );
+        draw_text(
+            rt,
+            res,
+            &s.lat_label,
+            &res.fmt_caption,
+            &layout.lat_label_rect,
+            sec_brush,
+        );
+        let coords_val_brush = if state.hovered == SettingsHit::SunCalcEditCoords {
+            brushes
+                .get(rt, palette.accent_text)
+                .unwrap_or_else(|| text_brush.clone())
+        } else {
+            text_brush.clone()
+        };
+        let lat_val = format!("{:.2}°", state.settings.suncalc_lat);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.lat_minus,
+                val_rect: layout.lat_val,
+                plus_rect: layout.lat_plus,
+                value: &lat_val,
+                val_fmt: &res.fmt_badge,
+                val_brush: &coords_val_brush,
+                minus_hovered: state.hovered == SettingsHit::SunCalcLatMinus,
+                plus_hovered: state.hovered == SettingsHit::SunCalcLatPlus,
+            },
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.lon_label,
+            &res.fmt_caption,
+            &layout.lon_label_rect,
+            sec_brush,
+        );
+        let lon_val = format!("{:.2}°", state.settings.suncalc_lon);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.lon_minus,
+                val_rect: layout.lon_val,
+                plus_rect: layout.lon_plus,
+                value: &lon_val,
+                val_fmt: &res.fmt_badge,
+                val_brush: &coords_val_brush,
+                minus_hovered: state.hovered == SettingsHit::SunCalcLonMinus,
+                plus_hovered: state.hovered == SettingsHit::SunCalcLonPlus,
+            },
+        );
+
+        // Scheduling options card (transition speed, animated transitions, startup check, wake catch-up, wake window, sensor priority)
+        let card = layout.time_options_card;
+        draw_card_bg(rt, brushes, palette, card);
+        let speed_lbl = match state.settings.adjustment_time_speed {
+            ScheduleTransitionSpeed::Instant => s.speed_instant_label.as_ref(),
+            ScheduleTransitionSpeed::Slow => s.speed_slow_label.as_ref(),
+            ScheduleTransitionSpeed::Medium => s.speed_medium_label.as_ref(),
+            ScheduleTransitionSpeed::Fast => s.speed_fast_label.as_ref(),
+            ScheduleTransitionSpeed::VeryFast => s.speed_very_fast_label.as_ref(),
+        };
+        draw_text(
+            rt,
+            res,
+            &s.time_transition_label,
+            &res.fmt_caption,
+            &layout.time_speed_label_rect,
+            sec_brush,
+        );
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.time_speed_btn,
+            speed_lbl,
+            state.settings.adjustment_time_speed != ScheduleTransitionSpeed::Instant,
+            state.hovered == SettingsHit::TimeSpeedCycle,
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_animate_label,
+            &res.fmt_caption,
+            &layout.time_animate_label_rect,
+            sec_brush,
+        );
+        draw_text(
+            rt,
+            res,
+            &s.time_animate_hint,
+            &res.fmt_caption,
+            &layout.time_animate_hint_rect,
+            muted_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.time_animate_toggle,
+            state.settings.adjustment_time_animate,
+            state.hovered == SettingsHit::TimeToggleAnimate,
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_startup_check_label,
+            &res.fmt_caption,
+            &layout.time_startup_label_rect,
+            sec_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.time_startup_toggle,
+            state.settings.check_time_at_startup,
+            state.hovered == SettingsHit::TimeToggleStartupCheck,
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_wake_catchup_label,
+            &res.fmt_caption,
+            &layout.time_wake_label_rect,
+            sec_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.time_wake_toggle,
+            state.settings.check_time_at_startup_after_sleep,
+            state.hovered == SettingsHit::TimeToggleWakeCatchup,
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_wake_window_label,
+            &res.fmt_caption,
+            &layout.time_wake_window_label_rect,
+            sec_brush,
+        );
+        let wake_win_val = format!("{}m", state.settings.wake_catchup_window_minutes);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.time_wake_window_minus,
+                val_rect: stepper_val_rect(
+                    layout.time_wake_window_minus,
+                    layout.time_wake_window_plus,
+                ),
+                plus_rect: layout.time_wake_window_plus,
+                value: &wake_win_val,
+                val_fmt: &res.fmt_badge,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::TimeWakeWindowMinus,
+                plus_hovered: state.hovered == SettingsHit::TimeWakeWindowPlus,
+            },
+        );
+
+        let prio_lbl = match state.settings.automation_priority {
+            AutomationPriority::LightSensorWithScheduleFallback => {
+                s.time_priority_sensor_fallback_label.as_ref()
+            }
+            AutomationPriority::ScheduleOverridesLightSensor => {
+                s.time_priority_schedule_first_label.as_ref()
+            }
+            AutomationPriority::ScheduleCapsLightSensor => {
+                s.time_priority_schedule_caps_label.as_ref()
+            }
+        };
+        draw_text(
+            rt,
+            res,
+            &s.time_sensor_mode_label,
+            &res.fmt_caption,
+            &layout.time_priority_label_rect,
+            sec_brush,
+        );
+        draw_text(
+            rt,
+            res,
+            &s.time_priority_hint,
+            &res.fmt_caption,
+            &layout.time_priority_hint_rect,
+            muted_brush,
+        );
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.time_priority_btn,
+            prio_lbl,
+            true,
+            state.hovered == SettingsHit::TimePriorityCycle,
+        );
+
+        // Idle Detection & Fullscreen Pause card
+        draw_card_bg(rt, brushes, palette, layout.time_idle_card);
+        draw_text(
+            rt,
+            res,
+            &s.time_idle_title,
+            &res.fmt_body_semibold,
+            &layout.time_idle_title_rect,
+            text_brush,
+        );
+        draw_text(
+            rt,
+            res,
+            &s.time_idle_enable_label,
+            &res.fmt_caption,
+            &layout.time_idle_enable_label_rect,
+            sec_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.time_idle_enable_toggle,
+            state.settings.idle_detection_enabled,
+            state.hovered == SettingsHit::TimeToggleIdleDetection,
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_idle_timeout_label,
+            &res.fmt_caption,
+            &layout.time_idle_timeout_label_rect,
+            sec_brush,
+        );
+        let idle_timeout_val = format!("{}m", state.settings.idle_timeout_minutes);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.time_idle_timeout_minus,
+                val_rect: stepper_val_rect(
+                    layout.time_idle_timeout_minus,
+                    layout.time_idle_timeout_plus,
+                ),
+                plus_rect: layout.time_idle_timeout_plus,
+                value: &idle_timeout_val,
+                val_fmt: &res.fmt_badge,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::TimeIdleTimeoutMinus,
+                plus_hovered: state.hovered == SettingsHit::TimeIdleTimeoutPlus,
+            },
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_idle_bright_label,
+            &res.fmt_caption,
+            &layout.time_idle_bright_label_rect,
+            sec_brush,
+        );
+        let idle_bright_val = format!("{}%", state.settings.idle_brightness);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.time_idle_bright_minus,
+                val_rect: stepper_val_rect(
+                    layout.time_idle_bright_minus,
+                    layout.time_idle_bright_plus,
+                ),
+                plus_rect: layout.time_idle_bright_plus,
+                value: &idle_bright_val,
+                val_fmt: &res.fmt_badge,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::TimeIdleBrightnessMinus,
+                plus_hovered: state.hovered == SettingsHit::TimeIdleBrightnessPlus,
+            },
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_idle_fs_label,
+            &res.fmt_caption,
+            &layout.time_idle_fs_label_rect,
+            sec_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.time_idle_fs_toggle,
+            state.settings.idle_block_fullscreen,
+            state.hovered == SettingsHit::TimeToggleIdleBlockFullscreen,
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_idle_media_label,
+            &res.fmt_caption,
+            &layout.time_idle_media_label_rect,
+            sec_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.time_idle_media_toggle,
+            state.settings.idle_block_media,
+            state.hovered == SettingsHit::TimeToggleIdleBlockMedia,
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_pause_fs_label,
+            &res.fmt_caption,
+            &layout.time_pause_fs_label_rect,
+            sec_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.time_pause_fs_toggle,
+            state.settings.pause_automation_in_fullscreen,
+            state.hovered == SettingsHit::TimeTogglePauseFullscreen,
+        );
+
+        rt.PopAxisAlignedClip();
+
+        draw_scrollbar(
+            rt,
+            brushes,
+            palette,
+            layout.viewport,
+            layout.scroll_y,
+            layout.max_scroll,
+            layout.is_rtl,
+        );
     }
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.time_add_btn,
-        &s.add_rule_label,
-        false,
-        state.hovered == SettingsHit::TimeRuleAdd,
-    );
-    draw_text(
-        rt,
-        res,
-        &s.lat_label,
-        &res.fmt_caption,
-        &layout.lat_label_rect,
-        sec_brush,
-    );
-    let coords_val_brush = if state.hovered == SettingsHit::SunCalcEditCoords {
-        brushes
-            .get(rt, palette.accent_text)
-            .unwrap_or_else(|| text_brush.clone())
-    } else {
-        text_brush.clone()
-    };
-    let lat_val = format!("{:.2}°", state.settings.suncalc_lat);
-    draw_stepper_control(
-        rt,
-        res,
-        brushes,
-        palette,
-        &StepperSpec {
-            minus_rect: layout.lat_minus,
-            val_rect: layout.lat_val,
-            plus_rect: layout.lat_plus,
-            value: &lat_val,
-            val_fmt: &res.fmt_badge,
-            val_brush: &coords_val_brush,
-            minus_hovered: state.hovered == SettingsHit::SunCalcLatMinus,
-            plus_hovered: state.hovered == SettingsHit::SunCalcLatPlus,
-        },
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.lon_label,
-        &res.fmt_caption,
-        &layout.lon_label_rect,
-        sec_brush,
-    );
-    let lon_val = format!("{:.2}°", state.settings.suncalc_lon);
-    draw_stepper_control(
-        rt,
-        res,
-        brushes,
-        palette,
-        &StepperSpec {
-            minus_rect: layout.lon_minus,
-            val_rect: layout.lon_val,
-            plus_rect: layout.lon_plus,
-            value: &lon_val,
-            val_fmt: &res.fmt_badge,
-            val_brush: &coords_val_brush,
-            minus_hovered: state.hovered == SettingsHit::SunCalcLonMinus,
-            plus_hovered: state.hovered == SettingsHit::SunCalcLonPlus,
-        },
-    );
-
-    // Scheduling options card (transition speed, animated transitions, startup check, wake catch-up, wake window, sensor priority)
-    let card = layout.time_options_card;
-    draw_card_bg(rt, brushes, palette, card);
-    let speed_lbl = match state.settings.adjustment_time_speed {
-        ScheduleTransitionSpeed::Instant => s.speed_instant_label.as_ref(),
-        ScheduleTransitionSpeed::Slow => s.speed_slow_label.as_ref(),
-        ScheduleTransitionSpeed::Medium => s.speed_medium_label.as_ref(),
-        ScheduleTransitionSpeed::Fast => s.speed_fast_label.as_ref(),
-        ScheduleTransitionSpeed::VeryFast => s.speed_very_fast_label.as_ref(),
-    };
-    draw_text(
-        rt,
-        res,
-        &s.time_transition_label,
-        &res.fmt_caption,
-        &layout.time_speed_label_rect,
-        sec_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.time_speed_btn,
-        speed_lbl,
-        state.settings.adjustment_time_speed != ScheduleTransitionSpeed::Instant,
-        state.hovered == SettingsHit::TimeSpeedCycle,
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_animate_label,
-        &res.fmt_caption,
-        &layout.time_animate_label_rect,
-        sec_brush,
-    );
-    draw_text(
-        rt,
-        res,
-        &s.time_animate_hint,
-        &res.fmt_caption,
-        &layout.time_animate_hint_rect,
-        muted_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.time_animate_toggle,
-        state.settings.adjustment_time_animate,
-        state.hovered == SettingsHit::TimeToggleAnimate,
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_startup_check_label,
-        &res.fmt_caption,
-        &layout.time_startup_label_rect,
-        sec_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.time_startup_toggle,
-        state.settings.check_time_at_startup,
-        state.hovered == SettingsHit::TimeToggleStartupCheck,
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_wake_catchup_label,
-        &res.fmt_caption,
-        &layout.time_wake_label_rect,
-        sec_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.time_wake_toggle,
-        state.settings.check_time_at_startup_after_sleep,
-        state.hovered == SettingsHit::TimeToggleWakeCatchup,
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_wake_window_label,
-        &res.fmt_caption,
-        &layout.time_wake_window_label_rect,
-        sec_brush,
-    );
-    let wake_win_val = format!("{}m", state.settings.wake_catchup_window_minutes);
-    draw_stepper_control(
-        rt,
-        res,
-        brushes,
-        palette,
-        &StepperSpec {
-            minus_rect: layout.time_wake_window_minus,
-            val_rect: stepper_val_rect(layout.time_wake_window_minus, layout.time_wake_window_plus),
-            plus_rect: layout.time_wake_window_plus,
-            value: &wake_win_val,
-            val_fmt: &res.fmt_badge,
-            val_brush: text_brush,
-            minus_hovered: state.hovered == SettingsHit::TimeWakeWindowMinus,
-            plus_hovered: state.hovered == SettingsHit::TimeWakeWindowPlus,
-        },
-    );
-
-    let prio_lbl = match state.settings.automation_priority {
-        AutomationPriority::LightSensorWithScheduleFallback => {
-            s.time_priority_sensor_fallback_label.as_ref()
-        }
-        AutomationPriority::ScheduleOverridesLightSensor => {
-            s.time_priority_schedule_first_label.as_ref()
-        }
-        AutomationPriority::ScheduleCapsLightSensor => s.time_priority_schedule_caps_label.as_ref(),
-    };
-    draw_text(
-        rt,
-        res,
-        &s.time_sensor_mode_label,
-        &res.fmt_caption,
-        &layout.time_priority_label_rect,
-        sec_brush,
-    );
-    draw_text(
-        rt,
-        res,
-        &s.time_priority_hint,
-        &res.fmt_caption,
-        &layout.time_priority_hint_rect,
-        muted_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.time_priority_btn,
-        prio_lbl,
-        true,
-        state.hovered == SettingsHit::TimePriorityCycle,
-    );
-
-    // Idle Detection & Fullscreen Pause card
-    draw_card_bg(rt, brushes, palette, layout.time_idle_card);
-    draw_text(
-        rt,
-        res,
-        &s.time_idle_title,
-        &res.fmt_body_semibold,
-        &layout.time_idle_title_rect,
-        text_brush,
-    );
-    draw_text(
-        rt,
-        res,
-        &s.time_idle_enable_label,
-        &res.fmt_caption,
-        &layout.time_idle_enable_label_rect,
-        sec_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.time_idle_enable_toggle,
-        state.settings.idle_detection_enabled,
-        state.hovered == SettingsHit::TimeToggleIdleDetection,
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_idle_timeout_label,
-        &res.fmt_caption,
-        &layout.time_idle_timeout_label_rect,
-        sec_brush,
-    );
-    let idle_timeout_val = format!("{}m", state.settings.idle_timeout_minutes);
-    draw_stepper_control(
-        rt,
-        res,
-        brushes,
-        palette,
-        &StepperSpec {
-            minus_rect: layout.time_idle_timeout_minus,
-            val_rect: stepper_val_rect(
-                layout.time_idle_timeout_minus,
-                layout.time_idle_timeout_plus,
-            ),
-            plus_rect: layout.time_idle_timeout_plus,
-            value: &idle_timeout_val,
-            val_fmt: &res.fmt_badge,
-            val_brush: text_brush,
-            minus_hovered: state.hovered == SettingsHit::TimeIdleTimeoutMinus,
-            plus_hovered: state.hovered == SettingsHit::TimeIdleTimeoutPlus,
-        },
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_idle_bright_label,
-        &res.fmt_caption,
-        &layout.time_idle_bright_label_rect,
-        sec_brush,
-    );
-    let idle_bright_val = format!("{}%", state.settings.idle_brightness);
-    draw_stepper_control(
-        rt,
-        res,
-        brushes,
-        palette,
-        &StepperSpec {
-            minus_rect: layout.time_idle_bright_minus,
-            val_rect: stepper_val_rect(layout.time_idle_bright_minus, layout.time_idle_bright_plus),
-            plus_rect: layout.time_idle_bright_plus,
-            value: &idle_bright_val,
-            val_fmt: &res.fmt_badge,
-            val_brush: text_brush,
-            minus_hovered: state.hovered == SettingsHit::TimeIdleBrightnessMinus,
-            plus_hovered: state.hovered == SettingsHit::TimeIdleBrightnessPlus,
-        },
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_idle_fs_label,
-        &res.fmt_caption,
-        &layout.time_idle_fs_label_rect,
-        sec_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.time_idle_fs_toggle,
-        state.settings.idle_block_fullscreen,
-        state.hovered == SettingsHit::TimeToggleIdleBlockFullscreen,
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_idle_media_label,
-        &res.fmt_caption,
-        &layout.time_idle_media_label_rect,
-        sec_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.time_idle_media_toggle,
-        state.settings.idle_block_media,
-        state.hovered == SettingsHit::TimeToggleIdleBlockMedia,
-    );
-
-    draw_text(
-        rt,
-        res,
-        &s.time_pause_fs_label,
-        &res.fmt_caption,
-        &layout.time_pause_fs_label_rect,
-        sec_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.time_pause_fs_toggle,
-        state.settings.pause_automation_in_fullscreen,
-        state.hovered == SettingsHit::TimeTogglePauseFullscreen,
-    );
-
-    rt.PopAxisAlignedClip();
-
-    draw_scrollbar(
-        rt,
-        brushes,
-        palette,
-        layout.viewport,
-        layout.scroll_y,
-        layout.max_scroll,
-        layout.is_rtl,
-    );
 }
 
 pub fn hotkey_action_label<'a>(action: &'a str, s: &'a PanelStrings) -> &'a str {
@@ -9816,104 +9846,107 @@ unsafe fn draw_tab_hotkeys(
     layout: &SettingsLayout,
     tab_brushes: TabBrushes<'_>,
 ) {
-    let TabBrushes {
-        text: text_brush,
-        sec: sec_brush,
-        muted: muted_brush,
-    } = tab_brushes;
-    let s = state.strings;
+    unsafe {
+        let TabBrushes {
+            text: text_brush,
+            sec: sec_brush,
+            muted: muted_brush,
+        } = tab_brushes;
+        let s = state.strings;
 
-    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+        rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    draw_text(
-        rt,
-        res,
-        &s.hotkeys_break_linked_label,
-        &res.fmt_body,
-        &row_label_rect(
-            layout.content_left,
-            layout.content_right,
-            layout.toggle_hotkeys_break_linked,
-            layout.is_rtl,
-            3.0,
-        ),
-        text_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.toggle_hotkeys_break_linked,
-        state.settings.hotkeys_break_linked_levels,
-        state.hovered == SettingsHit::ToggleHotkeysBreakLinked,
-    );
-
-    if state.settings.hotkeys.is_empty() && state.pending_hotkey_draft.is_none() {
-        let empty_top = layout.toggle_hotkeys_break_linked.bottom + 14.0;
-        draw_card_bg(
-            rt,
-            brushes,
-            palette,
-            rect(
-                layout.content_left,
-                empty_top,
-                layout.content_right,
-                empty_top + 76.0,
-            ),
-        );
         draw_text(
             rt,
             res,
-            &s.default_hotkeys_title,
-            &res.fmt_body_semibold,
-            &rect(
-                layout.content_left + 14.0,
-                empty_top + 12.0,
-                layout.content_right - 14.0,
-                empty_top + 36.0,
+            &s.hotkeys_break_linked_label,
+            &res.fmt_body,
+            &row_label_rect(
+                layout.content_left,
+                layout.content_right,
+                layout.toggle_hotkeys_break_linked,
+                layout.is_rtl,
+                3.0,
             ),
             text_brush,
         );
-        draw_text(
+        draw_toggle(
             rt,
-            res,
-            &s.default_hotkeys_desc,
-            &res.fmt_caption,
-            &rect(
-                layout.content_left + 14.0,
-                empty_top + 36.0,
-                layout.content_right - 14.0,
-                empty_top + 70.0,
-            ),
-            muted_brush,
+            brushes,
+            palette,
+            layout.toggle_hotkeys_break_linked,
+            state.settings.hotkeys_break_linked_levels,
+            state.hovered == SettingsHit::ToggleHotkeysBreakLinked,
         );
-    } else {
-        for (i, row_l) in layout.hotkey_rows.iter().enumerate() {
-            let Some(hk) = state.settings.hotkeys.get(i).or_else(|| {
-                (i == state.settings.hotkeys.len())
-                    .then_some(state.pending_hotkey_draft)
-                    .flatten()
-            }) else {
-                break;
-            };
-            if row_l.row.bottom < layout.viewport.top || row_l.row.top > layout.viewport.bottom {
-                continue;
-            }
-            let is_capturing = state.capturing_hotkey == Some(i);
-            let status = state
-                .hotkey_statuses
-                .get(i)
-                .copied()
-                .unwrap_or(HotkeyRegStatus::Registered);
-            let conflict_msg = if is_capturing {
-                None
-            } else {
-                status.warning_text()
-            };
 
-            draw_card_bg(rt, brushes, palette, row_l.row);
-            if conflict_msg.is_some() {
-                if let Some(wb) = brushes.get(rt, with_alpha(palette.status_warn, 0.72)) {
+        if state.settings.hotkeys.is_empty() && state.pending_hotkey_draft.is_none() {
+            let empty_top = layout.toggle_hotkeys_break_linked.bottom + 14.0;
+            draw_card_bg(
+                rt,
+                brushes,
+                palette,
+                rect(
+                    layout.content_left,
+                    empty_top,
+                    layout.content_right,
+                    empty_top + 76.0,
+                ),
+            );
+            draw_text(
+                rt,
+                res,
+                &s.default_hotkeys_title,
+                &res.fmt_body_semibold,
+                &rect(
+                    layout.content_left + 14.0,
+                    empty_top + 12.0,
+                    layout.content_right - 14.0,
+                    empty_top + 36.0,
+                ),
+                text_brush,
+            );
+            draw_text(
+                rt,
+                res,
+                &s.default_hotkeys_desc,
+                &res.fmt_caption,
+                &rect(
+                    layout.content_left + 14.0,
+                    empty_top + 36.0,
+                    layout.content_right - 14.0,
+                    empty_top + 70.0,
+                ),
+                muted_brush,
+            );
+        } else {
+            for (i, row_l) in layout.hotkey_rows.iter().enumerate() {
+                let Some(hk) = state.settings.hotkeys.get(i).or_else(|| {
+                    (i == state.settings.hotkeys.len())
+                        .then_some(state.pending_hotkey_draft)
+                        .flatten()
+                }) else {
+                    break;
+                };
+                if row_l.row.bottom < layout.viewport.top || row_l.row.top > layout.viewport.bottom
+                {
+                    continue;
+                }
+                let is_capturing = state.capturing_hotkey == Some(i);
+                let status = state
+                    .hotkey_statuses
+                    .get(i)
+                    .copied()
+                    .unwrap_or(HotkeyRegStatus::Registered);
+                let conflict_msg = if is_capturing {
+                    None
+                } else {
+                    status.warning_text()
+                };
+
+                draw_card_bg(rt, brushes, palette, row_l.row);
+                if conflict_msg.is_some()
+                    && let Some(wb) = brushes.get(rt, with_alpha(palette.status_warn, 0.72))
+                {
                     rt.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: row_l.row,
@@ -9925,288 +9958,297 @@ unsafe fn draw_tab_hotkeys(
                         None,
                     );
                 }
-            }
 
-            let name_draw_rect = if is_capturing {
-                &row_l.name_capture_rect
-            } else {
-                &row_l.name_rect
-            };
-            draw_text(
-                rt,
-                res,
-                &hk.name,
-                &res.fmt_body_semibold,
-                name_draw_rect,
-                text_brush,
-            );
-
-            if is_capturing {
+                let name_draw_rect = if is_capturing {
+                    &row_l.name_capture_rect
+                } else {
+                    &row_l.name_rect
+                };
                 draw_text(
                     rt,
                     res,
-                    &s.hotkey_esc_cancel_label,
-                    &res.fmt_caption,
-                    &row_l.cancel_hint_rect,
-                    muted_brush,
+                    &hk.name,
+                    &res.fmt_body_semibold,
+                    name_draw_rect,
+                    text_brush,
                 );
-            }
 
-            // Interactive accelerator badge
-            let badge_hovered = state.hovered == SettingsHit::HotkeyBadge(i);
-            let badge_rr = D2D1_ROUNDED_RECT {
-                rect: row_l.badge_rect,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            };
-            if is_capturing {
-                let outer_rr = D2D1_ROUNDED_RECT {
-                    rect: rect(
-                        row_l.badge_rect.left - 2.0,
-                        row_l.badge_rect.top - 2.0,
-                        row_l.badge_rect.right + 2.0,
-                        row_l.badge_rect.bottom + 2.0,
-                    ),
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                if let Some(ring_b) = brushes.get(rt, palette.hotkey_ring_border) {
-                    rt.DrawRoundedRectangle(&outer_rr, &ring_b, 2.0, None);
+                if is_capturing {
+                    draw_text(
+                        rt,
+                        res,
+                        &s.hotkey_esc_cancel_label,
+                        &res.fmt_caption,
+                        &row_l.cancel_hint_rect,
+                        muted_brush,
+                    );
                 }
-            }
-            if let Some(bg) = brushes.get(rt, palette.badge_bg) {
-                rt.FillRoundedRectangle(&badge_rr, &bg);
-            }
-            let badge_border_col = if is_capturing {
-                palette.hotkey_ring_border
-            } else if conflict_msg.is_some() {
-                palette.status_warn_border
-            } else if badge_hovered {
-                palette.hotkey_ring_border
-            } else {
-                palette.button_border
-            };
-            if let Some(bb) = brushes.get(rt, badge_border_col) {
-                rt.DrawRoundedRectangle(&badge_rr, &bb, if is_capturing { 1.5 } else { 1.0 }, None);
-            }
-            let badge_text = if is_capturing {
-                s.hotkey_press_keys_hint.as_ref()
-            } else if hk.accelerator.trim().is_empty() {
-                s.hotkey_click_to_bind_label.as_ref()
-            } else {
-                hk.accelerator.as_str()
-            };
-            let badge_text_brush = if is_capturing {
-                brushes
-                    .get(rt, palette.accent_text)
-                    .unwrap_or_else(|| text_brush.clone())
-            } else if conflict_msg.is_some() {
-                brushes
-                    .get(rt, palette.status_warn)
-                    .unwrap_or_else(|| text_brush.clone())
-            } else if !hk.enabled || hk.accelerator.trim().is_empty() {
-                muted_brush.clone()
-            } else {
-                text_brush.clone()
-            };
-            draw_text(
-                rt,
-                res,
-                badge_text,
-                &res.fmt_badge,
-                &row_l.badge_rect,
-                &badge_text_brush,
-            );
 
-            draw_toggle(
-                rt,
-                brushes,
-                palette,
-                row_l.toggle,
-                hk.enabled,
-                state.hovered == SettingsHit::HotkeyToggle(i),
-            );
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                row_l.remove_btn,
-                "×",
-                false,
-                state.hovered == SettingsHit::HotkeyRemove(i),
-            );
-
-            // Second line: inline action, target monitor, and preset controls
-            draw_segment_button(
-                rt,
-                res,
-                brushes,
-                palette,
-                row_l.action_btn,
-                hotkey_action_label(&hk.action, s),
-                false,
-                state.hovered == SettingsHit::HotkeyCycleAction(i),
-            );
-
-            if hotkey_action_has_target(&hk.action) {
-                let target_lbl: Cow<'_, str> = match hk.target_monitor.as_deref() {
-                    None => Cow::Borrowed(s.all_displays_label.as_ref()),
-                    Some(ACTIVE_MONITOR_TARGET) => Cow::Borrowed(s.active_monitor_label.as_ref()),
-                    Some(key) => {
-                        if let Some(m) = state.monitors.iter().find(|m| m.key == key || m.id == key)
-                        {
-                            Cow::Borrowed(monitor_display_name(m, state.settings))
-                        } else {
-                            Cow::Borrowed(key)
-                        }
-                    }
+                // Interactive accelerator badge
+                let badge_hovered = state.hovered == SettingsHit::HotkeyBadge(i);
+                let badge_rr = D2D1_ROUNDED_RECT {
+                    rect: row_l.badge_rect,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
                 };
+                if is_capturing {
+                    let outer_rr = D2D1_ROUNDED_RECT {
+                        rect: rect(
+                            row_l.badge_rect.left - 2.0,
+                            row_l.badge_rect.top - 2.0,
+                            row_l.badge_rect.right + 2.0,
+                            row_l.badge_rect.bottom + 2.0,
+                        ),
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    if let Some(ring_b) = brushes.get(rt, palette.hotkey_ring_border) {
+                        rt.DrawRoundedRectangle(&outer_rr, &ring_b, 2.0, None);
+                    }
+                }
+                if let Some(bg) = brushes.get(rt, palette.badge_bg) {
+                    rt.FillRoundedRectangle(&badge_rr, &bg);
+                }
+                let badge_border_col = if is_capturing {
+                    palette.hotkey_ring_border
+                } else if conflict_msg.is_some() {
+                    palette.status_warn_border
+                } else if badge_hovered {
+                    palette.hotkey_ring_border
+                } else {
+                    palette.button_border
+                };
+                if let Some(bb) = brushes.get(rt, badge_border_col) {
+                    rt.DrawRoundedRectangle(
+                        &badge_rr,
+                        &bb,
+                        if is_capturing { 1.5 } else { 1.0 },
+                        None,
+                    );
+                }
+                let badge_text = if is_capturing {
+                    s.hotkey_press_keys_hint.as_ref()
+                } else if hk.accelerator.trim().is_empty() {
+                    s.hotkey_click_to_bind_label.as_ref()
+                } else {
+                    hk.accelerator.as_str()
+                };
+                let badge_text_brush = if is_capturing {
+                    brushes
+                        .get(rt, palette.accent_text)
+                        .unwrap_or_else(|| text_brush.clone())
+                } else if conflict_msg.is_some() {
+                    brushes
+                        .get(rt, palette.status_warn)
+                        .unwrap_or_else(|| text_brush.clone())
+                } else if !hk.enabled || hk.accelerator.trim().is_empty() {
+                    muted_brush.clone()
+                } else {
+                    text_brush.clone()
+                };
+                draw_text(
+                    rt,
+                    res,
+                    badge_text,
+                    &res.fmt_badge,
+                    &row_l.badge_rect,
+                    &badge_text_brush,
+                );
+
+                draw_toggle(
+                    rt,
+                    brushes,
+                    palette,
+                    row_l.toggle,
+                    hk.enabled,
+                    state.hovered == SettingsHit::HotkeyToggle(i),
+                );
                 draw_segment_button(
                     rt,
                     res,
                     brushes,
                     palette,
-                    row_l.target_btn,
-                    &target_lbl,
-                    hk.target_monitor.is_some(),
-                    state.hovered == SettingsHit::HotkeyCycleTarget(i),
+                    row_l.remove_btn,
+                    "×",
+                    false,
+                    state.hovered == SettingsHit::HotkeyRemove(i),
                 );
-            }
 
-            if hotkey_action_has_preset(&hk.action) {
-                let preset_text = match hk.action.as_str() {
-                    "set_brightness" => format!("{}%", hk.brightness_value.min(100)),
-                    "set_input" => format_input_source_short(hk.input_code.unwrap_or(0x11)),
-                    "set_vcp" => format!(
-                        "0x{:02X}={}",
-                        hk.vcp_code.unwrap_or(0x12),
-                        hk.vcp_value.unwrap_or(50)
-                    ),
-                    _ => format_cycle_presets_compact(&hk.cycle_presets),
-                };
-                let preset_val_brush =
-                    if hk.action == "set_vcp" && state.hovered == SettingsHit::HotkeyEditVcp(i) {
+                // Second line: inline action, target monitor, and preset controls
+                draw_segment_button(
+                    rt,
+                    res,
+                    brushes,
+                    palette,
+                    row_l.action_btn,
+                    hotkey_action_label(&hk.action, s),
+                    false,
+                    state.hovered == SettingsHit::HotkeyCycleAction(i),
+                );
+
+                if hotkey_action_has_target(&hk.action) {
+                    let target_lbl: Cow<'_, str> = match hk.target_monitor.as_deref() {
+                        None => Cow::Borrowed(s.all_displays_label.as_ref()),
+                        Some(ACTIVE_MONITOR_TARGET) => {
+                            Cow::Borrowed(s.active_monitor_label.as_ref())
+                        }
+                        Some(key) => {
+                            if let Some(m) =
+                                state.monitors.iter().find(|m| m.key == key || m.id == key)
+                            {
+                                Cow::Borrowed(monitor_display_name(m, state.settings))
+                            } else {
+                                Cow::Borrowed(key)
+                            }
+                        }
+                    };
+                    draw_segment_button(
+                        rt,
+                        res,
+                        brushes,
+                        palette,
+                        row_l.target_btn,
+                        &target_lbl,
+                        hk.target_monitor.is_some(),
+                        state.hovered == SettingsHit::HotkeyCycleTarget(i),
+                    );
+                }
+
+                if hotkey_action_has_preset(&hk.action) {
+                    let preset_text = match hk.action.as_str() {
+                        "set_brightness" => format!("{}%", hk.brightness_value.min(100)),
+                        "set_input" => format_input_source_short(hk.input_code.unwrap_or(0x11)),
+                        "set_vcp" => format!(
+                            "0x{:02X}={}",
+                            hk.vcp_code.unwrap_or(0x12),
+                            hk.vcp_value.unwrap_or(50)
+                        ),
+                        _ => format_cycle_presets_compact(&hk.cycle_presets),
+                    };
+                    let preset_val_brush = if hk.action == "set_vcp"
+                        && state.hovered == SettingsHit::HotkeyEditVcp(i)
+                    {
                         brushes
                             .get(rt, palette.accent_text)
                             .unwrap_or_else(|| sec_brush.clone())
                     } else {
                         sec_brush.clone()
                     };
-                draw_stepper_control(
-                    rt,
-                    res,
-                    brushes,
-                    palette,
-                    &StepperSpec {
-                        minus_rect: row_l.preset_minus,
-                        val_rect: row_l.preset_val,
-                        plus_rect: row_l.preset_plus,
-                        value: &preset_text,
-                        val_fmt: &res.fmt_badge,
-                        val_brush: &preset_val_brush,
-                        minus_hovered: state.hovered == SettingsHit::HotkeyPresetMinus(i),
-                        plus_hovered: state.hovered == SettingsHit::HotkeyPresetPlus(i),
-                    },
-                );
-            }
-
-            // Inline conflict warning strip beneath the row controls
-            if let Some(warn_msg) = conflict_msg {
-                if let Some(div_b) = brushes.get(rt, with_alpha(palette.divider, 0.6)) {
-                    rt.DrawLine(
-                        D2D_POINT_2F {
-                            x: row_l.row.left + 12.0,
-                            y: row_l.conflict_div_y,
+                    draw_stepper_control(
+                        rt,
+                        res,
+                        brushes,
+                        palette,
+                        &StepperSpec {
+                            minus_rect: row_l.preset_minus,
+                            val_rect: row_l.preset_val,
+                            plus_rect: row_l.preset_plus,
+                            value: &preset_text,
+                            val_fmt: &res.fmt_badge,
+                            val_brush: &preset_val_brush,
+                            minus_hovered: state.hovered == SettingsHit::HotkeyPresetMinus(i),
+                            plus_hovered: state.hovered == SettingsHit::HotkeyPresetPlus(i),
                         },
-                        D2D_POINT_2F {
-                            x: row_l.row.right - 12.0,
-                            y: row_l.conflict_div_y,
-                        },
-                        &div_b,
-                        1.0,
-                        None,
                     );
                 }
-                let warn_brush = brushes
-                    .get(rt, palette.status_warn)
-                    .unwrap_or_else(|| text_brush.clone());
-                draw_text(
-                    rt,
-                    res,
-                    warn_msg,
-                    &res.fmt_caption,
-                    &row_l.conflict_text_rect,
-                    &warn_brush,
-                );
+
+                // Inline conflict warning strip beneath the row controls
+                if let Some(warn_msg) = conflict_msg {
+                    if let Some(div_b) = brushes.get(rt, with_alpha(palette.divider, 0.6)) {
+                        rt.DrawLine(
+                            D2D_POINT_2F {
+                                x: row_l.row.left + 12.0,
+                                y: row_l.conflict_div_y,
+                            },
+                            D2D_POINT_2F {
+                                x: row_l.row.right - 12.0,
+                                y: row_l.conflict_div_y,
+                            },
+                            &div_b,
+                            1.0,
+                            None,
+                        );
+                    }
+                    let warn_brush = brushes
+                        .get(rt, palette.status_warn)
+                        .unwrap_or_else(|| text_brush.clone());
+                    draw_text(
+                        rt,
+                        res,
+                        warn_msg,
+                        &res.fmt_caption,
+                        &row_l.conflict_text_rect,
+                        &warn_brush,
+                    );
+                }
             }
         }
-    }
 
-    rt.PopAxisAlignedClip();
+        rt.PopAxisAlignedClip();
 
-    draw_scrollbar(
-        rt,
-        brushes,
-        palette,
-        layout.viewport,
-        layout.scroll_y,
-        layout.max_scroll,
-        layout.is_rtl,
-    );
+        draw_scrollbar(
+            rt,
+            brushes,
+            palette,
+            layout.viewport,
+            layout.scroll_y,
+            layout.max_scroll,
+            layout.is_rtl,
+        );
 
-    // Pinned footer divider and controls
-    if let Some(div_b) = brushes.get(rt, palette.divider) {
-        rt.DrawLine(
-            D2D_POINT_2F {
-                x: layout.content_left,
-                y: layout.viewport.bottom + 2.0,
+        // Pinned footer divider and controls
+        if let Some(div_b) = brushes.get(rt, palette.divider) {
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: layout.content_left,
+                    y: layout.viewport.bottom + 2.0,
+                },
+                D2D_POINT_2F {
+                    x: layout.content_right,
+                    y: layout.viewport.bottom + 2.0,
+                },
+                &div_b,
+                1.0,
+                None,
+            );
+        }
+
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.hotkey_add_btn,
+            &s.add_hotkey_label,
+            false,
+            state.hovered == SettingsHit::HotkeyAdd,
+        );
+        draw_text(
+            rt,
+            res,
+            &s.hotkey_step_label,
+            &res.fmt_caption,
+            &layout.hotkey_step_label_rect,
+            sec_brush,
+        );
+        let hotkey_step_val = format!("{}%", state.settings.hotkey_percent);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.hotkey_step_minus,
+                val_rect: stepper_val_rect(layout.hotkey_step_minus, layout.hotkey_step_plus),
+                plus_rect: layout.hotkey_step_plus,
+                value: &hotkey_step_val,
+                val_fmt: &res.fmt_button,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::HotkeyStepMinus,
+                plus_hovered: state.hovered == SettingsHit::HotkeyStepPlus,
             },
-            D2D_POINT_2F {
-                x: layout.content_right,
-                y: layout.viewport.bottom + 2.0,
-            },
-            &div_b,
-            1.0,
-            None,
         );
     }
-
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.hotkey_add_btn,
-        &s.add_hotkey_label,
-        false,
-        state.hovered == SettingsHit::HotkeyAdd,
-    );
-    draw_text(
-        rt,
-        res,
-        &s.hotkey_step_label,
-        &res.fmt_caption,
-        &layout.hotkey_step_label_rect,
-        sec_brush,
-    );
-    let hotkey_step_val = format!("{}%", state.settings.hotkey_percent);
-    draw_stepper_control(
-        rt,
-        res,
-        brushes,
-        palette,
-        &StepperSpec {
-            minus_rect: layout.hotkey_step_minus,
-            val_rect: stepper_val_rect(layout.hotkey_step_minus, layout.hotkey_step_plus),
-            plus_rect: layout.hotkey_step_plus,
-            value: &hotkey_step_val,
-            val_fmt: &res.fmt_button,
-            val_brush: text_brush,
-            minus_hovered: state.hovered == SettingsHit::HotkeyStepMinus,
-            plus_hovered: state.hovered == SettingsHit::HotkeyStepPlus,
-        },
-    );
 }
 
 unsafe fn draw_tab_sensor(
@@ -10218,220 +10260,222 @@ unsafe fn draw_tab_sensor(
     layout: &SettingsLayout,
     tab_brushes: TabBrushes<'_>,
 ) {
-    let TabBrushes {
-        text: text_brush,
-        sec: sec_brush,
-        muted: muted_brush,
-    } = tab_brushes;
-    let cl = layout.content_left;
-    let cr = layout.content_right;
-    let is_rtl = layout.is_rtl;
-    let cfg = &state.settings.light_sensor;
-    let s = state.strings;
+    unsafe {
+        let TabBrushes {
+            text: text_brush,
+            sec: sec_brush,
+            muted: muted_brush,
+        } = tab_brushes;
+        let cl = layout.content_left;
+        let cr = layout.content_right;
+        let is_rtl = layout.is_rtl;
+        let cfg = &state.settings.light_sensor;
+        let s = state.strings;
 
-    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+        rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    draw_text(
-        rt,
-        res,
-        &s.enable_sensor_label,
-        &res.fmt_body,
-        &row_label_rect(cl, cr, layout.toggle_light_sensor, is_rtl, 3.0),
-        text_brush,
-    );
-    draw_toggle(
-        rt,
-        brushes,
-        palette,
-        layout.toggle_light_sensor,
-        cfg.enabled,
-        state.hovered == SettingsHit::ToggleLightSensor,
-    );
-
-    let is_fake = cfg.source.eq_ignore_ascii_case("fake");
-    let seg_ctx = SegmentRowCtx {
-        rt,
-        res,
-        palette,
-        text_brush,
-        content_left: cl,
-        content_right: cr,
-        is_rtl,
-        hovered: state.hovered,
-    };
-    draw_labeled_segment_row(
-        &seg_ctx,
-        brushes,
-        &s.sensor_source_label,
-        &[
-            (
-                layout.sensor_source_btns[0],
-                s.sensor_windows_label.as_ref(),
-                !is_fake,
-                SettingsHit::SensorSourceWindows,
-            ),
-            (
-                layout.sensor_source_btns[1],
-                s.sensor_fake_label.as_ref(),
-                is_fake,
-                SettingsHit::SensorSourceFake,
-            ),
-        ],
-    );
-
-    // Interactive stepper grid for Lux / Brightness range (2x2 or stacked on narrow viewports)
-    let mut draw_stepper = |label: &str,
-                            lbl_rect: D2D_RECT_F,
-                            m_r: D2D_RECT_F,
-                            p_r: D2D_RECT_F,
-                            val: String,
-                            mh: SettingsHit,
-                            ph: SettingsHit| {
-        draw_text(rt, res, label, &res.fmt_caption, &lbl_rect, sec_brush);
-        draw_stepper_control(
+        draw_text(
             rt,
             res,
+            &s.enable_sensor_label,
+            &res.fmt_body,
+            &row_label_rect(cl, cr, layout.toggle_light_sensor, is_rtl, 3.0),
+            text_brush,
+        );
+        draw_toggle(
+            rt,
             brushes,
             palette,
-            &StepperSpec {
-                minus_rect: m_r,
-                val_rect: stepper_val_rect(m_r, p_r),
-                plus_rect: p_r,
-                value: &val,
-                val_fmt: &res.fmt_button,
-                val_brush: text_brush,
-                minus_hovered: state.hovered == mh,
-                plus_hovered: state.hovered == ph,
-            },
+            layout.toggle_light_sensor,
+            cfg.enabled,
+            state.hovered == SettingsHit::ToggleLightSensor,
         );
-    };
-    draw_stepper(
-        &s.min_lux_label,
-        layout.sensor_min_lux_label_rect,
-        layout.sensor_min_lux_minus,
-        layout.sensor_min_lux_plus,
-        format!("{:.0}", cfg.min_lux),
-        SettingsHit::SensorMinLuxMinus,
-        SettingsHit::SensorMinLuxPlus,
-    );
-    draw_stepper(
-        &s.max_lux_label,
-        layout.sensor_max_lux_label_rect,
-        layout.sensor_max_lux_minus,
-        layout.sensor_max_lux_plus,
-        format!("{:.0}", cfg.max_lux),
-        SettingsHit::SensorMaxLuxMinus,
-        SettingsHit::SensorMaxLuxPlus,
-    );
-    draw_stepper(
-        &s.min_bright_label,
-        layout.sensor_min_bright_label_rect,
-        layout.sensor_min_bright_minus,
-        layout.sensor_min_bright_plus,
-        format!("{}%", cfg.min_brightness),
-        SettingsHit::SensorMinBrightMinus,
-        SettingsHit::SensorMinBrightPlus,
-    );
-    draw_stepper(
-        &s.max_bright_label,
-        layout.sensor_max_bright_label_rect,
-        layout.sensor_max_bright_minus,
-        layout.sensor_max_bright_plus,
-        format!("{}%", cfg.max_brightness),
-        SettingsHit::SensorMaxBrightMinus,
-        SettingsHit::SensorMaxBrightPlus,
-    );
 
-    let card_top = layout.sensor_max_bright_minus.bottom + 14.0;
-    let card = rect(cl, card_top, cr, card_top + 164.0);
-    draw_card_bg(rt, brushes, palette, card);
-    let lux_str = if let Some(l) = state.current_lux {
-        format!("{l:.1} lux")
-    } else if let Some(err) = state.current_sensor_error {
-        match err {
-            SensorError::Unavailable => s.sensor_err_unavailable.to_string(),
-            SensorError::PermissionDenied => s.sensor_err_permission_denied.to_string(),
-            SensorError::Disconnected => s.sensor_err_disconnected.to_string(),
-            SensorError::InvalidReading(_) => s.sensor_err_invalid_reading.to_string(),
-            SensorError::ReadFailed(_) => s.sensor_err_read_failed.to_string(),
+        let is_fake = cfg.source.eq_ignore_ascii_case("fake");
+        let seg_ctx = SegmentRowCtx {
+            rt,
+            res,
+            palette,
+            text_brush,
+            content_left: cl,
+            content_right: cr,
+            is_rtl,
+            hovered: state.hovered,
+        };
+        draw_labeled_segment_row(
+            &seg_ctx,
+            brushes,
+            &s.sensor_source_label,
+            &[
+                (
+                    layout.sensor_source_btns[0],
+                    s.sensor_windows_label.as_ref(),
+                    !is_fake,
+                    SettingsHit::SensorSourceWindows,
+                ),
+                (
+                    layout.sensor_source_btns[1],
+                    s.sensor_fake_label.as_ref(),
+                    is_fake,
+                    SettingsHit::SensorSourceFake,
+                ),
+            ],
+        );
+
+        // Interactive stepper grid for Lux / Brightness range (2x2 or stacked on narrow viewports)
+        let mut draw_stepper = |label: &str,
+                                lbl_rect: D2D_RECT_F,
+                                m_r: D2D_RECT_F,
+                                p_r: D2D_RECT_F,
+                                val: String,
+                                mh: SettingsHit,
+                                ph: SettingsHit| {
+            draw_text(rt, res, label, &res.fmt_caption, &lbl_rect, sec_brush);
+            draw_stepper_control(
+                rt,
+                res,
+                brushes,
+                palette,
+                &StepperSpec {
+                    minus_rect: m_r,
+                    val_rect: stepper_val_rect(m_r, p_r),
+                    plus_rect: p_r,
+                    value: &val,
+                    val_fmt: &res.fmt_button,
+                    val_brush: text_brush,
+                    minus_hovered: state.hovered == mh,
+                    plus_hovered: state.hovered == ph,
+                },
+            );
+        };
+        draw_stepper(
+            &s.min_lux_label,
+            layout.sensor_min_lux_label_rect,
+            layout.sensor_min_lux_minus,
+            layout.sensor_min_lux_plus,
+            format!("{:.0}", cfg.min_lux),
+            SettingsHit::SensorMinLuxMinus,
+            SettingsHit::SensorMinLuxPlus,
+        );
+        draw_stepper(
+            &s.max_lux_label,
+            layout.sensor_max_lux_label_rect,
+            layout.sensor_max_lux_minus,
+            layout.sensor_max_lux_plus,
+            format!("{:.0}", cfg.max_lux),
+            SettingsHit::SensorMaxLuxMinus,
+            SettingsHit::SensorMaxLuxPlus,
+        );
+        draw_stepper(
+            &s.min_bright_label,
+            layout.sensor_min_bright_label_rect,
+            layout.sensor_min_bright_minus,
+            layout.sensor_min_bright_plus,
+            format!("{}%", cfg.min_brightness),
+            SettingsHit::SensorMinBrightMinus,
+            SettingsHit::SensorMinBrightPlus,
+        );
+        draw_stepper(
+            &s.max_bright_label,
+            layout.sensor_max_bright_label_rect,
+            layout.sensor_max_bright_minus,
+            layout.sensor_max_bright_plus,
+            format!("{}%", cfg.max_brightness),
+            SettingsHit::SensorMaxBrightMinus,
+            SettingsHit::SensorMaxBrightPlus,
+        );
+
+        let card_top = layout.sensor_max_bright_minus.bottom + 14.0;
+        let card = rect(cl, card_top, cr, card_top + 164.0);
+        draw_card_bg(rt, brushes, palette, card);
+        let lux_str = if let Some(l) = state.current_lux {
+            format!("{l:.1} lux")
+        } else if let Some(err) = state.current_sensor_error {
+            match err {
+                SensorError::Unavailable => s.sensor_err_unavailable.to_string(),
+                SensorError::PermissionDenied => s.sensor_err_permission_denied.to_string(),
+                SensorError::Disconnected => s.sensor_err_disconnected.to_string(),
+                SensorError::InvalidReading(_) => s.sensor_err_invalid_reading.to_string(),
+                SensorError::ReadFailed(_) => s.sensor_err_read_failed.to_string(),
+            }
+        } else {
+            s.unavailable_label.to_string()
+        };
+        draw_text(
+            rt,
+            res,
+            &format!("{}: {lux_str}", s.current_reading_label),
+            &res.fmt_body_semibold,
+            &rect(
+                card.left + 14.0,
+                card.top + 10.0,
+                card.right - 14.0,
+                card.top + 34.0,
+            ),
+            text_brush,
+        );
+        draw_text(
+            rt,
+            res,
+            &format!(
+                "{}: {} ms   ·   {:.0}–{:.0} lux   ·   {}–{}%",
+                s.sensor_poll_label,
+                cfg.polling_ms,
+                cfg.min_lux,
+                cfg.max_lux,
+                cfg.min_brightness,
+                cfg.max_brightness
+            ),
+            &res.fmt_caption,
+            &rect(
+                card.left + 14.0,
+                card.top + 32.0,
+                card.right - 14.0,
+                card.top + 54.0,
+            ),
+            muted_brush,
+        );
+
+        // Mini curve sparkline
+        let gx = card.left + 20.0;
+        let gy = card.top + 64.0;
+        let gw = (card.right - card.left) - 40.0;
+        let gh = 74.0;
+        if let Some(axis) = brushes.get(rt, palette.divider) {
+            rt.DrawLine(
+                D2D_POINT_2F { x: gx, y: gy + gh },
+                D2D_POINT_2F {
+                    x: gx + gw,
+                    y: gy + gh,
+                },
+                &axis,
+                1.0,
+                None,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: gx, y: gy },
+                D2D_POINT_2F { x: gx, y: gy + gh },
+                &axis,
+                1.0,
+                None,
+            );
         }
-    } else {
-        s.unavailable_label.to_string()
-    };
-    draw_text(
-        rt,
-        res,
-        &format!("{}: {lux_str}", s.current_reading_label),
-        &res.fmt_body_semibold,
-        &rect(
-            card.left + 14.0,
-            card.top + 10.0,
-            card.right - 14.0,
-            card.top + 34.0,
-        ),
-        text_brush,
-    );
-    draw_text(
-        rt,
-        res,
-        &format!(
-            "{}: {} ms   ·   {:.0}–{:.0} lux   ·   {}–{}%",
-            s.sensor_poll_label,
-            cfg.polling_ms,
+        let preview_points = tt_automation::light_sensor::build_curve_preview_points(
+            &cfg.curve,
             cfg.min_lux,
             cfg.max_lux,
             cfg.min_brightness,
-            cfg.max_brightness
-        ),
-        &res.fmt_caption,
-        &rect(
-            card.left + 14.0,
-            card.top + 32.0,
-            card.right - 14.0,
-            card.top + 54.0,
-        ),
-        muted_brush,
-    );
-
-    // Mini curve sparkline
-    let gx = card.left + 20.0;
-    let gy = card.top + 64.0;
-    let gw = (card.right - card.left) - 40.0;
-    let gh = 74.0;
-    if let Some(axis) = brushes.get(rt, palette.divider) {
-        rt.DrawLine(
-            D2D_POINT_2F { x: gx, y: gy + gh },
-            D2D_POINT_2F {
-                x: gx + gw,
-                y: gy + gh,
-            },
-            &axis,
-            1.0,
-            None,
+            cfg.max_brightness,
         );
-        rt.DrawLine(
-            D2D_POINT_2F { x: gx, y: gy },
-            D2D_POINT_2F { x: gx, y: gy + gh },
-            &axis,
-            1.0,
-            None,
-        );
-    }
-    let preview_points = tt_automation::light_sensor::build_curve_preview_points(
-        &cfg.curve,
-        cfg.min_lux,
-        cfg.max_lux,
-        cfg.min_brightness,
-        cfg.max_brightness,
-    );
-    let max_lux = preview_points
-        .last()
-        .map(|(l, _)| *l)
-        .unwrap_or(cfg.max_lux)
-        .max(cfg.max_lux)
-        .max(1.0);
-    if preview_points.len() >= 2 {
-        if let Some(accent) = brushes.get(rt, palette.accent_fill) {
+        let max_lux = preview_points
+            .last()
+            .map(|(l, _)| *l)
+            .unwrap_or(cfg.max_lux)
+            .max(cfg.max_lux)
+            .max(1.0);
+        if preview_points.len() >= 2
+            && let Some(accent) = brushes.get(rt, palette.accent_fill)
+        {
             let mut prev: Option<D2D_POINT_2F> = None;
             for (lux, pct) in &preview_points {
                 let x = gx + ((*lux / max_lux).clamp(0.0, 1.0) as f32) * gw;
@@ -10451,34 +10495,34 @@ unsafe fn draw_tab_sensor(
                 prev = Some(pt);
             }
         }
-    }
-    draw_text(
-        rt,
-        res,
-        "0 lux",
-        &res.fmt_caption,
-        &rect(gx, gy + gh + 2.0, gx + 60.0, gy + gh + 20.0),
-        sec_brush,
-    );
-    draw_text(
-        rt,
-        res,
-        &format!("{max_lux:.0} lux"),
-        &res.fmt_overlay_val,
-        &rect(gx + gw - 80.0, gy + gh + 2.0, gx + gw, gy + gh + 20.0),
-        sec_brush,
-    );
+        draw_text(
+            rt,
+            res,
+            "0 lux",
+            &res.fmt_caption,
+            &rect(gx, gy + gh + 2.0, gx + 60.0, gy + gh + 20.0),
+            sec_brush,
+        );
+        draw_text(
+            rt,
+            res,
+            &format!("{max_lux:.0} lux"),
+            &res.fmt_overlay_val,
+            &rect(gx + gw - 80.0, gy + gh + 2.0, gx + gw, gy + gh + 20.0),
+            sec_brush,
+        );
 
-    rt.PopAxisAlignedClip();
-    draw_scrollbar(
-        rt,
-        brushes,
-        palette,
-        layout.viewport,
-        layout.scroll_y,
-        layout.max_scroll,
-        is_rtl,
-    );
+        rt.PopAxisAlignedClip();
+        draw_scrollbar(
+            rt,
+            brushes,
+            palette,
+            layout.viewport,
+            layout.scroll_y,
+            layout.max_scroll,
+            is_rtl,
+        );
+    }
 }
 
 unsafe fn draw_tab_about(
@@ -10490,216 +10534,218 @@ unsafe fn draw_tab_about(
     layout: &SettingsLayout,
     tab_brushes: TabBrushes<'_>,
 ) {
-    let TabBrushes {
-        text: text_brush,
-        sec: sec_brush,
-        muted: muted_brush,
-    } = tab_brushes;
-    let cl = layout.content_left;
-    let cr = layout.content_right;
-    let is_rtl = layout.is_rtl;
-    let s = state.strings;
-    let upd = &state.update;
+    unsafe {
+        let TabBrushes {
+            text: text_brush,
+            sec: sec_brush,
+            muted: muted_brush,
+        } = tab_brushes;
+        let cl = layout.content_left;
+        let cr = layout.content_right;
+        let is_rtl = layout.is_rtl;
+        let s = state.strings;
+        let upd = &state.update;
 
-    rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
+        rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    let y0 = layout.about_card_rect.top;
-    // Identity + CalVer + active storage path + clickable links + Show Intro Guide button
-    let about_card = layout.about_card_rect;
-    draw_card_bg(rt, brushes, palette, about_card);
-    let (about_text_l, about_text_r) = if is_rtl {
-        (layout.about_show_intro_btn.right + 12.0, cr - 14.0)
-    } else {
-        (cl + 14.0, layout.about_show_intro_btn.left - 12.0)
-    };
-    draw_text(
-        rt,
-        res,
-        &format!("Twinkle Tray RS  v{}", upd.app_version),
-        &res.fmt_body_semibold,
-        &rect(about_text_l, y0 + 10.0, about_text_r, y0 + 34.0),
-        text_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.about_show_intro_btn,
-        &s.about_show_intro_label,
-        false,
-        state.hovered == SettingsHit::AboutShowIntro,
-    );
-    draw_text(
-        rt,
-        res,
-        &s.about_subtitle,
-        &res.fmt_caption,
-        &rect(cl + 14.0, y0 + 34.0, cr - 14.0, y0 + 54.0),
-        sec_brush,
-    );
-    let storage_line = if upd.storage_path.is_empty() {
-        format!("{}: AppData", s.storage_label)
-    } else {
-        format!("{}: {}", s.storage_label, upd.storage_path)
-    };
-    draw_text(
-        rt,
-        res,
-        &storage_line,
-        &res.fmt_caption,
-        &rect(cl + 14.0, y0 + 52.0, cr - 14.0, y0 + 70.0),
-        muted_brush,
-    );
-    draw_link_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.about_github_link,
-        "github.com/ID-VerNe/twinkle-tray-rs",
-        state.hovered == SettingsHit::AboutGitHubLink,
-        false,
-    );
-    draw_link_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.about_troubleshoot_link,
-        &s.troubleshooting_link_label,
-        state.hovered == SettingsHit::AboutTroubleshootingLink,
-        false,
-    );
-
-    // Software Updates card (anchored around scrolled update_btn)
-    let upd_top = layout.update_btn.top - 20.0;
-    let upd_card = rect(cl, upd_top, cr, upd_top + 86.0);
-    draw_card_bg(rt, brushes, palette, upd_card);
-    let (upd_text_l, upd_text_r) = if is_rtl {
-        (layout.update_btn.right + 12.0, cr - 14.0)
-    } else {
-        (cl + 14.0, layout.update_btn.left - 12.0)
-    };
-    draw_text(
-        rt,
-        res,
-        &s.updates_title,
-        &res.fmt_body_semibold,
-        &rect(upd_text_l, upd_top + 10.0, upd_text_r, upd_top + 32.0),
-        text_brush,
-    );
-    draw_text(
-        rt,
-        res,
-        upd.status_text,
-        &res.fmt_caption,
-        &rect(upd_text_l, upd_top + 32.0, upd_text_r, upd_top + 54.0),
-        sec_brush,
-    );
-
-    // Update button (muted visual when disabled)
-    let btn_hovered = upd.action_enabled && state.hovered == SettingsHit::CheckOrApplyUpdate;
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.update_btn,
-        upd.button_label,
-        upd.action_enabled
-            && upd.progress.is_none()
-            && upd.button_label != s.check_updates_label.as_ref(),
-        btn_hovered,
-    );
-
-    if let Some(pct) = upd.progress {
-        let bar_r = rect(cl + 14.0, upd_top + 66.0, cr - 14.0, upd_top + 72.0);
-        let frac = (pct.min(100) as f32) / 100.0;
-        draw_progress_bar(rt, brushes, palette, bar_r, frac, 3.0);
-    }
-
-    // Live memory card
-    let mem_top = upd_card.bottom + 12.0;
-    let mem_card = rect(cl, mem_top, cr, mem_top + 134.0);
-    draw_card_bg(rt, brushes, palette, mem_card);
-    draw_text(
-        rt,
-        res,
-        &s.memory_title,
-        &res.fmt_body_semibold,
-        &rect(cl + 14.0, mem_top + 12.0, cr - 14.0, mem_top + 36.0),
-        text_brush,
-    );
-
-    let worker_ws = state.worker_mem.map(|m| m.working_set_mb).unwrap_or(0.0);
-    let worker_priv = state.worker_mem.map(|m| m.private_mb).unwrap_or(0.0);
-    let total_ws = state.self_mem.working_set_mb + worker_ws;
-
-    let ui_line = format!(
-        "{}:   {:.2} {}  ·  {:.2} {}",
-        s.mem_ui_label,
-        state.self_mem.working_set_mb,
-        s.mem_ws_unit,
-        state.self_mem.private_mb,
-        s.mem_private_unit
-    );
-    let worker_line = if state.worker_mem.is_some() {
-        format!(
-            "{}:    {:.2} {}  ·  {:.2} {}",
-            s.mem_worker_label, worker_ws, s.mem_ws_unit, worker_priv, s.mem_private_unit
-        )
-    } else {
-        let status = match state.worker_status {
-            WorkerStatus::Mock => s.worker_mock_label.as_ref(),
-            WorkerStatus::Connecting => s.worker_connecting_label.as_ref(),
-            _ => s.unavailable_label.as_ref(),
+        let y0 = layout.about_card_rect.top;
+        // Identity + CalVer + active storage path + clickable links + Show Intro Guide button
+        let about_card = layout.about_card_rect;
+        draw_card_bg(rt, brushes, palette, about_card);
+        let (about_text_l, about_text_r) = if is_rtl {
+            (layout.about_show_intro_btn.right + 12.0, cr - 14.0)
+        } else {
+            (cl + 14.0, layout.about_show_intro_btn.left - 12.0)
         };
-        format!("{}:    {status}", s.mem_worker_label)
-    };
-    let total_line = format!("{}:   {:.2} {}", s.mem_total_label, total_ws, s.mem_ws_unit);
+        draw_text(
+            rt,
+            res,
+            &format!("Twinkle Tray RS  v{}", upd.app_version),
+            &res.fmt_body_semibold,
+            &rect(about_text_l, y0 + 10.0, about_text_r, y0 + 34.0),
+            text_brush,
+        );
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.about_show_intro_btn,
+            &s.about_show_intro_label,
+            false,
+            state.hovered == SettingsHit::AboutShowIntro,
+        );
+        draw_text(
+            rt,
+            res,
+            &s.about_subtitle,
+            &res.fmt_caption,
+            &rect(cl + 14.0, y0 + 34.0, cr - 14.0, y0 + 54.0),
+            sec_brush,
+        );
+        let storage_line = if upd.storage_path.is_empty() {
+            format!("{}: AppData", s.storage_label)
+        } else {
+            format!("{}: {}", s.storage_label, upd.storage_path)
+        };
+        draw_text(
+            rt,
+            res,
+            &storage_line,
+            &res.fmt_caption,
+            &rect(cl + 14.0, y0 + 52.0, cr - 14.0, y0 + 70.0),
+            muted_brush,
+        );
+        draw_link_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.about_github_link,
+            "github.com/ID-VerNe/twinkle-tray-rs",
+            state.hovered == SettingsHit::AboutGitHubLink,
+            false,
+        );
+        draw_link_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.about_troubleshoot_link,
+            &s.troubleshooting_link_label,
+            state.hovered == SettingsHit::AboutTroubleshootingLink,
+            false,
+        );
 
-    draw_text(
-        rt,
-        res,
-        &ui_line,
-        &res.fmt_caption,
-        &rect(cl + 14.0, mem_top + 42.0, cr - 14.0, mem_top + 62.0),
-        sec_brush,
-    );
-    draw_text(
-        rt,
-        res,
-        &worker_line,
-        &res.fmt_caption,
-        &rect(cl + 14.0, mem_top + 62.0, cr - 14.0, mem_top + 82.0),
-        sec_brush,
-    );
-    draw_text(
-        rt,
-        res,
-        &total_line,
-        &res.fmt_body_semibold,
-        &rect(cl + 14.0, mem_top + 86.0, cr - 14.0, mem_top + 108.0),
-        text_brush,
-    );
+        // Software Updates card (anchored around scrolled update_btn)
+        let upd_top = layout.update_btn.top - 20.0;
+        let upd_card = rect(cl, upd_top, cr, upd_top + 86.0);
+        draw_card_bg(rt, brushes, palette, upd_card);
+        let (upd_text_l, upd_text_r) = if is_rtl {
+            (layout.update_btn.right + 12.0, cr - 14.0)
+        } else {
+            (cl + 14.0, layout.update_btn.left - 12.0)
+        };
+        draw_text(
+            rt,
+            res,
+            &s.updates_title,
+            &res.fmt_body_semibold,
+            &rect(upd_text_l, upd_top + 10.0, upd_text_r, upd_top + 32.0),
+            text_brush,
+        );
+        draw_text(
+            rt,
+            res,
+            upd.status_text,
+            &res.fmt_caption,
+            &rect(upd_text_l, upd_top + 32.0, upd_text_r, upd_top + 54.0),
+            sec_brush,
+        );
 
-    // Visual memory bar relative to 64 MB budget
-    let bar_r = rect(cl + 14.0, mem_top + 114.0, cr - 14.0, mem_top + 122.0);
-    let budget = 64.0f32;
-    let frac = (total_ws / budget).clamp(0.02, 1.0);
-    draw_progress_bar(rt, brushes, palette, bar_r, frac, 4.0);
+        // Update button (muted visual when disabled)
+        let btn_hovered = upd.action_enabled && state.hovered == SettingsHit::CheckOrApplyUpdate;
+        draw_segment_button(
+            rt,
+            res,
+            brushes,
+            palette,
+            layout.update_btn,
+            upd.button_label,
+            upd.action_enabled
+                && upd.progress.is_none()
+                && upd.button_label != s.check_updates_label.as_ref(),
+            btn_hovered,
+        );
 
-    rt.PopAxisAlignedClip();
-    draw_scrollbar(
-        rt,
-        brushes,
-        palette,
-        layout.viewport,
-        layout.scroll_y,
-        layout.max_scroll,
-        is_rtl,
-    );
+        if let Some(pct) = upd.progress {
+            let bar_r = rect(cl + 14.0, upd_top + 66.0, cr - 14.0, upd_top + 72.0);
+            let frac = (pct.min(100) as f32) / 100.0;
+            draw_progress_bar(rt, brushes, palette, bar_r, frac, 3.0);
+        }
+
+        // Live memory card
+        let mem_top = upd_card.bottom + 12.0;
+        let mem_card = rect(cl, mem_top, cr, mem_top + 134.0);
+        draw_card_bg(rt, brushes, palette, mem_card);
+        draw_text(
+            rt,
+            res,
+            &s.memory_title,
+            &res.fmt_body_semibold,
+            &rect(cl + 14.0, mem_top + 12.0, cr - 14.0, mem_top + 36.0),
+            text_brush,
+        );
+
+        let worker_ws = state.worker_mem.map(|m| m.working_set_mb).unwrap_or(0.0);
+        let worker_priv = state.worker_mem.map(|m| m.private_mb).unwrap_or(0.0);
+        let total_ws = state.self_mem.working_set_mb + worker_ws;
+
+        let ui_line = format!(
+            "{}:   {:.2} {}  ·  {:.2} {}",
+            s.mem_ui_label,
+            state.self_mem.working_set_mb,
+            s.mem_ws_unit,
+            state.self_mem.private_mb,
+            s.mem_private_unit
+        );
+        let worker_line = if state.worker_mem.is_some() {
+            format!(
+                "{}:    {:.2} {}  ·  {:.2} {}",
+                s.mem_worker_label, worker_ws, s.mem_ws_unit, worker_priv, s.mem_private_unit
+            )
+        } else {
+            let status = match state.worker_status {
+                WorkerStatus::Mock => s.worker_mock_label.as_ref(),
+                WorkerStatus::Connecting => s.worker_connecting_label.as_ref(),
+                _ => s.unavailable_label.as_ref(),
+            };
+            format!("{}:    {status}", s.mem_worker_label)
+        };
+        let total_line = format!("{}:   {:.2} {}", s.mem_total_label, total_ws, s.mem_ws_unit);
+
+        draw_text(
+            rt,
+            res,
+            &ui_line,
+            &res.fmt_caption,
+            &rect(cl + 14.0, mem_top + 42.0, cr - 14.0, mem_top + 62.0),
+            sec_brush,
+        );
+        draw_text(
+            rt,
+            res,
+            &worker_line,
+            &res.fmt_caption,
+            &rect(cl + 14.0, mem_top + 62.0, cr - 14.0, mem_top + 82.0),
+            sec_brush,
+        );
+        draw_text(
+            rt,
+            res,
+            &total_line,
+            &res.fmt_body_semibold,
+            &rect(cl + 14.0, mem_top + 86.0, cr - 14.0, mem_top + 108.0),
+            text_brush,
+        );
+
+        // Visual memory bar relative to 64 MB budget
+        let bar_r = rect(cl + 14.0, mem_top + 114.0, cr - 14.0, mem_top + 122.0);
+        let budget = 64.0f32;
+        let frac = (total_ws / budget).clamp(0.02, 1.0);
+        draw_progress_bar(rt, brushes, palette, bar_r, frac, 4.0);
+
+        rt.PopAxisAlignedClip();
+        draw_scrollbar(
+            rt,
+            brushes,
+            palette,
+            layout.viewport,
+            layout.scroll_y,
+            layout.max_scroll,
+            is_rtl,
+        );
+    }
 }
 
 unsafe fn draw_card_bg(
@@ -10708,16 +10754,18 @@ unsafe fn draw_card_bg(
     palette: &Palette,
     card_rect: D2D_RECT_F,
 ) {
-    let rr = D2D1_ROUNDED_RECT {
-        rect: card_rect,
-        radiusX: 6.0,
-        radiusY: 6.0,
-    };
-    if let Some(card_bg) = brushes.get(rt, palette.card_bg) {
-        rt.FillRoundedRectangle(&rr, &card_bg);
-    }
-    if let Some(border) = brushes.get(rt, palette.button_border) {
-        rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+    unsafe {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: card_rect,
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        if let Some(card_bg) = brushes.get(rt, palette.card_bg) {
+            rt.FillRoundedRectangle(&rr, &card_bg);
+        }
+        if let Some(border) = brushes.get(rt, palette.button_border) {
+            rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+        }
     }
 }
 
@@ -10733,15 +10781,13 @@ fn draw_link_button(
     centered: bool,
 ) {
     unsafe {
-        if hovered {
-            if let Some(bg) = brushes.get(rt, palette.row_hover_bg) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: r,
-                    radiusX: 4.0,
-                    radiusY: 4.0,
-                };
-                rt.FillRoundedRectangle(&rr, &bg);
-            }
+        if hovered && let Some(bg) = brushes.get(rt, palette.row_hover_bg) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            };
+            rt.FillRoundedRectangle(&rr, &bg);
         }
         let color = if hovered {
             palette.link_hover_fg
@@ -10922,269 +10968,271 @@ unsafe fn draw_intro_pinning_diagram(
     palette: &Palette,
     layout: &IntroLayout,
 ) {
-    let card = layout.diagram_card;
-    let diag_top = card.top + 10.0;
-    let diag_bottom = (layout.diagram_caption_rect.top - 6.0).max(diag_top + 70.0);
-    let diag_left = card.left + 16.0;
-    let diag_right = card.right - 16.0;
-    let diag_w = (diag_right - diag_left).max(160.0);
+    unsafe {
+        let card = layout.diagram_card;
+        let diag_top = card.top + 10.0;
+        let diag_bottom = (layout.diagram_caption_rect.top - 6.0).max(diag_top + 70.0);
+        let diag_left = card.left + 16.0;
+        let diag_right = card.right - 16.0;
+        let diag_w = (diag_right - diag_left).max(160.0);
 
-    // Helper to map local diagram X (0..diag_w) with RTL mirroring
-    let map_x = |lx: f32| -> f32 {
-        if layout.is_rtl {
-            diag_right - lx
-        } else {
-            diag_left + lx
-        }
-    };
-    let map_rect = |lx0: f32, y0: f32, lx1: f32, y1: f32| -> D2D_RECT_F {
-        let a = map_x(lx0);
-        let b = map_x(lx1);
-        rect(a.min(b), y0, a.max(b), y1)
-    };
+        // Helper to map local diagram X (0..diag_w) with RTL mirroring
+        let map_x = |lx: f32| -> f32 {
+            if layout.is_rtl {
+                diag_right - lx
+            } else {
+                diag_left + lx
+            }
+        };
+        let map_rect = |lx0: f32, y0: f32, lx1: f32, y1: f32| -> D2D_RECT_F {
+            let a = map_x(lx0);
+            let b = map_x(lx1);
+            rect(a.min(b), y0, a.max(b), y1)
+        };
 
-    // Stylized Windows taskbar strip along the bottom of the diagram area
-    let taskbar_h = 28.0;
-    let taskbar_top = diag_bottom - taskbar_h;
-    let taskbar_r = rect(diag_left, taskbar_top, diag_right, diag_bottom);
-    if let Some(tb_bg) = brushes.get(rt, palette.footer_bg_solid) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: taskbar_r,
-                radiusX: 5.0,
-                radiusY: 5.0,
-            },
-            &tb_bg,
-        );
-    }
-    if let Some(tb_border) = brushes.get(rt, palette.border_hairline) {
-        rt.DrawRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: taskbar_r,
-                radiusX: 5.0,
-                radiusY: 5.0,
-            },
-            &tb_border,
-            1.0,
-            None,
-        );
-    }
-
-    // Left decorative taskbar app slots
-    if let Some(slot_b) = brushes.get(rt, palette.track_bg) {
-        for idx in 0..3 {
-            let sx = 12.0 + idx as f32 * 22.0;
-            let sr = map_rect(sx, taskbar_top + 7.0, sx + 14.0, taskbar_top + 21.0);
+        // Stylized Windows taskbar strip along the bottom of the diagram area
+        let taskbar_h = 28.0;
+        let taskbar_top = diag_bottom - taskbar_h;
+        let taskbar_r = rect(diag_left, taskbar_top, diag_right, diag_bottom);
+        if let Some(tb_bg) = brushes.get(rt, palette.footer_bg_solid) {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: sr,
-                    radiusX: 3.0,
-                    radiusY: 3.0,
+                    rect: taskbar_r,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
                 },
-                &slot_b,
+                &tb_bg,
             );
         }
-    }
+        if let Some(tb_border) = brushes.get(rt, palette.border_hairline) {
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: taskbar_r,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                &tb_border,
+                1.0,
+                None,
+            );
+        }
 
-    // Right side of taskbar: overflow chevron (^), pinned sun target slot, and clock text
-    let clock_r = map_rect(
-        diag_w - 46.0,
-        taskbar_top + 4.0,
-        diag_w - 6.0,
-        diag_bottom - 4.0,
-    );
-    if let Some(muted_b) = brushes.get(rt, palette.text_muted) {
-        let _ = res
-            .fmt_caption
-            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        draw_text(rt, res, "12:00", &res.fmt_caption, &clock_r, &muted_b);
-        let _ = res
-            .fmt_caption
-            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    }
+        // Left decorative taskbar app slots
+        if let Some(slot_b) = brushes.get(rt, palette.track_bg) {
+            for idx in 0..3 {
+                let sx = 12.0 + idx as f32 * 22.0;
+                let sr = map_rect(sx, taskbar_top + 7.0, sx + 14.0, taskbar_top + 21.0);
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: sr,
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    &slot_b,
+                );
+            }
+        }
 
-    // Pinned tray slot (destination)
-    let pinned_cx = map_x(diag_w - 62.0);
-    let pinned_cy = taskbar_top + taskbar_h * 0.5;
-    let pinned_box = map_rect(
-        diag_w - 73.0,
-        taskbar_top + 3.0,
-        diag_w - 51.0,
-        taskbar_top + 25.0,
-    );
-    if let Some(subtle_b) = brushes.get(rt, palette.accent_subtle_bg) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: pinned_box,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            },
-            &subtle_b,
+        // Right side of taskbar: overflow chevron (^), pinned sun target slot, and clock text
+        let clock_r = map_rect(
+            diag_w - 46.0,
+            taskbar_top + 4.0,
+            diag_w - 6.0,
+            diag_bottom - 4.0,
         );
-    }
-    if let Some(accent_b) = brushes.get(rt, palette.accent_text) {
-        rt.DrawRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: pinned_box,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            },
-            &accent_b,
-            1.4,
-            None,
-        );
-        draw_vector_icon(
-            rt,
-            res,
-            D2D_POINT_2F {
-                x: pinned_cx,
-                y: pinned_cy,
-            },
-            6.5,
-            IconKind::Sun,
-            &accent_b,
-        );
-    }
+        if let Some(muted_b) = brushes.get(rt, palette.text_muted) {
+            let _ = res
+                .fmt_caption
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw_text(rt, res, "12:00", &res.fmt_caption, &clock_r, &muted_b);
+            let _ = res
+                .fmt_caption
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
 
-    // Overflow chevron (^) on taskbar
-    let chevron_cx = map_x(diag_w - 92.0);
-    let chevron_cy = taskbar_top + taskbar_h * 0.5;
-    let chevron_box = map_rect(
-        diag_w - 103.0,
-        taskbar_top + 3.0,
-        diag_w - 81.0,
-        taskbar_top + 25.0,
-    );
-    if let Some(hover_b) = brushes.get(rt, palette.button_hover) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: chevron_box,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            },
-            &hover_b,
+        // Pinned tray slot (destination)
+        let pinned_cx = map_x(diag_w - 62.0);
+        let pinned_cy = taskbar_top + taskbar_h * 0.5;
+        let pinned_box = map_rect(
+            diag_w - 73.0,
+            taskbar_top + 3.0,
+            diag_w - 51.0,
+            taskbar_top + 25.0,
         );
-    }
-    if let Some(fg_b) = brushes.get(rt, palette.button_hover_fg) {
-        draw_vector_icon(
-            rt,
-            res,
-            D2D_POINT_2F {
-                x: chevron_cx,
-                y: chevron_cy,
-            },
-            6.0,
-            IconKind::ChevronUp,
-            &fg_b,
-        );
-    }
-
-    // Overflow flyout popup above the chevron
-    let flyout_w = 88.0;
-    let flyout_h = (taskbar_top - diag_top - 10.0).clamp(44.0, 58.0);
-    let flyout_lx0 = (diag_w - 134.0).max(8.0);
-    let flyout_r = map_rect(
-        flyout_lx0,
-        taskbar_top - 8.0 - flyout_h,
-        flyout_lx0 + flyout_w,
-        taskbar_top - 8.0,
-    );
-    if let Some(fly_bg) = brushes.get(rt, palette.window_bg_solid) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: flyout_r,
-                radiusX: 6.0,
-                radiusY: 6.0,
-            },
-            &fly_bg,
-        );
-    }
-    if let Some(fly_border) = brushes.get(rt, palette.button_border) {
-        rt.DrawRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: flyout_r,
-                radiusX: 6.0,
-                radiusY: 6.0,
-            },
-            &fly_border,
-            1.0,
-            None,
-        );
-    }
-
-    // Small muted app icons inside the overflow flyout + highlighted Twinkle Tray sun icon
-    let tile_y = flyout_r.top + (flyout_h - 18.0) * 0.5;
-    if let Some(slot_b) = brushes.get(rt, palette.track_bg) {
-        for idx in 0..2 {
-            let tx = flyout_lx0 + 10.0 + idx as f32 * 24.0;
-            let tr = map_rect(tx, tile_y, tx + 16.0, tile_y + 18.0);
+        if let Some(subtle_b) = brushes.get(rt, palette.accent_subtle_bg) {
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: tr,
-                    radiusX: 3.0,
-                    radiusY: 3.0,
+                    rect: pinned_box,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
                 },
-                &slot_b,
+                &subtle_b,
             );
         }
-    }
+        if let Some(accent_b) = brushes.get(rt, palette.accent_text) {
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: pinned_box,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                },
+                &accent_b,
+                1.4,
+                None,
+            );
+            draw_vector_icon(
+                rt,
+                res,
+                D2D_POINT_2F {
+                    x: pinned_cx,
+                    y: pinned_cy,
+                },
+                6.5,
+                IconKind::Sun,
+                &accent_b,
+            );
+        }
 
-    let sun_lx = flyout_lx0 + 68.0;
-    let sun_cx = map_x(sun_lx);
-    let sun_cy = tile_y + 9.0;
-    let sun_tile = map_rect(sun_lx - 10.0, tile_y - 1.0, sun_lx + 10.0, tile_y + 19.0);
-    if let Some(accent_bg) = brushes.get(rt, palette.accent_fill) {
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: sun_tile,
-                radiusX: 4.0,
-                radiusY: 4.0,
-            },
-            &accent_bg,
+        // Overflow chevron (^) on taskbar
+        let chevron_cx = map_x(diag_w - 92.0);
+        let chevron_cy = taskbar_top + taskbar_h * 0.5;
+        let chevron_box = map_rect(
+            diag_w - 103.0,
+            taskbar_top + 3.0,
+            diag_w - 81.0,
+            taskbar_top + 25.0,
         );
-    }
-    if let Some(on_accent) = brushes.get(rt, palette.on_accent_fg) {
-        draw_vector_icon(
-            rt,
-            res,
-            D2D_POINT_2F {
+        if let Some(hover_b) = brushes.get(rt, palette.button_hover) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: chevron_box,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                },
+                &hover_b,
+            );
+        }
+        if let Some(fg_b) = brushes.get(rt, palette.button_hover_fg) {
+            draw_vector_icon(
+                rt,
+                res,
+                D2D_POINT_2F {
+                    x: chevron_cx,
+                    y: chevron_cy,
+                },
+                6.0,
+                IconKind::ChevronUp,
+                &fg_b,
+            );
+        }
+
+        // Overflow flyout popup above the chevron
+        let flyout_w = 88.0;
+        let flyout_h = (taskbar_top - diag_top - 10.0).clamp(44.0, 58.0);
+        let flyout_lx0 = (diag_w - 134.0).max(8.0);
+        let flyout_r = map_rect(
+            flyout_lx0,
+            taskbar_top - 8.0 - flyout_h,
+            flyout_lx0 + flyout_w,
+            taskbar_top - 8.0,
+        );
+        if let Some(fly_bg) = brushes.get(rt, palette.window_bg_solid) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: flyout_r,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                &fly_bg,
+            );
+        }
+        if let Some(fly_border) = brushes.get(rt, palette.button_border) {
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: flyout_r,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                &fly_border,
+                1.0,
+                None,
+            );
+        }
+
+        // Small muted app icons inside the overflow flyout + highlighted Twinkle Tray sun icon
+        let tile_y = flyout_r.top + (flyout_h - 18.0) * 0.5;
+        if let Some(slot_b) = brushes.get(rt, palette.track_bg) {
+            for idx in 0..2 {
+                let tx = flyout_lx0 + 10.0 + idx as f32 * 24.0;
+                let tr = map_rect(tx, tile_y, tx + 16.0, tile_y + 18.0);
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    &slot_b,
+                );
+            }
+        }
+
+        let sun_lx = flyout_lx0 + 68.0;
+        let sun_cx = map_x(sun_lx);
+        let sun_cy = tile_y + 9.0;
+        let sun_tile = map_rect(sun_lx - 10.0, tile_y - 1.0, sun_lx + 10.0, tile_y + 19.0);
+        if let Some(accent_bg) = brushes.get(rt, palette.accent_fill) {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: sun_tile,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                },
+                &accent_bg,
+            );
+        }
+        if let Some(on_accent) = brushes.get(rt, palette.on_accent_fg) {
+            draw_vector_icon(
+                rt,
+                res,
+                D2D_POINT_2F {
+                    x: sun_cx,
+                    y: sun_cy,
+                },
+                6.5,
+                IconKind::Sun,
+                &on_accent,
+            );
+        }
+
+        // Drag arrow from the sun icon inside the overflow flyout down to the pinned taskbar slot
+        if let Some(accent_b) = brushes.get(rt, palette.accent_text) {
+            let start = D2D_POINT_2F {
                 x: sun_cx,
-                y: sun_cy,
-            },
-            6.5,
-            IconKind::Sun,
-            &on_accent,
-        );
-    }
-
-    // Drag arrow from the sun icon inside the overflow flyout down to the pinned taskbar slot
-    if let Some(accent_b) = brushes.get(rt, palette.accent_text) {
-        let start = D2D_POINT_2F {
-            x: sun_cx,
-            y: sun_tile.bottom + 2.0,
-        };
-        let end = D2D_POINT_2F {
-            x: pinned_cx,
-            y: pinned_box.top - 2.0,
-        };
-        rt.DrawLine(start, end, &accent_b, 1.8, Some(&res.round_stroke));
-        // Arrowhead pointing to the pinned slot
-        let dx = end.x - start.x;
-        let dy = end.y - start.y;
-        let len = (dx * dx + dy * dy).sqrt().max(1.0);
-        let ux = dx / len;
-        let uy = dy / len;
-        let head = 5.5;
-        let p1 = D2D_POINT_2F {
-            x: end.x - ux * head - uy * 3.5,
-            y: end.y - uy * head + ux * 3.5,
-        };
-        let p2 = D2D_POINT_2F {
-            x: end.x - ux * head + uy * 3.5,
-            y: end.y - uy * head - ux * 3.5,
-        };
-        rt.DrawLine(end, p1, &accent_b, 1.8, Some(&res.round_stroke));
-        rt.DrawLine(end, p2, &accent_b, 1.8, Some(&res.round_stroke));
+                y: sun_tile.bottom + 2.0,
+            };
+            let end = D2D_POINT_2F {
+                x: pinned_cx,
+                y: pinned_box.top - 2.0,
+            };
+            rt.DrawLine(start, end, &accent_b, 1.8, Some(&res.round_stroke));
+            // Arrowhead pointing to the pinned slot
+            let dx = end.x - start.x;
+            let dy = end.y - start.y;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let ux = dx / len;
+            let uy = dy / len;
+            let head = 5.5;
+            let p1 = D2D_POINT_2F {
+                x: end.x - ux * head - uy * 3.5,
+                y: end.y - uy * head + ux * 3.5,
+            };
+            let p2 = D2D_POINT_2F {
+                x: end.x - ux * head + uy * 3.5,
+                y: end.y - uy * head - ux * 3.5,
+            };
+            rt.DrawLine(end, p1, &accent_b, 1.8, Some(&res.round_stroke));
+            rt.DrawLine(end, p2, &accent_b, 1.8, Some(&res.round_stroke));
+        }
     }
 }
 
@@ -11215,10 +11263,8 @@ fn draw_segment_button(
         if let Some(b) = brushes.get(rt, bg) {
             rt.FillRoundedRectangle(&rr, &b);
         }
-        if !active {
-            if let Some(border) = brushes.get(rt, palette.button_border) {
-                rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
-            }
+        if !active && let Some(border) = brushes.get(rt, palette.button_border) {
+            rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
         }
         let fg = if active {
             palette.on_accent_fg
@@ -11410,15 +11456,13 @@ fn draw_icon_button(
                 };
                 rt.DrawRoundedRectangle(&rr, &border_b, 1.0, None);
             }
-        } else if hovered {
-            if let Some(hb) = brushes.get(rt, palette.button_hover) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: r,
-                    radiusX: 5.0,
-                    radiusY: 5.0,
-                };
-                rt.FillRoundedRectangle(&rr, &hb);
-            }
+        } else if hovered && let Some(hb) = brushes.get(rt, palette.button_hover) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            rt.FillRoundedRectangle(&rr, &hb);
         }
         let col = if active {
             palette.button_active_fg

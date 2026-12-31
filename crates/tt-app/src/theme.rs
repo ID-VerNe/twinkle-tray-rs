@@ -100,10 +100,9 @@ pub fn is_windows_11() -> bool {
         HKEY_LOCAL_MACHINE,
         w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
         w!("CurrentBuildNumber"),
-    ) {
-        if let Ok(build) = build_str.trim().parse::<u32>() {
-            return build >= 22000;
-        }
+    ) && let Ok(build) = build_str.trim().parse::<u32>()
+    {
+        return build >= 22000;
     }
     true
 }

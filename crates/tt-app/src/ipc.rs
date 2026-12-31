@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tt_core::{
-    decode_json_line, default_logger, encode_json_line, Event, InputSource, MonitorInfo,
-    MonitorType, Request, Response, WorkerConfig, WorkerMessage,
+    decode_json_line, default_logger, encode_json_line, Event, MonitorInfo, MonitorType, Request,
+    Response, WorkerConfig, WorkerMessage,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -44,11 +44,6 @@ pub enum IpcMessage {
         code: u8,
         value: u32,
         max: u32,
-    },
-    InputsDiscovered {
-        id: String,
-        inputs: Vec<InputSource>,
-        current: Option<u16>,
     },
     Error {
         code: String,
@@ -178,28 +173,26 @@ impl PendingQueue {
             // Coalesce duplicate queued ApplyWorkerConfig snapshots in place so rapid
             // setting toggles keep only the latest config while preserving ordering
             // ahead of subsequent Enumerate / RefreshAll requests.
-            if matches!(req, Request::ApplyWorkerConfig(_)) {
-                if let Some(existing) = self
+            if matches!(req, Request::ApplyWorkerConfig(_))
+                && let Some(existing) = self
                     .discrete
                     .iter_mut()
                     .find(|r| matches!(r, Request::ApplyWorkerConfig(_)))
-                {
-                    *existing = req;
-                    return;
-                }
+            {
+                *existing = req;
+                return;
             }
             // Coalesce consecutive discovery requests (Enumerate / RefreshAll) using monotonic
             // strength ordering (RefreshAll > Enumerate(true) > Enumerate(false)), without
             // collapsing across intervening ApplyWorkerConfig or ClearQuarantine requests.
-            if let Some(new_strength) = discovery_strength(&req) {
-                if let Some(last) = self.discrete.back_mut() {
-                    if let Some(prev_strength) = discovery_strength(last) {
-                        if new_strength > prev_strength {
-                            *last = req;
-                        }
-                        return;
-                    }
+            if let Some(new_strength) = discovery_strength(&req)
+                && let Some(last) = self.discrete.back_mut()
+                && let Some(prev_strength) = discovery_strength(last)
+            {
+                if new_strength > prev_strength {
+                    *last = req;
                 }
+                return;
             }
             self.discrete.push_back(req);
         }
@@ -316,10 +309,10 @@ impl SharedOutbox {
     }
 
     fn ack_in_flight(&self, monitor_id: Option<&str>) {
-        if let Ok(mut q) = self.queue.lock() {
-            if q.ack_in_flight(monitor_id) {
-                self.cv.notify_one();
-            }
+        if let Ok(mut q) = self.queue.lock()
+            && q.ack_in_flight(monitor_id)
+        {
+            self.cv.notify_one();
         }
     }
 
@@ -406,10 +399,10 @@ impl IpcClient {
     }
 
     pub fn send(&self, req: Request) {
-        if let Ok(guard) = self.shared.outbox.lock() {
-            if let Some(ob) = guard.as_ref() {
-                ob.push(req);
-            }
+        if let Ok(guard) = self.shared.outbox.lock()
+            && let Some(ob) = guard.as_ref()
+        {
+            ob.push(req);
         }
     }
 
@@ -509,24 +502,24 @@ impl IpcClient {
     pub fn shutdown(&self) {
         self.shared.stop_flag.store(true, Ordering::SeqCst);
         self.send(Request::Shutdown);
-        if let Ok(mut guard) = self.shared.outbox.lock() {
-            if let Some(ob) = guard.take() {
-                ob.close();
-            }
+        if let Ok(mut guard) = self.shared.outbox.lock()
+            && let Some(ob) = guard.take()
+        {
+            ob.close();
         }
-        if let Ok(mut child_guard) = self.shared.child.lock() {
-            if let Some(mut child) = child_guard.take() {
-                for _ in 0..10 {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        self.shared.worker_pid.store(0, Ordering::Relaxed);
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(20));
+        if let Ok(mut child_guard) = self.shared.child.lock()
+            && let Some(mut child) = child_guard.take()
+        {
+            for _ in 0..10 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    self.shared.worker_pid.store(0, Ordering::Relaxed);
+                    return;
                 }
-                let _ = child.kill();
-                let _ = child.wait();
-                self.shared.worker_pid.store(0, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(20));
             }
+            let _ = child.kill();
+            let _ = child.wait();
+            self.shared.worker_pid.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -600,10 +593,10 @@ fn spawn_worker_shared(shared: WorkerShared) {
     let use_mock = shared.use_mock;
 
     // Clean up any prior child handle before spawning a replacement.
-    if let Ok(mut child_guard) = shared.child.lock() {
-        if let Some(mut prev) = child_guard.take() {
-            let _ = prev.try_wait();
-        }
+    if let Ok(mut child_guard) = shared.child.lock()
+        && let Some(mut prev) = child_guard.take()
+    {
+        let _ = prev.try_wait();
     }
 
     let spawn_result = exe_path.as_ref().and_then(|path| {
@@ -689,10 +682,10 @@ fn spawn_worker_shared(shared: WorkerShared) {
     }
 
     let outbox = Arc::new(SharedOutbox::new());
-    if let Ok(mut guard) = shared.outbox.lock() {
-        if let Some(prev_ob) = guard.replace(outbox.clone()) {
-            prev_ob.close();
-        }
+    if let Ok(mut guard) = shared.outbox.lock()
+        && let Some(prev_ob) = guard.replace(outbox.clone())
+    {
+        prev_ob.close();
     }
 
     // Queue ApplyWorkerConfig ahead of the first Enumerate on every launch and restart.
@@ -743,10 +736,10 @@ fn spawn_worker_shared(shared: WorkerShared) {
         .name("tt-ipc-tx".into())
         .spawn(move || {
             while let Some(req) = outbox_writer.pop_blocking(&stop_writer) {
-                if let Ok(line) = encode_json_line(&req) {
-                    if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
-                        break;
-                    }
+                if let Ok(line) = encode_json_line(&req)
+                    && (stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err())
+                {
+                    break;
                 }
                 if matches!(req, Request::Shutdown) {
                     break;
@@ -836,18 +829,6 @@ fn spawn_worker_shared(shared: WorkerShared) {
                             });
                             post_ipc_wakeup(notify_hwnd_val);
                         }
-                        Response::InputsDiscovered {
-                            id,
-                            inputs,
-                            current,
-                        } => {
-                            let _ = rx_shared.tx_msg.send(IpcMessage::InputsDiscovered {
-                                id,
-                                inputs,
-                                current,
-                            });
-                            post_ipc_wakeup(notify_hwnd_val);
-                        }
                         Response::Error {
                             code,
                             message,
@@ -877,12 +858,6 @@ fn spawn_worker_shared(shared: WorkerShared) {
                                 .send(IpcMessage::WorkerWarning { message });
                             post_ipc_wakeup(notify_hwnd_val);
                         }
-                        Event::DisplayChanged => {
-                            outbox_reader.push(Request::Enumerate {
-                                include_capabilities: false,
-                            });
-                        }
-                        Event::MonitorUpdated(_) => {}
                     },
                     Err(err) => {
                         default_logger().warn(

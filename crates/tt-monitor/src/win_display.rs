@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::sync::{Mutex, RwLock};
 
 use tt_core::{
@@ -71,7 +71,7 @@ struct DisplayBrightness {
 }
 
 #[link(name = "gdi32")]
-extern "system" {
+unsafe extern "system" {
     fn SetDeviceGammaRamp(hdc: HDC, lp_ramp: *const c_void) -> i32;
 }
 
@@ -269,10 +269,10 @@ impl WindowsBackend {
             .clone();
 
         // Invalidate cached WMI instance path on display re-enumeration.
-        if let Ok(mut wmi) = self.wmi_session.lock() {
-            if let Some(session) = wmi.as_mut() {
-                session.invalidate_instance_path();
-            }
+        if let Ok(mut wmi) = self.wmi_session.lock()
+            && let Some(session) = wmi.as_mut()
+        {
+            session.invalidate_instance_path();
         }
 
         let hmonitors = enumerate_hmonitors();
@@ -1029,13 +1029,13 @@ fn probe_ddc_monitor(
             // 2. Fallback to low-level VCP feature scan in Twinkle Tray's priority order.
             let mut found = None;
             for code in VCP_BRIGHTNESS_CANDIDATES {
-                if let Some((cur, mx)) = read_vcp(handle, code) {
-                    if mx > 0 {
-                        brightness_features.insert(code, (cur, mx));
-                        let pct = raw_to_percent_range(cur, 0, mx);
-                        found = Some((pct, cur, 0, mx, false, Some(code)));
-                        break;
-                    }
+                if let Some((cur, mx)) = read_vcp(handle, code)
+                    && mx > 0
+                {
+                    brightness_features.insert(code, (cur, mx));
+                    let pct = raw_to_percent_range(cur, 0, mx);
+                    found = Some((pct, cur, 0, mx, false, Some(code)));
+                    break;
                 }
             }
             found?
@@ -1076,42 +1076,42 @@ fn probe_ddc_monitor(
                     live.features.insert(k, v);
                 }
 
-                if static_caps.supports_contrast {
-                    if let Some((min_c, cur_c, max_c)) = read_contrast_bounds(handle) {
-                        static_caps.contrast_min = min_c;
-                        static_caps.contrast_max = max_c;
-                        live.contrast = raw_to_percent_range(cur_c, min_c, max_c);
-                        live.features.insert(VCP_CONTRAST, (cur_c, max_c));
+                if static_caps.supports_contrast
+                    && let Some((min_c, cur_c, max_c)) = read_contrast_bounds(handle)
+                {
+                    static_caps.contrast_min = min_c;
+                    static_caps.contrast_max = max_c;
+                    live.contrast = raw_to_percent_range(cur_c, min_c, max_c);
+                    live.features.insert(VCP_CONTRAST, (cur_c, max_c));
+                }
+                if static_caps.supports_volume
+                    && let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME)
+                {
+                    let eff_max = get_volume_maximum(cur, mx, None);
+                    if eff_max > 0 {
+                        static_caps.volume_max = eff_max;
+                        live.volume =
+                            unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
+                        live.features.insert(VCP_VOLUME, (cur, eff_max));
                     }
                 }
-                if static_caps.supports_volume {
-                    if let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME) {
-                        let eff_max = get_volume_maximum(cur, mx, None);
-                        if eff_max > 0 {
-                            static_caps.volume_max = eff_max;
-                            live.volume =
-                                unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
-                            live.features.insert(VCP_VOLUME, (cur, eff_max));
-                        }
-                    }
+                if static_caps.supports_mute
+                    && let Some((cur, mx)) = read_vcp(handle, VCP_MUTE)
+                {
+                    live.muted = cur == 1;
+                    live.features.insert(VCP_MUTE, (cur, mx.max(2)));
                 }
-                if static_caps.supports_mute {
-                    if let Some((cur, mx)) = read_vcp(handle, VCP_MUTE) {
-                        live.muted = cur == 1;
-                        live.features.insert(VCP_MUTE, (cur, mx.max(2)));
-                    }
+                if static_caps.supports_power
+                    && let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE)
+                {
+                    live.power_on = cur == 1;
+                    live.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
                 }
-                if static_caps.supports_power {
-                    if let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE) {
-                        live.power_on = cur == 1;
-                        live.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
-                    }
-                }
-                if static_caps.supports_input {
-                    if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
-                        live.current_input = Some(cur as u16);
-                        live.features.insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
-                    }
+                if static_caps.supports_input
+                    && let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE)
+                {
+                    live.current_input = Some(cur as u16);
+                    live.features.insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
                 }
 
                 return Some((
@@ -1153,46 +1153,46 @@ fn probe_ddc_monitor(
         let use_gating = parsed.should_gate();
 
         // Contrast (0x12)
-        if !use_gating || parsed.supports(VCP_CONTRAST) {
-            if let Some((min_c, cur_c, max_c)) = read_contrast_bounds(handle) {
-                static_caps.supports_contrast = true;
-                static_caps.contrast_min = min_c;
-                static_caps.contrast_max = max_c;
-                live_state.contrast = raw_to_percent_range(cur_c, min_c, max_c);
-                live_state.features.insert(VCP_CONTRAST, (cur_c, max_c));
-            }
+        if (!use_gating || parsed.supports(VCP_CONTRAST))
+            && let Some((min_c, cur_c, max_c)) = read_contrast_bounds(handle)
+        {
+            static_caps.supports_contrast = true;
+            static_caps.contrast_min = min_c;
+            static_caps.contrast_max = max_c;
+            live_state.contrast = raw_to_percent_range(cur_c, min_c, max_c);
+            live_state.features.insert(VCP_CONTRAST, (cur_c, max_c));
         }
 
         // Volume (0x62)
-        if !use_gating || parsed.supports(VCP_VOLUME) {
-            if let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME) {
-                let eff_max = get_volume_maximum(cur, mx, None);
-                if eff_max > 0 {
-                    static_caps.supports_volume = true;
-                    static_caps.volume_max = eff_max;
-                    live_state.volume =
-                        unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
-                    live_state.features.insert(VCP_VOLUME, (cur, eff_max));
-                }
+        if (!use_gating || parsed.supports(VCP_VOLUME))
+            && let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME)
+        {
+            let eff_max = get_volume_maximum(cur, mx, None);
+            if eff_max > 0 {
+                static_caps.supports_volume = true;
+                static_caps.volume_max = eff_max;
+                live_state.volume =
+                    unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
+                live_state.features.insert(VCP_VOLUME, (cur, eff_max));
             }
         }
 
         // Mute (0x8D)
-        if !use_gating || parsed.supports(VCP_MUTE) {
-            if let Some((cur, mx)) = read_vcp(handle, VCP_MUTE) {
-                static_caps.supports_mute = true;
-                live_state.muted = cur == 1;
-                live_state.features.insert(VCP_MUTE, (cur, mx.max(2)));
-            }
+        if (!use_gating || parsed.supports(VCP_MUTE))
+            && let Some((cur, mx)) = read_vcp(handle, VCP_MUTE)
+        {
+            static_caps.supports_mute = true;
+            live_state.muted = cur == 1;
+            live_state.features.insert(VCP_MUTE, (cur, mx.max(2)));
         }
 
         // Power mode (0xD6)
-        if !use_gating || parsed.supports(VCP_POWER_MODE) {
-            if let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE) {
-                static_caps.supports_power = true;
-                live_state.power_on = cur == 1;
-                live_state.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
-            }
+        if (!use_gating || parsed.supports(VCP_POWER_MODE))
+            && let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE)
+        {
+            static_caps.supports_power = true;
+            live_state.power_on = cur == 1;
+            live_state.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
         }
 
         // Input source (0x60) — prefer capabilities string inputs, falling back to direct
@@ -1265,7 +1265,7 @@ fn get_physical_monitors(hmonitor: HMONITOR) -> Result<PhysicalMonitorsGuard, Ba
             monitors: Vec::new(),
         });
     }
-    let mut monitors: Vec<PHYSICAL_MONITOR> = vec![unsafe { zeroed() }; count as usize];
+    let mut monitors: Vec<PHYSICAL_MONITOR> = vec![PHYSICAL_MONITOR::default(); count as usize];
     unsafe {
         GetPhysicalMonitorsFromHMONITOR(hmonitor, &mut monitors)
             .map_err(|e| BackendError::io(format!("GetPhysicalMonitorsFromHMONITOR: {e}")))?;
@@ -1509,14 +1509,16 @@ fn enumerate_hmonitors() -> HashMap<String, (HMONITOR, i32, i32)> {
         _rect: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let map = &mut *(data.0 as *mut HashMap<String, (HMONITOR, i32, i32)>);
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(hmonitor, &mut info.monitorInfo).as_bool() {
-            let name = utf16_slice_to_string(&info.szDevice);
-            if !name.is_empty() {
-                let rc = info.monitorInfo.rcMonitor;
-                map.insert(name, (hmonitor, rc.left, rc.top));
+        unsafe {
+            let map = &mut *(data.0 as *mut HashMap<String, (HMONITOR, i32, i32)>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmonitor, &mut info.monitorInfo).as_bool() {
+                let name = utf16_slice_to_string(&info.szDevice);
+                if !name.is_empty() {
+                    let rc = info.monitorInfo.rcMonitor;
+                    map.insert(name, (hmonitor, rc.left, rc.top));
+                }
             }
         }
         BOOL(1)

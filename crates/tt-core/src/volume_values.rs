@@ -5,10 +5,10 @@
 /// Honors explicit overrides in `1..=0xFFFF`. If a display reports `0xFFFF` while its
 /// current raw reading is `<= 100`, treats the effective maximum as `100`.
 pub fn get_volume_maximum(current_raw: u32, reported_max: u32, override_max: Option<u32>) -> u32 {
-    if let Some(ov) = override_max {
-        if (1..=0xFFFF).contains(&ov) {
-            return ov;
-        }
+    if let Some(ov) = override_max
+        && (1..=0xFFFF).contains(&ov)
+    {
+        return ov;
     }
     if reported_max == 0xFFFF && current_raw <= 100 {
         return 100;

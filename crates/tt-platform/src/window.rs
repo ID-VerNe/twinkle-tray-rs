@@ -160,17 +160,17 @@ pub fn query_taskbar_rects() -> Vec<TaskbarRect> {
     let mut rects = Vec::new();
 
     let primary_class = to_wide_null("Shell_TrayWnd");
-    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(primary_class.as_ptr()), PCWSTR::null()) } {
-        if !hwnd.0.is_null() {
-            let mut rect = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-                rects.push(TaskbarRect {
-                    left: rect.left,
-                    top: rect.top,
-                    right: rect.right,
-                    bottom: rect.bottom,
-                });
-            }
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(primary_class.as_ptr()), PCWSTR::null()) }
+        && !hwnd.0.is_null()
+    {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            rects.push(TaskbarRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            });
         }
     }
 

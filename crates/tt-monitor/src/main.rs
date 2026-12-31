@@ -689,8 +689,7 @@ mod tests {
     use super::*;
     use backend::{
         fallback_input_sources, input_code_label, parse_capabilities, parse_device_path,
-        parse_input_sources_from_capabilities, BackendError, HandleCache, LiveControlState,
-        MonitorStateCache, StaticCapabilities,
+        BackendError, HandleCache, LiveControlState, MonitorStateCache, StaticCapabilities,
     };
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -890,7 +889,7 @@ mod tests {
     fn capabilities_parser_extracts_unique_input_sources_and_labels() {
         let caps =
             "(prot(monitor)type(lcd)vcp(02 04 10 12 60(0F 11 11 12 1B ZZ) 62 8D D6(01 04 05)))";
-        let inputs = parse_input_sources_from_capabilities(caps);
+        let inputs = parse_capabilities(caps).input_sources;
         let codes: Vec<u16> = inputs.iter().map(|i| i.code).collect();
         assert_eq!(codes, vec![0x0F, 0x11, 0x12, 0x1B]);
         assert_eq!(inputs[0].label, "DisplayPort-1");
@@ -1269,10 +1268,10 @@ mod tests {
         // Drain remaining responses and verify clean worker thread join.
         let mut saw_slow = false;
         while let Ok(line) = resp_rx.recv_timeout(Duration::from_secs(2)) {
-            if let Ok(Response::BrightnessUpdated { id, value: 25, .. }) = decode_json_line(&line) {
-                if id == slow_id {
-                    saw_slow = true;
-                }
+            if let Ok(Response::BrightnessUpdated { id, value: 25, .. }) = decode_json_line(&line)
+                && id == slow_id
+            {
+                saw_slow = true;
             }
         }
         worker_thread.join().unwrap();

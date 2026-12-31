@@ -88,25 +88,25 @@ pub fn parse_pipe_line_strict(line: &str) -> Result<CliArgs, String> {
     }
 
     if trimmed.starts_with('{') {
-        if let Ok(cli) = serde_json::from_str::<CliArgs>(trimmed) {
-            if cli.is_action_command() || cli.has_monitor_target() || cli.show_on_start {
-                return Ok(cli);
-            }
+        if let Ok(cli) = serde_json::from_str::<CliArgs>(trimmed)
+            && (cli.is_action_command() || cli.has_monitor_target() || cli.show_on_start)
+        {
+            return Ok(cli);
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(cmd_type) = val.get("type").and_then(Value::as_str) {
-                let mut cli = CliArgs::default();
-                match cmd_type.to_ascii_lowercase().as_str() {
-                    "list" => cli.list = true,
-                    "overlay" => cli.overlay = true,
-                    "panel" => cli.panel = true,
-                    "settings" => cli.settings = true,
-                    "usetime" => cli.use_time = true,
-                    "turnoffdisplays" => cli.turn_off_displays = true,
-                    _ => return Err("invalid command".to_string()),
-                }
-                return Ok(cli);
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(cmd_type) = val.get("type").and_then(Value::as_str)
+        {
+            let mut cli = CliArgs::default();
+            match cmd_type.to_ascii_lowercase().as_str() {
+                "list" => cli.list = true,
+                "overlay" => cli.overlay = true,
+                "panel" => cli.panel = true,
+                "settings" => cli.settings = true,
+                "usetime" => cli.use_time = true,
+                "turnoffdisplays" => cli.turn_off_displays = true,
+                _ => return Err("invalid command".to_string()),
             }
+            return Ok(cli);
         }
         return Err("invalid command".to_string());
     }
@@ -151,10 +151,10 @@ pub(crate) fn dispatch_ipc_line(
         Err(msg) => return Some(serde_json::json!({ "error": msg }).to_string()),
     };
 
-    if args.is_action_command() || args.has_monitor_target() {
-        if let Err(msg) = args.validate_command() {
-            return Some(serde_json::json!({ "error": msg }).to_string());
-        }
+    if (args.is_action_command() || args.has_monitor_target())
+        && let Err(msg) = args.validate_command()
+    {
+        return Some(serde_json::json!({ "error": msg }).to_string());
     }
 
     let (reply_tx, reply_rx) = mpsc::sync_channel::<String>(1);

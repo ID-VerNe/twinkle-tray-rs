@@ -31,7 +31,7 @@ pub trait WmiTransport {
 /// Field declaration order is load-bearing: `instance_path`, `method_def`, and `conn`
 /// are declared before `transport` so all COM proxies are dropped before `ComScope`
 /// invokes `CoUninitialize`.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct WmiSession<T: WmiTransport> {
     instance_path: Option<T::InstancePath>,
     method_def: Option<T::MethodDef>,
@@ -39,7 +39,7 @@ pub struct WmiSession<T: WmiTransport> {
     transport: T,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 impl<T: WmiTransport> WmiSession<T> {
     pub fn new(transport: T) -> Self {
         Self {

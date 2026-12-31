@@ -303,15 +303,15 @@ pub fn sort_monitors_by_display_order(monitors: &mut [MonitorInfo], display_orde
     }
 
     monitors.sort_by_key(|m| {
-        if !m.key.is_empty() {
-            if let Some(pos) = display_order.iter().position(|entry| entry == &m.key) {
-                return pos;
-            }
+        if !m.key.is_empty()
+            && let Some(pos) = display_order.iter().position(|entry| entry == &m.key)
+        {
+            return pos;
         }
-        if !m.id.is_empty() {
-            if let Some(pos) = display_order.iter().position(|entry| entry == &m.id) {
-                return pos;
-            }
+        if !m.id.is_empty()
+            && let Some(pos) = display_order.iter().position(|entry| entry == &m.id)
+        {
+            return pos;
         }
         usize::MAX
     });
@@ -352,12 +352,11 @@ pub fn update_display_order_preserving_disconnected(
             });
 
         if let Some(ci) = matched_connected {
-            if seen_connected.insert(ci) {
-                if let Some(next_key) = connected_keys.next() {
-                    if !next_key.is_empty() {
-                        result.push(next_key);
-                    }
-                }
+            if seen_connected.insert(ci)
+                && let Some(next_key) = connected_keys.next()
+                && !next_key.is_empty()
+            {
+                result.push(next_key);
             }
         } else if seen_disconnected.insert(entry.as_str()) {
             result.push(entry.clone());

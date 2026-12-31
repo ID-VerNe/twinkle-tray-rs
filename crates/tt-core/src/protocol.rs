@@ -1,4 +1,4 @@
-use crate::monitor::{InputSource, MonitorInfo};
+use crate::monitor::MonitorInfo;
 use crate::settings::AppSettings;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -109,11 +109,6 @@ pub enum Response {
         value: u32,
         max: u32,
     },
-    InputsDiscovered {
-        id: String,
-        inputs: Vec<InputSource>,
-        current: Option<u16>,
-    },
     Error {
         code: String,
         message: String,
@@ -126,8 +121,6 @@ pub enum Response {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
-    DisplayChanged,
-    MonitorUpdated(Box<MonitorInfo>),
     WorkerWarning { message: String },
 }
 

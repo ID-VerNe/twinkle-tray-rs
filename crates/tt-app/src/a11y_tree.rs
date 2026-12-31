@@ -1398,30 +1398,29 @@ pub fn build_settings_tree_update(
         let (hit, r) = order[idx];
 
         // Composite Role::SpinButton for every (Minus, Plus) stepper pair.
-        if let Some(spec) = stepper_spec_for_minus(hit, settings, monitors, strings) {
-            if let Some(&(next_hit, next_r)) = order.get(idx + 1) {
-                if next_hit == spec.plus_hit {
-                    let id = settings_hit_node_id(hit);
-                    let mut n = Node::new(Role::SpinButton);
-                    n.set_label(spec.label);
-                    n.set_bounds(builder.bounds(union_rects(&[r, next_r])));
-                    n.set_numeric_value(spec.value);
-                    n.set_min_numeric_value(spec.min);
-                    n.set_max_numeric_value(spec.max);
-                    n.set_numeric_value_step(spec.step);
-                    if let Some(vt) = spec.value_text {
-                        n.set_value(vt);
-                    }
-                    n.add_action(Action::Focus);
-                    n.add_action(Action::Increment);
-                    n.add_action(Action::Decrement);
-                    n.add_action(Action::SetValue);
-                    builder.register_node(id, hit, n);
-                    builder.root_children.push(id);
-                    idx += 2;
-                    continue;
-                }
+        if let Some(spec) = stepper_spec_for_minus(hit, settings, monitors, strings)
+            && let Some(&(next_hit, next_r)) = order.get(idx + 1)
+            && next_hit == spec.plus_hit
+        {
+            let id = settings_hit_node_id(hit);
+            let mut n = Node::new(Role::SpinButton);
+            n.set_label(spec.label);
+            n.set_bounds(builder.bounds(union_rects(&[r, next_r])));
+            n.set_numeric_value(spec.value);
+            n.set_min_numeric_value(spec.min);
+            n.set_max_numeric_value(spec.max);
+            n.set_numeric_value_step(spec.step);
+            if let Some(vt) = spec.value_text {
+                n.set_value(vt);
             }
+            n.add_action(Action::Focus);
+            n.add_action(Action::Increment);
+            n.add_action(Action::Decrement);
+            n.add_action(Action::SetValue);
+            builder.register_node(id, hit, n);
+            builder.root_children.push(id);
+            idx += 2;
+            continue;
         }
 
         let id = settings_hit_node_id(hit);

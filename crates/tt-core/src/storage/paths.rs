@@ -31,12 +31,11 @@ impl StoragePaths {
     /// - Otherwise uses `%LOCALAPPDATA%\TwinkleTrayRs` on Windows.
     /// - Falls back to `std::env::temp_dir().join("TwinkleTrayRs")`.
     pub fn default_paths() -> Self {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                if Self::is_portable_exe_dir(dir) {
-                    return Self::with_portable(dir.join("data"), true);
-                }
-            }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+            && Self::is_portable_exe_dir(dir)
+        {
+            return Self::with_portable(dir.join("data"), true);
         }
 
         if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {

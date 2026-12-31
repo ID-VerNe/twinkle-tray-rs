@@ -538,10 +538,10 @@ fn named_pipe_server_recovers_from_stalled_client_and_shuts_down_promptly() {
     let client = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            if let Ok(resp) = send_pipe_command(&pipe_client_name, "--List") {
-                if !resp.is_empty() {
-                    return resp;
-                }
+            if let Ok(resp) = send_pipe_command(&pipe_client_name, "--List")
+                && !resp.is_empty()
+            {
+                return resp;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
