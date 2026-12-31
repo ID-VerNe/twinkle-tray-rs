@@ -5327,6 +5327,10 @@ impl SettingsLayoutCache {
         self.cached = None;
     }
 
+    pub fn cached(&self) -> Option<&SettingsLayout> {
+        self.cached.as_ref().map(|(_, layout)| layout)
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_compute(
@@ -5438,6 +5442,7 @@ impl SettingsLayoutCache {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_compute_with_sidebar_scroll(
         &mut self,
@@ -5683,6 +5688,15 @@ impl PanelLayoutCache {
 
     pub fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn cached(&self) -> Option<(&[usize], &PanelLayout)> {
+        if self.dirty {
+            return None;
+        }
+        self.layout
+            .as_ref()
+            .map(|layout| (self.visible_indices.as_slice(), layout))
     }
 
     #[cfg(test)]
@@ -7682,6 +7696,51 @@ unsafe fn draw_stepper_control(
     );
 }
 
+struct SegmentRowCtx<'a> {
+    rt: &'a ID2D1RenderTarget,
+    res: &'a RenderResources,
+    palette: &'a Palette,
+    text_brush: &'a ID2D1SolidColorBrush,
+    content_left: f32,
+    content_right: f32,
+    is_rtl: bool,
+    hovered: SettingsHit,
+}
+
+unsafe fn draw_labeled_segment_row<const N: usize>(
+    ctx: &SegmentRowCtx<'_>,
+    brushes: &mut BrushCache,
+    label: &str,
+    segments: &[(D2D_RECT_F, &str, bool, SettingsHit); N],
+) {
+    if N == 0 {
+        return;
+    }
+    let rects = std::array::from_fn::<_, N, _>(|i| segments[i].0);
+    let label_rect =
+        segment_group_label_rect(ctx.content_left, ctx.content_right, &rects, ctx.is_rtl);
+    draw_text(
+        ctx.rt,
+        ctx.res,
+        label,
+        &ctx.res.fmt_body,
+        &label_rect,
+        ctx.text_brush,
+    );
+    for &(seg_rect, seg_label, active, hit) in segments {
+        draw_segment_button(
+            ctx.rt,
+            ctx.res,
+            brushes,
+            ctx.palette,
+            seg_rect,
+            seg_label,
+            active,
+            ctx.hovered == hit,
+        );
+    }
+}
+
 unsafe fn draw_progress_bar(
     rt: &ID2D1RenderTarget,
     brushes: &mut BrushCache,
@@ -7742,6 +7801,26 @@ fn row_label_rect(
             control.bottom + pad_y,
         )
     }
+}
+
+/// Computes the label rectangle opposite a multi-button segmented control group in LTR or RTL.
+/// Returns a zero-width degenerate rectangle if `btns` is empty instead of panicking.
+#[inline]
+fn segment_group_label_rect(
+    content_left: f32,
+    content_right: f32,
+    btns: &[D2D_RECT_F],
+    is_rtl: bool,
+) -> D2D_RECT_F {
+    let Some((first, rest)) = btns.split_first() else {
+        return rect(content_left, 0.0, content_left, 0.0);
+    };
+    let mut union = *first;
+    for b in rest {
+        union.left = union.left.min(b.left);
+        union.right = union.right.max(b.right);
+    }
+    row_label_rect(content_left, content_right, union, is_rtl, 0.0)
 }
 
 pub fn draw_settings_window(
@@ -8184,177 +8263,132 @@ unsafe fn draw_tab_general(
         }
     }
 
-    let segs_label_rect = |btns: &[D2D_RECT_F]| {
-        let mut union = btns[0];
-        for b in &btns[1..] {
-            union.left = union.left.min(b.left);
-            union.right = union.right.max(b.right);
-        }
-        row_label_rect(cl, cr, union, is_rtl, 0.0)
+    let seg_ctx = SegmentRowCtx {
+        rt,
+        res,
+        palette,
+        text_brush,
+        content_left: cl,
+        content_right: cr,
+        is_rtl,
+        hovered: state.hovered,
     };
 
-    draw_text(
-        rt,
-        res,
+    draw_labeled_segment_row(
+        &seg_ctx,
+        brushes,
         &s.theme_label,
-        &res.fmt_body,
-        &segs_label_rect(&layout.theme_btns),
-        text_brush,
+        &[
+            (
+                layout.theme_btns[0],
+                s.theme_system_label.as_ref(),
+                state.settings.theme == ThemeMode::System,
+                SettingsHit::ThemeSystem,
+            ),
+            (
+                layout.theme_btns[1],
+                s.theme_dark_label.as_ref(),
+                state.settings.theme == ThemeMode::Dark,
+                SettingsHit::ThemeDark,
+            ),
+            (
+                layout.theme_btns[2],
+                s.theme_light_label.as_ref(),
+                state.settings.theme == ThemeMode::Light,
+                SettingsHit::ThemeLight,
+            ),
+        ],
     );
-    let theme_labels = [
-        s.theme_system_label.as_ref(),
-        s.theme_dark_label.as_ref(),
-        s.theme_light_label.as_ref(),
-    ];
-    let theme_active = [
-        state.settings.theme == ThemeMode::System,
-        state.settings.theme == ThemeMode::Dark,
-        state.settings.theme == ThemeMode::Light,
-    ];
-    let theme_hits = [
-        SettingsHit::ThemeSystem,
-        SettingsHit::ThemeDark,
-        SettingsHit::ThemeLight,
-    ];
-    for i in 0..3 {
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            layout.theme_btns[i],
-            theme_labels[i],
-            theme_active[i],
-            state.hovered == theme_hits[i],
-        );
-    }
 
-    draw_text(
-        rt,
-        res,
+    draw_labeled_segment_row(
+        &seg_ctx,
+        brushes,
         &s.backdrop_label,
-        &res.fmt_body,
-        &segs_label_rect(&layout.backdrop_btns),
-        text_brush,
+        &[
+            (
+                layout.backdrop_btns[0],
+                s.backdrop_mica_label.as_ref(),
+                state.settings.backdrop == BackdropMode::Mica,
+                SettingsHit::BackdropMica,
+            ),
+            (
+                layout.backdrop_btns[1],
+                s.backdrop_acrylic_label.as_ref(),
+                state.settings.backdrop == BackdropMode::Acrylic,
+                SettingsHit::BackdropAcrylic,
+            ),
+            (
+                layout.backdrop_btns[2],
+                s.backdrop_solid_label.as_ref(),
+                state.settings.backdrop == BackdropMode::Solid,
+                SettingsHit::BackdropSolid,
+            ),
+        ],
     );
-    let bd_labels = [
-        s.backdrop_mica_label.as_ref(),
-        s.backdrop_acrylic_label.as_ref(),
-        s.backdrop_solid_label.as_ref(),
-    ];
-    let bd_active = [
-        state.settings.backdrop == BackdropMode::Mica,
-        state.settings.backdrop == BackdropMode::Acrylic,
-        state.settings.backdrop == BackdropMode::Solid,
-    ];
-    let bd_hits = [
-        SettingsHit::BackdropMica,
-        SettingsHit::BackdropAcrylic,
-        SettingsHit::BackdropSolid,
-    ];
-    for i in 0..3 {
-        draw_segment_button(
-            rt,
-            res,
-            brushes,
-            palette,
-            layout.backdrop_btns[i],
-            bd_labels[i],
-            bd_active[i],
-            state.hovered == bd_hits[i],
-        );
-    }
 
-    draw_text(
-        rt,
-        res,
+    draw_labeled_segment_row(
+        &seg_ctx,
+        brushes,
         &s.overlay_style_label,
-        &res.fmt_body,
-        &segs_label_rect(&layout.overlay_style_btns),
-        text_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.overlay_style_btns[0],
-        &s.overlay_win11_label,
-        state.settings.overlay_style == OverlayStyle::Win11,
-        state.hovered == SettingsHit::OverlayStyleWin11,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.overlay_style_btns[1],
-        &s.overlay_classic_label,
-        state.settings.overlay_style == OverlayStyle::Classic,
-        state.hovered == SettingsHit::OverlayStyleClassic,
+        &[
+            (
+                layout.overlay_style_btns[0],
+                s.overlay_win11_label.as_ref(),
+                state.settings.overlay_style == OverlayStyle::Win11,
+                SettingsHit::OverlayStyleWin11,
+            ),
+            (
+                layout.overlay_style_btns[1],
+                s.overlay_classic_label.as_ref(),
+                state.settings.overlay_style == OverlayStyle::Classic,
+                SettingsHit::OverlayStyleClassic,
+            ),
+        ],
     );
 
-    draw_text(
-        rt,
-        res,
-        &s.tray_style_label,
-        &res.fmt_body,
-        &segs_label_rect(&layout.tray_style_btns),
-        text_brush,
-    );
     let is_percent = state
         .settings
         .tray_icon_style
         .eq_ignore_ascii_case("percent");
-    draw_segment_button(
-        rt,
-        res,
+    draw_labeled_segment_row(
+        &seg_ctx,
         brushes,
-        palette,
-        layout.tray_style_btns[0],
-        &s.tray_sun_label,
-        !is_percent,
-        state.hovered == SettingsHit::TrayStyleSun,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.tray_style_btns[1],
-        &s.tray_percent_label,
-        is_percent,
-        state.hovered == SettingsHit::TrayStylePercent,
+        &s.tray_style_label,
+        &[
+            (
+                layout.tray_style_btns[0],
+                s.tray_sun_label.as_ref(),
+                !is_percent,
+                SettingsHit::TrayStyleSun,
+            ),
+            (
+                layout.tray_style_btns[1],
+                s.tray_percent_label.as_ref(),
+                is_percent,
+                SettingsHit::TrayStylePercent,
+            ),
+        ],
     );
 
-    draw_text(
-        rt,
-        res,
-        &s.sleep_action_label,
-        &res.fmt_body,
-        &segs_label_rect(&layout.sleep_action_btns),
-        text_brush,
-    );
     let is_ddc_sleep = state.settings.sleep_action.eq_ignore_ascii_case("ddc");
-    draw_segment_button(
-        rt,
-        res,
+    draw_labeled_segment_row(
+        &seg_ctx,
         brushes,
-        palette,
-        layout.sleep_action_btns[0],
-        &s.sleep_windows_label,
-        !is_ddc_sleep,
-        state.hovered == SettingsHit::SleepActionWindows,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.sleep_action_btns[1],
-        &s.sleep_ddc_label,
-        is_ddc_sleep,
-        state.hovered == SettingsHit::SleepActionDdc,
+        &s.sleep_action_label,
+        &[
+            (
+                layout.sleep_action_btns[0],
+                s.sleep_windows_label.as_ref(),
+                !is_ddc_sleep,
+                SettingsHit::SleepActionWindows,
+            ),
+            (
+                layout.sleep_action_btns[1],
+                s.sleep_ddc_label.as_ref(),
+                is_ddc_sleep,
+                SettingsHit::SleepActionDdc,
+            ),
+        ],
     );
 
     draw_text(
@@ -8389,43 +8423,30 @@ unsafe fn draw_tab_general(
         state.hovered == SettingsHit::TaskbarPosCycle,
     );
 
-    draw_text(
-        rt,
-        res,
+    draw_labeled_segment_row(
+        &seg_ctx,
+        brushes,
         &s.taskbar_scroll_label,
-        &res.fmt_body,
-        &segs_label_rect(&layout.taskbar_scroll_btns),
-        text_brush,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.taskbar_scroll_btns[0],
-        &s.taskbar_scroll_off_label,
-        state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::Off,
-        state.hovered == SettingsHit::TaskbarScrollOff,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.taskbar_scroll_btns[1],
-        &s.taskbar_scroll_tray_label,
-        state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::TrayIconOnly,
-        state.hovered == SettingsHit::TaskbarScrollTrayOnly,
-    );
-    draw_segment_button(
-        rt,
-        res,
-        brushes,
-        palette,
-        layout.taskbar_scroll_btns[2],
-        &s.taskbar_scroll_full_label,
-        state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::FullTaskbar,
-        state.hovered == SettingsHit::TaskbarScrollFull,
+        &[
+            (
+                layout.taskbar_scroll_btns[0],
+                s.taskbar_scroll_off_label.as_ref(),
+                state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::Off,
+                SettingsHit::TaskbarScrollOff,
+            ),
+            (
+                layout.taskbar_scroll_btns[1],
+                s.taskbar_scroll_tray_label.as_ref(),
+                state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::TrayIconOnly,
+                SettingsHit::TaskbarScrollTrayOnly,
+            ),
+            (
+                layout.taskbar_scroll_btns[2],
+                s.taskbar_scroll_full_label.as_ref(),
+                state.settings.taskbar_scroll_mode == tt_core::TaskbarScrollMode::FullTaskbar,
+                SettingsHit::TaskbarScrollFull,
+            ),
+        ],
     );
 
     draw_text(
@@ -10227,37 +10248,35 @@ unsafe fn draw_tab_sensor(
         state.hovered == SettingsHit::ToggleLightSensor,
     );
 
-    let mut src_union = layout.sensor_source_btns[0];
-    src_union.left = src_union.left.min(layout.sensor_source_btns[1].left);
-    src_union.right = src_union.right.max(layout.sensor_source_btns[1].right);
-    draw_text(
-        rt,
-        res,
-        &s.sensor_source_label,
-        &res.fmt_body,
-        &row_label_rect(cl, cr, src_union, is_rtl, 0.0),
-        text_brush,
-    );
     let is_fake = cfg.source.eq_ignore_ascii_case("fake");
-    draw_segment_button(
+    let seg_ctx = SegmentRowCtx {
         rt,
         res,
-        brushes,
         palette,
-        layout.sensor_source_btns[0],
-        &s.sensor_windows_label,
-        !is_fake,
-        state.hovered == SettingsHit::SensorSourceWindows,
-    );
-    draw_segment_button(
-        rt,
-        res,
+        text_brush,
+        content_left: cl,
+        content_right: cr,
+        is_rtl,
+        hovered: state.hovered,
+    };
+    draw_labeled_segment_row(
+        &seg_ctx,
         brushes,
-        palette,
-        layout.sensor_source_btns[1],
-        &s.sensor_fake_label,
-        is_fake,
-        state.hovered == SettingsHit::SensorSourceFake,
+        &s.sensor_source_label,
+        &[
+            (
+                layout.sensor_source_btns[0],
+                s.sensor_windows_label.as_ref(),
+                !is_fake,
+                SettingsHit::SensorSourceWindows,
+            ),
+            (
+                layout.sensor_source_btns[1],
+                s.sensor_fake_label.as_ref(),
+                is_fake,
+                SettingsHit::SensorSourceFake,
+            ),
+        ],
     );
 
     // Interactive stepper grid for Lux / Brightness range (2x2 or stacked on narrow viewports)
@@ -12329,6 +12348,10 @@ mod tests {
         let mut settings = AppSettings::default();
         let mut expanded = HashSet::new();
         let mut cache = PanelLayoutCache::new();
+        assert!(
+            cache.cached().is_none(),
+            "unpopulated cache must return None"
+        );
 
         {
             let (indices, layout) = cache.get_or_compute(
@@ -12343,6 +12366,11 @@ mod tests {
             assert_eq!(indices.len(), monitors.len());
         }
         assert_eq!(cache.recompute_count, 1);
+        let (cached_indices, cached_layout) = cache
+            .cached()
+            .expect("populated cache must return Some from cached()");
+        assert_eq!(cached_indices.len(), monitors.len());
+        assert_eq!(cached_layout.rows.len(), monitors.len());
 
         // Repeated query with identical inputs must hit the cache without recomputing.
         let _ = cache.get_or_compute(
@@ -12521,6 +12549,10 @@ mod tests {
 
         // Explicit invalidate forces recompute even with identical inputs.
         cache.invalidate();
+        assert!(
+            cache.cached().is_none(),
+            "invalidated panel cache must return None from cached()"
+        );
         let _ = cache.get_or_compute(
             PANEL_WIDTH_DIP,
             &monitors,
@@ -12535,6 +12567,10 @@ mod tests {
     #[test]
     fn settings_layout_cache_reuses_and_invalidates_on_key_changes() {
         let mut cache = SettingsLayoutCache::new();
+        assert!(
+            cache.cached().is_none(),
+            "unpopulated settings cache must return None"
+        );
 
         let _ = cache.get_or_compute(
             SETTINGS_WIDTH_DIP,
@@ -12549,6 +12585,13 @@ mod tests {
             false,
         );
         assert_eq!(cache.recompute_count, 1);
+        assert_eq!(
+            cache
+                .cached()
+                .expect("populated settings cache must return Some")
+                .active_tab,
+            SettingsTab::General
+        );
 
         // Same key hits cache.
         let _ = cache.get_or_compute(
@@ -12609,6 +12652,44 @@ mod tests {
             false,
         );
         assert_eq!(cache.recompute_count, 4);
+
+        cache.invalidate();
+        assert!(
+            cache.cached().is_none(),
+            "invalidated settings cache must return None from cached()"
+        );
+    }
+
+    #[test]
+    fn segment_group_label_rect_handles_ltr_rtl_and_empty_slices() {
+        let cl = 200.0;
+        let cr = 600.0;
+        let btns = [
+            rect(380.0, 100.0, 450.0, 128.0),
+            rect(456.0, 100.0, 526.0, 128.0),
+            rect(532.0, 100.0, 600.0, 128.0),
+        ];
+
+        let ltr = segment_group_label_rect(cl, cr, &btns, false);
+        assert_eq!(ltr.left, cl);
+        assert_eq!(ltr.right, 370.0);
+        assert_eq!(ltr.top, 100.0);
+        assert_eq!(ltr.bottom, 128.0);
+
+        let rtl_btns = [
+            rect(200.0, 100.0, 268.0, 128.0),
+            rect(274.0, 100.0, 344.0, 128.0),
+            rect(350.0, 100.0, 420.0, 128.0),
+        ];
+        let rtl = segment_group_label_rect(cl, cr, &rtl_btns, true);
+        assert_eq!(rtl.left, 430.0);
+        assert_eq!(rtl.right, cr);
+        assert_eq!(rtl.top, 100.0);
+        assert_eq!(rtl.bottom, 128.0);
+
+        let empty = segment_group_label_rect(cl, cr, &[], false);
+        assert_eq!(empty.left, cl);
+        assert_eq!(empty.right, cl);
     }
 
     #[test]

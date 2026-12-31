@@ -906,6 +906,166 @@ fn stepper_spec_for_minus(
     }
 }
 
+struct A11yTreeBuilder<H> {
+    scale: f64,
+    nodes: Vec<(NodeId, Node)>,
+    root_children: Vec<NodeId>,
+    node_map: HashMap<NodeId, H>,
+}
+
+impl<H> A11yTreeBuilder<H> {
+    fn new(dpi: f32) -> Self {
+        Self {
+            scale: (dpi.max(96.0) / 96.0) as f64,
+            nodes: Vec::new(),
+            root_children: Vec::new(),
+            node_map: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn bounds(&self, r: D2D_RECT_F) -> Rect {
+        dip_rect_to_physical(r, self.scale)
+    }
+
+    fn push_static(&mut self, id: NodeId, node: Node) {
+        self.nodes.push((id, node));
+        self.root_children.push(id);
+    }
+
+    fn push_node(&mut self, id: NodeId, node: Node) {
+        self.nodes.push((id, node));
+    }
+
+    fn register_node(&mut self, id: NodeId, hit: H, node: Node) {
+        self.nodes.push((id, node));
+        self.node_map.insert(id, hit);
+    }
+
+    fn build_interactive_node(
+        &self,
+        role: Role,
+        label: impl Into<Box<str>>,
+        rect: D2D_RECT_F,
+        toggled: Option<bool>,
+        selected: Option<bool>,
+        disabled: bool,
+    ) -> Node {
+        let mut n = Node::new(role);
+        n.set_label(label);
+        n.set_bounds(self.bounds(rect));
+        if let Some(on) = toggled {
+            n.set_toggled(if on { Toggled::True } else { Toggled::False });
+        }
+        if let Some(sel) = selected {
+            n.set_selected(sel);
+        }
+        if disabled {
+            n.set_disabled();
+        }
+        n.add_action(Action::Click);
+        n.add_action(Action::Focus);
+        n
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_interactive_into(
+        &mut self,
+        id: NodeId,
+        hit: H,
+        role: Role,
+        label: impl Into<Box<str>>,
+        rect: D2D_RECT_F,
+        toggled: Option<bool>,
+        disabled: bool,
+        target_children: &mut Vec<NodeId>,
+    ) {
+        let n = self.build_interactive_node(role, label, rect, toggled, None, disabled);
+        self.register_node(id, hit, n);
+        target_children.push(id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_interactive(
+        &mut self,
+        id: NodeId,
+        hit: H,
+        role: Role,
+        label: impl Into<Box<str>>,
+        rect: D2D_RECT_F,
+        toggled: Option<bool>,
+        disabled: bool,
+    ) {
+        let n = self.build_interactive_node(role, label, rect, toggled, None, disabled);
+        self.register_node(id, hit, n);
+        self.root_children.push(id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_slider_into(
+        &mut self,
+        id: NodeId,
+        hit: H,
+        label: impl Into<Box<str>>,
+        rect: D2D_RECT_F,
+        value: f64,
+        disabled: bool,
+        target_children: &mut Vec<NodeId>,
+    ) {
+        let mut n = Node::new(Role::Slider);
+        n.set_label(label);
+        n.set_bounds(self.bounds(rect));
+        n.set_min_numeric_value(0.0);
+        n.set_max_numeric_value(100.0);
+        n.set_numeric_value_step(1.0);
+        n.set_numeric_value(value);
+        if disabled {
+            n.set_disabled();
+        }
+        n.add_action(Action::Focus);
+        n.add_action(Action::SetValue);
+        n.add_action(Action::Increment);
+        n.add_action(Action::Decrement);
+        self.register_node(id, hit, n);
+        target_children.push(id);
+    }
+
+    fn finish(
+        mut self,
+        root_id: NodeId,
+        label: impl Into<Box<str>>,
+        language_tag: &str,
+        width: f32,
+        height: f32,
+        focused_id: Option<NodeId>,
+    ) -> (TreeUpdate, HashMap<NodeId, H>) {
+        let mut root = Node::new(Role::Window);
+        root.set_label(label);
+        root.set_language(bcp47_language_tag(language_tag));
+        root.set_bounds(self.bounds(D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: width,
+            bottom: height,
+        }));
+        root.set_children(self.root_children);
+        self.nodes.push((root_id, root));
+
+        let focus = focused_id
+            .filter(|id| self.node_map.contains_key(id))
+            .unwrap_or(root_id);
+
+        (
+            TreeUpdate {
+                nodes: self.nodes,
+                tree: Some(Tree::new(root_id)),
+                focus,
+            },
+            self.node_map,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_panel_tree_update(
     layout: &PanelLayout,
@@ -917,57 +1077,53 @@ pub fn build_panel_tree_update(
     ctx: &PanelA11yContext<'_>,
     dpi: f32,
 ) -> (TreeUpdate, HashMap<NodeId, PanelHit>) {
-    let scale = (dpi.max(96.0) / 96.0) as f64;
-    let mut nodes: Vec<(NodeId, Node)> = Vec::new();
-    let mut root_children: Vec<NodeId> = Vec::new();
-    let mut node_map: HashMap<NodeId, PanelHit> = HashMap::new();
+    let mut builder = A11yTreeBuilder::new(dpi);
 
     // Assertive alert for active panel banner message
     if let (Some(banner), Some(br)) = (ctx.banner, layout.banner_rect) {
         let mut alert = Node::new(Role::Alert);
         alert.set_label(banner.message.clone());
         alert.set_live(Live::Assertive);
-        alert.set_bounds(dip_rect_to_physical(br, scale));
-        nodes.push((PANEL_BANNER_ALERT_ID, alert));
-        root_children.push(PANEL_BANNER_ALERT_ID);
+        alert.set_bounds(builder.bounds(br));
+        builder.push_static(PANEL_BANNER_ALERT_ID, alert);
     }
 
     // Banner buttons
     if let Some(r) = layout.banner_retry_rect {
         let hit = PanelHit::BannerRetry;
-        let id = panel_hit_node_id(&hit);
-        let mut n = Node::new(Role::Button);
-        n.set_label(strings.retry.as_ref());
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        root_children.push(id);
-        node_map.insert(id, hit);
+        builder.push_interactive(
+            panel_hit_node_id(&hit),
+            hit,
+            Role::Button,
+            strings.retry.as_ref(),
+            r,
+            None,
+            false,
+        );
     }
     if let Some(r) = layout.banner_reenable_rect {
         let hit = PanelHit::BannerReenableDdc;
-        let id = panel_hit_node_id(&hit);
-        let mut n = Node::new(Role::Button);
-        n.set_label(strings.reenable_ddc_label.as_ref());
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        root_children.push(id);
-        node_map.insert(id, hit);
+        builder.push_interactive(
+            panel_hit_node_id(&hit),
+            hit,
+            Role::Button,
+            strings.reenable_ddc_label.as_ref(),
+            r,
+            None,
+            false,
+        );
     }
     if let Some(r) = layout.banner_dismiss_rect {
         let hit = PanelHit::BannerDismiss;
-        let id = panel_hit_node_id(&hit);
-        let mut n = Node::new(Role::Button);
-        n.set_label(strings.dismiss_label.as_ref());
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        root_children.push(id);
-        node_map.insert(id, hit);
+        builder.push_interactive(
+            panel_hit_node_id(&hit),
+            hit,
+            Role::Button,
+            strings.dismiss_label.as_ref(),
+            r,
+            None,
+            false,
+        );
     }
 
     // Monitor groups
@@ -984,239 +1140,181 @@ pub fn build_panel_tree_update(
         if let Some(r) = row.power_btn_rect {
             group_rects.push(r);
             let hit = PanelHit::PowerButton(row.monitor_id.clone());
-            let id = panel_hit_node_id(&hit);
-            let mut n = Node::new(Role::Switch);
-            n.set_label(format!("{mon_name} {}", strings.feat_power_title));
-            n.set_bounds(dip_rect_to_physical(r, scale));
             let on = monitor.map(|m| m.power_on).unwrap_or(true);
-            n.set_toggled(if on { Toggled::True } else { Toggled::False });
-            if locked {
-                n.set_disabled();
-            }
-            n.add_action(Action::Click);
-            n.add_action(Action::Focus);
-            nodes.push((id, n));
-            group_children.push(id);
-            node_map.insert(id, hit);
+            builder.push_interactive_into(
+                panel_hit_node_id(&hit),
+                hit,
+                Role::Switch,
+                format!("{mon_name} {}", strings.feat_power_title),
+                r,
+                Some(on),
+                locked,
+                &mut group_children,
+            );
         }
 
         if let Some(r) = row.features_toggle_rect {
             group_rects.push(r);
             let hit = PanelHit::FeaturesToggle(row.monitor_id.clone());
-            let id = panel_hit_node_id(&hit);
-            let mut n = Node::new(Role::Button);
-            n.set_label(format!("{mon_name} {}", strings.nav_features));
-            n.set_bounds(dip_rect_to_physical(r, scale));
             let expanded = row.contrast_slider.is_some()
                 || row.volume_slider.is_some()
                 || row.sdr_slider.is_some()
                 || !row.input_pills.is_empty();
-            n.set_toggled(if expanded {
-                Toggled::True
-            } else {
-                Toggled::False
-            });
-            n.add_action(Action::Click);
-            n.add_action(Action::Focus);
-            nodes.push((id, n));
-            group_children.push(id);
-            node_map.insert(id, hit);
+            builder.push_interactive_into(
+                panel_hit_node_id(&hit),
+                hit,
+                Role::Button,
+                format!("{mon_name} {}", strings.nav_features),
+                r,
+                Some(expanded),
+                false,
+                &mut group_children,
+            );
         }
 
         // Brightness slider
         {
             let hit = PanelHit::BrightnessSlider(row.monitor_id.clone());
-            let id = panel_hit_node_id(&hit);
-            let mut n = Node::new(Role::Slider);
-            n.set_label(format!("{mon_name} {}", strings.brightness_label));
-            n.set_bounds(dip_rect_to_physical(row.brightness_slider.hit, scale));
-            n.set_min_numeric_value(0.0);
-            n.set_max_numeric_value(100.0);
-            n.set_numeric_value_step(1.0);
-            n.set_numeric_value(monitor.map(|m| m.brightness as f64).unwrap_or(0.0));
-            if locked {
-                n.set_disabled();
-            }
-            n.add_action(Action::Focus);
-            n.add_action(Action::SetValue);
-            n.add_action(Action::Increment);
-            n.add_action(Action::Decrement);
-            nodes.push((id, n));
-            group_children.push(id);
-            node_map.insert(id, hit);
+            builder.push_slider_into(
+                panel_hit_node_id(&hit),
+                hit,
+                format!("{mon_name} {}", strings.brightness_label),
+                row.brightness_slider.hit,
+                monitor.map(|m| m.brightness as f64).unwrap_or(0.0),
+                locked,
+                &mut group_children,
+            );
         }
 
         if let Some(cs) = row.contrast_slider {
             group_rects.push(cs.hit);
             let hit = PanelHit::ContrastSlider(row.monitor_id.clone());
-            let id = panel_hit_node_id(&hit);
-            let mut n = Node::new(Role::Slider);
-            n.set_label(format!("{mon_name} {}", strings.contrast_label));
-            n.set_bounds(dip_rect_to_physical(cs.hit, scale));
-            n.set_min_numeric_value(0.0);
-            n.set_max_numeric_value(100.0);
-            n.set_numeric_value_step(1.0);
-            n.set_numeric_value(monitor.map(|m| m.contrast as f64).unwrap_or(0.0));
-            if locked {
-                n.set_disabled();
-            }
-            n.add_action(Action::Focus);
-            n.add_action(Action::SetValue);
-            n.add_action(Action::Increment);
-            n.add_action(Action::Decrement);
-            nodes.push((id, n));
-            group_children.push(id);
-            node_map.insert(id, hit);
+            builder.push_slider_into(
+                panel_hit_node_id(&hit),
+                hit,
+                format!("{mon_name} {}", strings.contrast_label),
+                cs.hit,
+                monitor.map(|m| m.contrast as f64).unwrap_or(0.0),
+                locked,
+                &mut group_children,
+            );
         }
 
         if let Some(r) = row.mute_btn_rect {
             group_rects.push(r);
             let hit = PanelHit::MuteToggle(row.monitor_id.clone());
-            let id = panel_hit_node_id(&hit);
-            let mut n = Node::new(Role::Switch);
-            n.set_label(format!("{mon_name} {}", strings.mute_label));
-            n.set_bounds(dip_rect_to_physical(r, scale));
             let muted = monitor.map(|m| m.muted).unwrap_or(false);
-            n.set_toggled(if muted { Toggled::True } else { Toggled::False });
-            if locked {
-                n.set_disabled();
-            }
-            n.add_action(Action::Click);
-            n.add_action(Action::Focus);
-            nodes.push((id, n));
-            group_children.push(id);
-            node_map.insert(id, hit);
+            builder.push_interactive_into(
+                panel_hit_node_id(&hit),
+                hit,
+                Role::Switch,
+                format!("{mon_name} {}", strings.mute_label),
+                r,
+                Some(muted),
+                locked,
+                &mut group_children,
+            );
         }
 
         if let Some(vs) = row.volume_slider {
             group_rects.push(vs.hit);
             let hit = PanelHit::VolumeSlider(row.monitor_id.clone());
-            let id = panel_hit_node_id(&hit);
-            let mut n = Node::new(Role::Slider);
-            n.set_label(format!("{mon_name} {}", strings.volume_label));
-            n.set_bounds(dip_rect_to_physical(vs.hit, scale));
-            n.set_min_numeric_value(0.0);
-            n.set_max_numeric_value(100.0);
-            n.set_numeric_value_step(1.0);
-            n.set_numeric_value(monitor.map(|m| m.volume as f64).unwrap_or(0.0));
-            if locked {
-                n.set_disabled();
-            }
-            n.add_action(Action::Focus);
-            n.add_action(Action::SetValue);
-            n.add_action(Action::Increment);
-            n.add_action(Action::Decrement);
-            nodes.push((id, n));
-            group_children.push(id);
-            node_map.insert(id, hit);
+            builder.push_slider_into(
+                panel_hit_node_id(&hit),
+                hit,
+                format!("{mon_name} {}", strings.volume_label),
+                vs.hit,
+                monitor.map(|m| m.volume as f64).unwrap_or(0.0),
+                locked,
+                &mut group_children,
+            );
         }
 
         if let Some(ss) = row.sdr_slider {
             group_rects.push(ss.hit);
             let hit = PanelHit::SdrSlider(row.monitor_id.clone());
-            let id = panel_hit_node_id(&hit);
-            let mut n = Node::new(Role::Slider);
-            n.set_label(format!("{mon_name} {}", strings.sdr_label));
-            n.set_bounds(dip_rect_to_physical(ss.hit, scale));
-            n.set_min_numeric_value(0.0);
-            n.set_max_numeric_value(100.0);
-            n.set_numeric_value_step(1.0);
             let sdr_pct = monitor
                 .and_then(|m| m.sdr_white_level_nits)
                 .map(tt_core::sdr_nits_to_percent)
                 .unwrap_or(50);
-            n.set_numeric_value(sdr_pct as f64);
-            if locked {
-                n.set_disabled();
-            }
-            n.add_action(Action::Focus);
-            n.add_action(Action::SetValue);
-            n.add_action(Action::Increment);
-            n.add_action(Action::Decrement);
-            nodes.push((id, n));
-            group_children.push(id);
-            node_map.insert(id, hit);
+            builder.push_slider_into(
+                panel_hit_node_id(&hit),
+                hit,
+                format!("{mon_name} {}", strings.sdr_label),
+                ss.hit,
+                sdr_pct as f64,
+                locked,
+                &mut group_children,
+            );
         }
 
         for pill in &row.input_pills {
             group_rects.push(pill.rect);
             let hit = PanelHit::InputButton(row.monitor_id.clone(), pill.code);
-            let id = panel_hit_node_id(&hit);
-            let mut n = Node::new(Role::Button);
-            n.set_label(format!(
-                "{mon_name} {} {}",
-                strings.inputs_label, pill.label
-            ));
-            n.set_bounds(dip_rect_to_physical(pill.rect, scale));
             let active = monitor.and_then(|m| m.current_input) == Some(pill.code);
-            n.set_toggled(if active {
-                Toggled::True
-            } else {
-                Toggled::False
-            });
-            if locked {
-                n.set_disabled();
-            }
-            n.add_action(Action::Click);
-            n.add_action(Action::Focus);
-            nodes.push((id, n));
-            group_children.push(id);
-            node_map.insert(id, hit);
+            builder.push_interactive_into(
+                panel_hit_node_id(&hit),
+                hit,
+                Role::Button,
+                format!("{mon_name} {} {}", strings.inputs_label, pill.label),
+                pill.rect,
+                Some(active),
+                locked,
+                &mut group_children,
+            );
         }
 
         let mut group = Node::new(Role::Group);
         group.set_label(mon_name);
-        group.set_bounds(dip_rect_to_physical(union_rects(&group_rects), scale));
+        group.set_bounds(builder.bounds(union_rects(&group_rects)));
         group.set_children(group_children);
-        nodes.push((group_id, group));
-        root_children.push(group_id);
+        builder.push_static(group_id, group);
     }
 
     if let Some(reason) = layout.empty_reason {
         let mut msg = Node::new(Role::Label);
         msg.set_label(empty_state_text(reason, strings));
-        msg.set_bounds(dip_rect_to_physical(layout.viewport, scale));
-        nodes.push((PANEL_EMPTY_MSG_ID, msg));
-        root_children.push(PANEL_EMPTY_MSG_ID);
+        msg.set_bounds(builder.bounds(layout.viewport));
+        builder.push_static(PANEL_EMPTY_MSG_ID, msg);
     }
 
     if let Some(r) = layout.empty_settings_rect {
         let hit = PanelHit::EmptyOpenSettings;
-        let id = panel_hit_node_id(&hit);
-        let mut n = Node::new(Role::Button);
-        n.set_label(strings.empty_open_settings_label.as_ref());
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        root_children.push(id);
-        node_map.insert(id, hit);
+        builder.push_interactive(
+            panel_hit_node_id(&hit),
+            hit,
+            Role::Button,
+            strings.empty_open_settings_label.as_ref(),
+            r,
+            None,
+            false,
+        );
     }
 
     if let Some(r) = layout.empty_retry_rect {
         let hit = PanelHit::RetryButton;
-        let id = panel_hit_node_id(&hit);
-        let mut n = Node::new(Role::Button);
-        n.set_label(strings.retry.as_ref());
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        root_children.push(id);
-        node_map.insert(id, hit);
+        builder.push_interactive(
+            panel_hit_node_id(&hit),
+            hit,
+            Role::Button,
+            strings.retry.as_ref(),
+            r,
+            None,
+            false,
+        );
     }
 
     if let Some(r) = layout.empty_troubleshoot_rect {
         let hit = PanelHit::TroubleshootingLink;
-        let id = panel_hit_node_id(&hit);
-        let mut n = Node::new(Role::Link);
-        n.set_label(strings.troubleshooting_link_label.as_ref());
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        root_children.push(id);
-        node_map.insert(id, hit);
+        builder.push_interactive(
+            panel_hit_node_id(&hit),
+            hit,
+            Role::Link,
+            strings.troubleshooting_link_label.as_ref(),
+            r,
+            None,
+            false,
+        );
     }
 
     // Live worker status node
@@ -1224,9 +1322,8 @@ pub fn build_panel_tree_update(
         let mut status = Node::new(Role::Status);
         status.set_label(panel_footer_title(worker_status, strings));
         status.set_live(Live::Polite);
-        status.set_bounds(dip_rect_to_physical(layout.footer_rect, scale));
-        nodes.push((PANEL_STATUS_ID, status));
-        root_children.push(PANEL_STATUS_ID);
+        status.set_bounds(builder.bounds(layout.footer_rect));
+        builder.push_static(PANEL_STATUS_ID, status);
     }
 
     // Footer buttons
@@ -1261,53 +1358,17 @@ pub fn build_panel_tree_update(
         ),
     ];
     for (hit, r, label, role, toggled) in footer_buttons {
-        let id = panel_hit_node_id(&hit);
-        let mut n = Node::new(role);
-        n.set_label(label);
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        if let Some(on) = toggled {
-            n.set_toggled(if on { Toggled::True } else { Toggled::False });
-        }
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        root_children.push(id);
-        node_map.insert(id, hit);
+        builder.push_interactive(panel_hit_node_id(&hit), hit, role, label, r, toggled, false);
     }
 
-    let mut root = Node::new(Role::Window);
-    root.set_label(strings.title.as_ref());
-    root.set_language(bcp47_language_tag(ctx.language_tag));
-    root.set_bounds(dip_rect_to_physical(
-        D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: layout.width,
-            bottom: layout.height,
-        },
-        scale,
-    ));
-    root.set_children(root_children);
-    nodes.push((PANEL_ROOT_ID, root));
-
-    let focus_id = if *focused != PanelHit::None {
-        let id = panel_hit_node_id(focused);
-        if node_map.contains_key(&id) {
-            id
-        } else {
-            PANEL_ROOT_ID
-        }
-    } else {
-        PANEL_ROOT_ID
-    };
-
-    (
-        TreeUpdate {
-            nodes,
-            tree: Some(Tree::new(PANEL_ROOT_ID)),
-            focus: focus_id,
-        },
-        node_map,
+    let focused_id = (*focused != PanelHit::None).then(|| panel_hit_node_id(focused));
+    builder.finish(
+        PANEL_ROOT_ID,
+        strings.title.as_ref(),
+        ctx.language_tag,
+        layout.width,
+        layout.height,
+        focused_id,
     )
 }
 
@@ -1321,15 +1382,12 @@ pub fn build_settings_tree_update(
     strings: &PanelStrings,
     dpi: f32,
 ) -> (TreeUpdate, HashMap<NodeId, SettingsHit>) {
-    let scale = (dpi.max(96.0) / 96.0) as f64;
-    let mut nodes: Vec<(NodeId, Node)> = Vec::new();
-    let mut root_children: Vec<NodeId> = Vec::new();
+    let mut builder = A11yTreeBuilder::new(dpi);
     let mut tab_children: Vec<NodeId> = Vec::new();
     let mut lang_option_children: Vec<NodeId> = Vec::new();
     let mut lang_option_rects: Vec<D2D_RECT_F> = Vec::new();
     let mut monitors_empty_children: Vec<NodeId> = Vec::new();
     let mut monitors_empty_rects: Vec<D2D_RECT_F> = Vec::new();
-    let mut node_map: HashMap<NodeId, SettingsHit> = HashMap::new();
 
     let has_monitors_empty =
         layout.active_tab == SettingsTab::Monitors && layout.monitors_empty_reason.is_some();
@@ -1346,7 +1404,7 @@ pub fn build_settings_tree_update(
                     let id = settings_hit_node_id(hit);
                     let mut n = Node::new(Role::SpinButton);
                     n.set_label(spec.label);
-                    n.set_bounds(dip_rect_to_physical(union_rects(&[r, next_r]), scale));
+                    n.set_bounds(builder.bounds(union_rects(&[r, next_r])));
                     n.set_numeric_value(spec.value);
                     n.set_min_numeric_value(spec.min);
                     n.set_max_numeric_value(spec.max);
@@ -1358,9 +1416,8 @@ pub fn build_settings_tree_update(
                     n.add_action(Action::Increment);
                     n.add_action(Action::Decrement);
                     n.add_action(Action::SetValue);
-                    nodes.push((id, n));
-                    node_map.insert(id, hit);
-                    root_children.push(id);
+                    builder.register_node(id, hit, n);
+                    builder.root_children.push(id);
                     idx += 2;
                     continue;
                 }
@@ -1370,15 +1427,8 @@ pub fn build_settings_tree_update(
         let id = settings_hit_node_id(hit);
         let (role, label, toggled, selected) =
             describe_settings_hit(hit, layout.active_tab, settings, monitors, ctx, strings);
-        let mut n = Node::new(role);
-        n.set_label(label);
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        if let Some(on) = toggled {
-            n.set_toggled(if on { Toggled::True } else { Toggled::False });
-        }
-        if let Some(sel) = selected {
-            n.set_selected(sel);
-        }
+        let disabled = matches!(hit, SettingsHit::CheckOrApplyUpdate) && !ctx.update_action_enabled;
+        let mut n = builder.build_interactive_node(role, label, r, toggled, selected, disabled);
 
         // Cycling button current value
         if let Some(val) = cycling_button_value(hit, settings, monitors, strings) {
@@ -1412,16 +1462,10 @@ pub fn build_settings_tree_update(
                     }
                 }
             }
-            SettingsHit::CheckOrApplyUpdate if !ctx.update_action_enabled => {
-                n.set_disabled();
-            }
             _ => {}
         }
 
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        node_map.insert(id, hit);
+        builder.register_node(id, hit, n);
 
         match hit {
             SettingsHit::Tab(_) => tab_children.push(id),
@@ -1435,7 +1479,7 @@ pub fn build_settings_tree_update(
                 monitors_empty_children.push(id);
                 monitors_empty_rects.push(r);
             }
-            _ => root_children.push(id),
+            _ => builder.root_children.push(id),
         }
         idx += 1;
     }
@@ -1444,14 +1488,20 @@ pub fn build_settings_tree_update(
     if !lang_option_children.is_empty() {
         let mut listbox = Node::new(Role::ListBox);
         listbox.set_label(strings.language_label.as_ref());
-        listbox.set_bounds(dip_rect_to_physical(union_rects(&lang_option_rects), scale));
+        listbox.set_bounds(builder.bounds(union_rects(&lang_option_rects)));
         listbox.set_children(lang_option_children);
-        nodes.push((SETTINGS_LANGUAGE_LISTBOX_ID, listbox));
+        builder.push_node(SETTINGS_LANGUAGE_LISTBOX_ID, listbox);
         let lang_sel_id = settings_hit_node_id(SettingsHit::LanguageSelector);
-        if let Some(pos) = root_children.iter().position(|&cid| cid == lang_sel_id) {
-            root_children.insert(pos + 1, SETTINGS_LANGUAGE_LISTBOX_ID);
+        if let Some(pos) = builder
+            .root_children
+            .iter()
+            .position(|&cid| cid == lang_sel_id)
+        {
+            builder
+                .root_children
+                .insert(pos + 1, SETTINGS_LANGUAGE_LISTBOX_ID);
         } else {
-            root_children.push(SETTINGS_LANGUAGE_LISTBOX_ID);
+            builder.root_children.push(SETTINGS_LANGUAGE_LISTBOX_ID);
         }
     }
 
@@ -1460,8 +1510,8 @@ pub fn build_settings_tree_update(
     {
         let mut label = Node::new(Role::Label);
         label.set_label(empty_state_text(reason, strings));
-        label.set_bounds(dip_rect_to_physical(layout.viewport, scale));
-        nodes.push((SETTINGS_MONITORS_EMPTY_LABEL_ID, label));
+        label.set_bounds(builder.bounds(layout.viewport));
+        builder.push_node(SETTINGS_MONITORS_EMPTY_LABEL_ID, label);
 
         let mut group_children = Vec::with_capacity(1 + monitors_empty_children.len());
         group_children.push(SETTINGS_MONITORS_EMPTY_LABEL_ID);
@@ -1470,13 +1520,9 @@ pub fn build_settings_tree_update(
         monitors_empty_rects.push(layout.viewport);
         let mut group = Node::new(Role::Group);
         group.set_label(strings.nav_monitors.as_ref());
-        group.set_bounds(dip_rect_to_physical(
-            union_rects(&monitors_empty_rects),
-            scale,
-        ));
+        group.set_bounds(builder.bounds(union_rects(&monitors_empty_rects)));
         group.set_children(group_children);
-        nodes.push((SETTINGS_MONITORS_EMPTY_GROUP_ID, group));
-        root_children.push(SETTINGS_MONITORS_EMPTY_GROUP_ID);
+        builder.push_static(SETTINGS_MONITORS_EMPTY_GROUP_ID, group);
     }
 
     // Assertive alert for Reset confirmation prompt.
@@ -1496,9 +1542,8 @@ pub fn build_settings_tree_update(
         let mut alert = Node::new(Role::Alert);
         alert.set_label(strings.reset_confirm_prompt.as_ref());
         alert.set_live(Live::Assertive);
-        alert.set_bounds(dip_rect_to_physical(bounds, scale));
-        nodes.push((SETTINGS_RESET_ALERT_ID, alert));
-        root_children.push(SETTINGS_RESET_ALERT_ID);
+        alert.set_bounds(builder.bounds(bounds));
+        builder.push_static(SETTINGS_RESET_ALERT_ID, alert);
     }
 
     // Assertive alerts for active hotkey capture instructions and hotkey registration conflicts.
@@ -1515,9 +1560,8 @@ pub fn build_settings_tree_update(
                 strings.hotkey_press_keys_hint, strings.hotkey_esc_cancel_label
             ));
             alert.set_live(Live::Assertive);
-            alert.set_bounds(dip_rect_to_physical(bounds, scale));
-            nodes.push((SETTINGS_HOTKEY_CAPTURE_ALERT_ID, alert));
-            root_children.push(SETTINGS_HOTKEY_CAPTURE_ALERT_ID);
+            alert.set_bounds(builder.bounds(bounds));
+            builder.push_static(SETTINGS_HOTKEY_CAPTURE_ALERT_ID, alert);
         }
         for (i, status) in ctx.hotkey_statuses.iter().enumerate() {
             if ctx.capturing_hotkey == Some(i) {
@@ -1538,72 +1582,43 @@ pub fn build_settings_tree_update(
                 let mut alert = Node::new(Role::Alert);
                 alert.set_label(format!("{name}: {warn}"));
                 alert.set_live(Live::Assertive);
-                alert.set_bounds(dip_rect_to_physical(bounds, scale));
-                nodes.push((id, alert));
-                root_children.push(id);
+                alert.set_bounds(builder.bounds(bounds));
+                builder.push_static(id, alert);
             }
         }
     }
 
     let mut tablist = Node::new(Role::TabList);
     tablist.set_label(strings.settings_tooltip.as_ref());
-    tablist.set_bounds(dip_rect_to_physical(layout.sidebar_rect, scale));
+    tablist.set_bounds(builder.bounds(layout.sidebar_rect));
     tablist.set_children(tab_children);
-    nodes.push((SETTINGS_TABLIST_ID, tablist));
-    root_children.insert(0, SETTINGS_TABLIST_ID);
+    builder.push_node(SETTINGS_TABLIST_ID, tablist);
+    builder.root_children.insert(0, SETTINGS_TABLIST_ID);
 
     // Live status node for routine update progress / save warnings / diagnostic report status
     {
         let mut status = Node::new(Role::Status);
         status.set_label(ctx.live_status_text);
         status.set_live(Live::Polite);
-        status.set_bounds(dip_rect_to_physical(
-            D2D_RECT_F {
-                left: layout.content_left,
-                top: layout.height - 52.0,
-                right: layout.content_right,
-                bottom: layout.height - 14.0,
-            },
-            scale,
-        ));
-        nodes.push((SETTINGS_STATUS_ID, status));
-        root_children.push(SETTINGS_STATUS_ID);
+        status.set_bounds(builder.bounds(D2D_RECT_F {
+            left: layout.content_left,
+            top: layout.height - 52.0,
+            right: layout.content_right,
+            bottom: layout.height - 14.0,
+        }));
+        builder.push_static(SETTINGS_STATUS_ID, status);
     }
 
-    let mut root = Node::new(Role::Window);
-    root.set_label(format!("{} — {}", strings.title, strings.settings_tooltip));
-    root.set_language(bcp47_language_tag(ctx.language_tag));
-    root.set_bounds(dip_rect_to_physical(
-        D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: layout.width,
-            bottom: layout.height,
-        },
-        scale,
-    ));
-    root.set_children(root_children);
-    nodes.push((SETTINGS_ROOT_ID, root));
-
     let canonical_focus = canonical_settings_focus_hit(focused);
-    let focus_id = if canonical_focus != SettingsHit::None {
-        let id = settings_hit_node_id(canonical_focus);
-        if node_map.contains_key(&id) {
-            id
-        } else {
-            SETTINGS_ROOT_ID
-        }
-    } else {
-        SETTINGS_ROOT_ID
-    };
-
-    (
-        TreeUpdate {
-            nodes,
-            tree: Some(Tree::new(SETTINGS_ROOT_ID)),
-            focus: focus_id,
-        },
-        node_map,
+    let focused_id =
+        (canonical_focus != SettingsHit::None).then(|| settings_hit_node_id(canonical_focus));
+    builder.finish(
+        SETTINGS_ROOT_ID,
+        format!("{} — {}", strings.title, strings.settings_tooltip),
+        ctx.language_tag,
+        layout.width,
+        layout.height,
+        focused_id,
     )
 }
 
@@ -2401,10 +2416,7 @@ pub fn build_intro_tree_update(
     language_tag: &str,
     dpi: f32,
 ) -> (TreeUpdate, HashMap<NodeId, IntroHit>) {
-    let scale = (dpi.max(96.0) / 96.0) as f64;
-    let mut nodes: Vec<(NodeId, Node)> = Vec::new();
-    let mut root_children: Vec<NodeId> = Vec::new();
-    let mut node_map: HashMap<NodeId, IntroHit> = HashMap::new();
+    let mut builder = A11yTreeBuilder::new(dpi);
 
     {
         let mut desc = Node::new(Role::Label);
@@ -2412,9 +2424,8 @@ pub fn build_intro_tree_update(
             "{} {}",
             strings.intro_instructions, strings.intro_diagram_caption
         ));
-        desc.set_bounds(dip_rect_to_physical(layout.instructions_rect, scale));
-        nodes.push((INTRO_DESC_ID, desc));
-        root_children.push(INTRO_DESC_ID);
+        desc.set_bounds(builder.bounds(layout.instructions_rect));
+        builder.push_static(INTRO_DESC_ID, desc);
     }
 
     for (hit, r, label) in [
@@ -2429,49 +2440,26 @@ pub fn build_intro_tree_update(
             strings.intro_got_it_label.as_ref(),
         ),
     ] {
-        let id = intro_hit_node_id(hit);
-        let mut n = Node::new(Role::Button);
-        n.set_label(label);
-        n.set_bounds(dip_rect_to_physical(r, scale));
-        n.add_action(Action::Click);
-        n.add_action(Action::Focus);
-        nodes.push((id, n));
-        root_children.push(id);
-        node_map.insert(id, hit);
+        builder.push_interactive(
+            intro_hit_node_id(hit),
+            hit,
+            Role::Button,
+            label,
+            r,
+            None,
+            false,
+        );
     }
 
-    let mut root = Node::new(Role::Window);
-    root.set_label(strings.intro_title.as_ref());
-    root.set_language(bcp47_language_tag(language_tag));
-    root.set_bounds(dip_rect_to_physical(
-        D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: layout.width,
-            bottom: layout.height,
-        },
-        scale,
-    ));
-    root.set_children(root_children);
-    nodes.push((INTRO_ROOT_ID, root));
-
-    let focus_id = if focused != IntroHit::None {
-        let cand = intro_hit_node_id(focused);
-        if node_map.contains_key(&cand) {
-            cand
-        } else {
-            INTRO_ROOT_ID
-        }
-    } else {
-        INTRO_ROOT_ID
-    };
-
-    let update = TreeUpdate {
-        nodes,
-        tree: Some(Tree::new(INTRO_ROOT_ID)),
-        focus: focus_id,
-    };
-    (update, node_map)
+    let focused_id = (focused != IntroHit::None).then(|| intro_hit_node_id(focused));
+    builder.finish(
+        INTRO_ROOT_ID,
+        strings.intro_title.as_ref(),
+        language_tag,
+        layout.width,
+        layout.height,
+        focused_id,
+    )
 }
 
 pub fn build_overlay_tree_update(
@@ -3285,5 +3273,130 @@ mod tests {
             .role(),
             Role::Button
         );
+    }
+
+    #[test]
+    fn missing_focused_hit_falls_back_to_window_root() {
+        let monitors = MonitorInfo::mock_monitors();
+        let settings = AppSettings::default();
+        let strings = PanelStrings::default();
+
+        let panel_layout = PanelLayout::compute_for_indices_with_options(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &[0],
+            &HashSet::new(),
+            &settings,
+            None,
+            1.0,
+            None,
+            0.0,
+            false,
+        );
+        let missing_panel_focus = PanelHit::BrightnessSlider("NONEXISTENT_MON".into());
+        let (panel_update, _) = build_panel_tree_update(
+            &panel_layout,
+            &monitors,
+            &settings,
+            WorkerStatus::Live,
+            &missing_panel_focus,
+            &strings,
+            &PanelA11yContext::default(),
+            96.0,
+        );
+        assert_eq!(panel_update.focus, PANEL_ROOT_ID);
+
+        let settings_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::General,
+            monitors.len(),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (settings_update, _) = build_settings_tree_update(
+            &settings_layout,
+            &settings,
+            &monitors,
+            SettingsHit::MonitorMoveUp(99),
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        assert_eq!(settings_update.focus, SETTINGS_ROOT_ID);
+
+        let intro_layout = IntroLayout::compute(420.0, 360.0, 1.0, false);
+        let (intro_update, _) =
+            build_intro_tree_update(&intro_layout, &strings, IntroHit::None, "en", 96.0);
+        assert_eq!(intro_update.focus, INTRO_ROOT_ID);
+    }
+
+    #[test]
+    fn panel_tree_exposes_all_four_sliders_with_range_step_and_actions() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        monitors[0].supports_contrast = true;
+        monitors[0].contrast = 65;
+        monitors[0].supports_volume = true;
+        monitors[0].volume = 40;
+        monitors[0].is_hdr = true;
+        monitors[0].sdr_white_level_nits = Some(280.0);
+
+        let settings = AppSettings {
+            enable_contrast: true,
+            enable_volume: true,
+            ..Default::default()
+        };
+
+        let mut expanded = HashSet::new();
+        expanded.insert(monitors[0].id.clone());
+
+        let layout = PanelLayout::compute_for_indices_with_options(
+            PANEL_WIDTH_DIP,
+            &monitors,
+            &[0],
+            &expanded,
+            &settings,
+            None,
+            1.0,
+            None,
+            0.0,
+            false,
+        );
+        let strings = PanelStrings::default();
+        let (update, map) = build_panel_tree_update(
+            &layout,
+            &monitors,
+            &settings,
+            WorkerStatus::Live,
+            &PanelHit::None,
+            &strings,
+            &PanelA11yContext::default(),
+            96.0,
+        );
+
+        let mon_id = monitors[0].id.clone();
+        let slider_hits = [
+            PanelHit::BrightnessSlider(mon_id.clone()),
+            PanelHit::ContrastSlider(mon_id.clone()),
+            PanelHit::VolumeSlider(mon_id.clone()),
+            PanelHit::SdrSlider(mon_id),
+        ];
+        for hit in slider_hits {
+            let id = panel_hit_node_id(&hit);
+            assert_eq!(map.get(&id), Some(&hit));
+            let node = find_node(&update, id);
+            assert_eq!(node.role(), Role::Slider);
+            assert_eq!(node.min_numeric_value(), Some(0.0));
+            assert_eq!(node.max_numeric_value(), Some(100.0));
+            assert_eq!(node.numeric_value_step(), Some(1.0));
+            assert!(node.supports_action(Action::Focus));
+            assert!(node.supports_action(Action::SetValue));
+            assert!(node.supports_action(Action::Increment));
+            assert!(node.supports_action(Action::Decrement));
+        }
     }
 }
