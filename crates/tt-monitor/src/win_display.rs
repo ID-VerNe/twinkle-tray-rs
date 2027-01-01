@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
 use tt_core::{
     clamp_percent, clamp_software_brightness, default_logger, default_quarantine_path,
@@ -33,7 +34,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, PHYSICAL_MONITOR,
     QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, BOOL, HANDLE, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateDCW, DeleteDC, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
@@ -44,8 +45,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::backend::{
-    fallback_input_sources, parse_capabilities, parse_device_path, BackendError, HandleCache,
-    LiveControlState, MonitorBackend, MonitorStateCache, ParsedCapabilities, StaticCapabilities,
+    fallback_input_sources, parse_capabilities, parse_device_path, BackendError,
+    BrightnessProbeState, HandleCache, LiveControlState, MonitorBackend, MonitorStateCache,
+    ParsedCapabilities, StaticCapabilities,
 };
 use crate::wmi::WmiBrightnessSession;
 
@@ -124,6 +126,7 @@ pub struct WindowsBackend {
     sentinel: DdcSentinel,
     quarantine: DdcQuarantine,
     quarantined_ids: RwLock<BTreeSet<String>>,
+    sequential_probe_candidates: Mutex<BTreeSet<String>>,
     config: RwLock<WorkerConfig>,
     targets: RwLock<Vec<MonitorTarget>>,
     state_cache: MonitorStateCache,
@@ -139,6 +142,7 @@ impl WindowsBackend {
             sentinel: DdcSentinel::new(default_sentinel_path()),
             quarantine,
             quarantined_ids: RwLock::new(initial_quarantined),
+            sequential_probe_candidates: Mutex::new(BTreeSet::new()),
             config: RwLock::new(WorkerConfig::default()),
             targets: RwLock::new(Vec::new()),
             state_cache: MonitorStateCache::new(),
@@ -243,7 +247,7 @@ impl WindowsBackend {
             if hl_ok || unsafe { SetVCPFeature(handle, spec.vcp_code, raw) != 0 } {
                 Ok(())
             } else {
-                Err(BackendError::io(format!(
+                Err(ddcci_write_error(format!(
                     "DDC/CI {} failed for {}",
                     spec.error_op, target.info.name
                 )))
@@ -284,6 +288,7 @@ impl WindowsBackend {
             monitor_id: String,
             hmonitor_raw: isize,
             vcp_override: Option<u8>,
+            cached_brightness: Option<BrightnessProbeState>,
             cached_static: Option<StaticCapabilities>,
             cached_live: Option<LiveControlState>,
         }
@@ -394,23 +399,45 @@ impl WindowsBackend {
 
             let target_idx = targets.len();
             if !use_lcd_ioctl && !use_wmi_com {
-                let ddc_blocked = config.is_ddc_disabled(&info.id, &info.key)
-                    || self.is_quarantined(&info.id, &info.key);
+                let is_quarantined = self.is_quarantined(&info.id, &info.key);
+                info.ddc_quarantined = is_quarantined;
+                let ddc_blocked = config.is_ddc_disabled(&info.id, &info.key) || is_quarantined;
                 if ddc_blocked {
                     info.disabled = true;
                     if is_hdr {
                         info.monitor_type = MonitorType::Hdr;
                     }
                 } else if let Some(&(hmonitor, _, _)) = hmonitors.get(&gdi_name) {
-                    let (cached_static, cached_live) = self.state_cache.snapshot(&info.id);
-                    pending_probes.push(PendingDdcProbe {
-                        index: target_idx,
-                        monitor_id: info.id.clone(),
-                        hmonitor_raw: hmonitor.0 as isize,
-                        vcp_override: config.vcp_override(&info.id, &info.key),
-                        cached_static,
-                        cached_live,
-                    });
+                    let vcp_override = config.vcp_override(&info.id, &info.key);
+                    let cached_brightness = self.state_cache.brightness_probe(&info.id);
+                    if cached_brightness == Some(BrightnessProbeState::Unsupported)
+                        && matches!(mode, ProbeMode::Fast | ProbeMode::DiscoverCapabilities)
+                        && vcp_override.is_none()
+                    {
+                        if is_hdr {
+                            info.monitor_type = MonitorType::Hdr;
+                        } else if !is_internal {
+                            info.disabled = true;
+                        }
+                    } else {
+                        let (cached_static, cached_live) = self.state_cache.snapshot(&info.id);
+                        let effective_brightness = if mode == ProbeMode::RefreshLive
+                            && cached_brightness == Some(BrightnessProbeState::Unsupported)
+                        {
+                            None
+                        } else {
+                            cached_brightness
+                        };
+                        pending_probes.push(PendingDdcProbe {
+                            index: target_idx,
+                            monitor_id: info.id.clone(),
+                            hmonitor_raw: hmonitor.0 as isize,
+                            vcp_override,
+                            cached_brightness: effective_brightness,
+                            cached_static,
+                            cached_live,
+                        });
+                    }
                 } else if !is_internal {
                     info.disabled = true;
                 }
@@ -427,83 +454,146 @@ impl WindowsBackend {
             });
         }
 
-        // Probe external DDC/CI displays concurrently (1 scoped thread per active external display).
-        let probe_results: Vec<(usize, Option<(DdcProbeResult, PhysicalMonitorsGuard)>)> =
-            if pending_probes.len() <= 1 {
+        // If a prior crash left multiple concurrent monitors active, probe those candidate
+        // monitors sequentially on this startup pass to isolate any repeat crash to one display.
+        let seq_candidates: BTreeSet<String> = {
+            let mut guard = self
+                .sequential_probe_candidates
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !guard.is_empty()
+                && pending_probes
+                    .iter()
+                    .any(|job| guard.contains(&job.monitor_id))
+            {
+                std::mem::take(&mut *guard)
+            } else {
+                BTreeSet::new()
+            }
+        };
+
+        let (seq_probes, par_probes): (Vec<PendingDdcProbe>, Vec<PendingDdcProbe>) =
+            if seq_candidates.is_empty() {
+                (Vec::new(), pending_probes)
+            } else {
                 pending_probes
                     .into_iter()
-                    .map(|job| {
-                        let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
-                        let res = probe_ddc_monitor(
-                            &self.sentinel,
-                            &job.monitor_id,
-                            hmon,
-                            mode,
-                            job.vcp_override,
-                            job.cached_static.as_ref(),
-                            job.cached_live.as_ref(),
-                        );
-                        (job.index, res)
-                    })
-                    .collect()
-            } else {
-                let sentinel = &self.sentinel;
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = pending_probes
-                        .into_iter()
-                        .map(|job| {
-                            s.spawn(move || {
-                                let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
-                                let res = probe_ddc_monitor(
-                                    sentinel,
-                                    &job.monitor_id,
-                                    hmon,
-                                    mode,
-                                    job.vcp_override,
-                                    job.cached_static.as_ref(),
-                                    job.cached_live.as_ref(),
-                                );
-                                (job.index, res)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or((usize::MAX, None)))
-                        .collect()
-                })
+                    .partition(|job| seq_candidates.contains(&job.monitor_id))
             };
 
-        // Merge parallel probe results back in exact DisplayConfig path order and seed handle cache.
+        let mut probe_results: Vec<(usize, DdcProbeOutcome)> =
+            Vec::with_capacity(seq_probes.len() + par_probes.len());
+
+        // Run isolated sequential candidate probes one at a time.
+        for job in seq_probes {
+            let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
+            let res = probe_ddc_monitor(
+                &self.sentinel,
+                &job.monitor_id,
+                hmon,
+                mode,
+                job.vcp_override,
+                job.cached_brightness,
+                job.cached_static.as_ref(),
+                job.cached_live.as_ref(),
+            );
+            probe_results.push((job.index, res));
+        }
+
+        // Probe remaining external DDC/CI displays concurrently (1 scoped thread per display).
+        if par_probes.len() <= 1 {
+            for job in par_probes {
+                let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
+                let res = probe_ddc_monitor(
+                    &self.sentinel,
+                    &job.monitor_id,
+                    hmon,
+                    mode,
+                    job.vcp_override,
+                    job.cached_brightness,
+                    job.cached_static.as_ref(),
+                    job.cached_live.as_ref(),
+                );
+                probe_results.push((job.index, res));
+            }
+        } else {
+            let sentinel = &self.sentinel;
+            let par_results: Vec<(usize, DdcProbeOutcome)> = std::thread::scope(|s| {
+                let handles: Vec<_> = par_probes
+                    .into_iter()
+                    .map(|job| {
+                        s.spawn(move || {
+                            let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
+                            let res = probe_ddc_monitor(
+                                sentinel,
+                                &job.monitor_id,
+                                hmon,
+                                mode,
+                                job.vcp_override,
+                                job.cached_brightness,
+                                job.cached_static.as_ref(),
+                                job.cached_live.as_ref(),
+                            );
+                            (job.index, res)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or((usize::MAX, DdcProbeOutcome::NoHandle)))
+                    .collect()
+            });
+            probe_results.extend(par_results);
+        }
+
+        // Merge probe results back in exact DisplayConfig path order and seed handle/state caches.
         let mut probed_ddc_ids = BTreeSet::new();
-        for (idx, probe) in probe_results {
+        for (idx, outcome) in probe_results {
             let Some(target) = targets.get_mut(idx) else {
                 continue;
             };
             let is_hdr = target.info.is_hdr;
             let is_internal = target.info.is_internal;
-            if let Some((ddc, phys)) = probe {
-                self.handle_cache.insert(&target.info.id, phys);
-                probed_ddc_ids.insert(target.info.id.clone());
-                ddc.apply_to(&mut target.info);
-                if ddc.update_cache {
-                    self.state_cache.upsert(
-                        target.info.id.clone(),
-                        ddc.static_caps,
-                        ddc.live_state,
-                    );
+            match outcome {
+                DdcProbeOutcome::Supported(ddc, phys) => {
+                    self.handle_cache.insert(&target.info.id, phys);
+                    probed_ddc_ids.insert(target.info.id.clone());
+                    self.state_cache
+                        .set_brightness_probe(target.info.id.clone(), ddc.brightness_state);
+                    ddc.apply_to(&mut target.info);
+                    if ddc.update_cache {
+                        self.state_cache.upsert(
+                            target.info.id.clone(),
+                            ddc.static_caps,
+                            ddc.live_state,
+                        );
+                    }
+                    target.info.monitor_type = if is_hdr {
+                        MonitorType::Hdr
+                    } else {
+                        MonitorType::DdcCi
+                    };
+                    target.vcp_code = ddc.vcp_code;
+                    target.use_high_level_ddc = ddc.use_high_level;
                 }
-                target.info.monitor_type = if is_hdr {
-                    MonitorType::Hdr
-                } else {
-                    MonitorType::DdcCi
-                };
-                target.vcp_code = ddc.vcp_code;
-                target.use_high_level_ddc = ddc.use_high_level;
-            } else if is_hdr {
-                target.info.monitor_type = MonitorType::Hdr;
-            } else if !is_internal {
-                target.info.disabled = true;
+                DdcProbeOutcome::Unsupported => {
+                    self.state_cache.set_brightness_probe(
+                        target.info.id.clone(),
+                        BrightnessProbeState::Unsupported,
+                    );
+                    if is_hdr {
+                        target.info.monitor_type = MonitorType::Hdr;
+                    } else if !is_internal {
+                        target.info.disabled = true;
+                    }
+                }
+                DdcProbeOutcome::NoHandle => {
+                    if is_hdr {
+                        target.info.monitor_type = MonitorType::Hdr;
+                    } else if !is_internal {
+                        target.info.disabled = true;
+                    }
+                }
             }
         }
 
@@ -598,6 +688,13 @@ impl MonitorBackend for WindowsBackend {
         q.contains(id) || (!key.is_empty() && q.contains(key))
     }
 
+    fn set_sequential_probe_candidates(&self, monitor_ids: BTreeSet<String>) {
+        *self
+            .sequential_probe_candidates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = monitor_ids;
+    }
+
     fn enumerate(&self, include_capabilities: bool) -> Vec<MonitorInfo> {
         let mode = if include_capabilities {
             ProbeMode::DiscoverCapabilities
@@ -608,6 +705,9 @@ impl MonitorBackend for WindowsBackend {
     }
 
     fn refresh_all(&self) -> Vec<MonitorInfo> {
+        // Explicit manual refresh clears cached StaticCapabilities (retaining LiveControlState)
+        // so transient boot/wake capability probe failures self-heal without an app restart.
+        self.state_cache.clear_static_caps();
         self.enumerate_with_mode(ProbeMode::RefreshLive)
     }
 
@@ -647,7 +747,7 @@ impl MonitorBackend for WindowsBackend {
                 if ok {
                     Ok((clamped, raw))
                 } else {
-                    Err(BackendError::io(format!(
+                    Err(ddcci_write_error(format!(
                         "DDC/CI SetBrightness failed for {}",
                         target.info.name
                     )))
@@ -852,7 +952,7 @@ impl MonitorBackend for WindowsBackend {
             if ok {
                 Ok((cur, max))
             } else {
-                Err(BackendError::io(format!(
+                Err(ddcci_write_error(format!(
                     "GetVCPFeature(0x{code:02X}) failed for {}",
                     target.info.name
                 )))
@@ -876,7 +976,7 @@ impl MonitorBackend for WindowsBackend {
             if ok {
                 Ok(())
             } else {
-                Err(BackendError::io(format!(
+                Err(ddcci_write_error(format!(
                     "SetVCPFeature(0x{code:02X}, {value}) failed for {}",
                     target.info.name
                 )))
@@ -898,11 +998,73 @@ impl MonitorBackend for WindowsBackend {
     }
 }
 
+/// Win32 DXVA2/I2C error codes indicating transient DDC/CI bus/framing failures.
+const ERROR_GRAPHICS_I2C_ERROR_TRANSMITTING_DATA: u32 = 0xC026_2582;
+const ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND: u32 = 0xC026_2589;
+const ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_CHECKSUM: u32 = 0xC026_258B;
+
+const DDCCI_RETRY_MAX_ATTEMPTS: usize = 3;
+const DDCCI_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Returns `true` if `win32_err` is a transient Win32 DDC/CI I2C or framing error
+/// (`0xC0262582`, `0xC0262589`..=`0xC026258B`).
+fn is_transient_ddcci_error(win32_err: u32) -> bool {
+    win32_err == ERROR_GRAPHICS_I2C_ERROR_TRANSMITTING_DATA
+        || (ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND
+            ..=ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_CHECKSUM)
+            .contains(&win32_err)
+}
+
+fn last_win32_error() -> u32 {
+    unsafe { GetLastError().0 }
+}
+
+fn ddcci_write_error(msg: String) -> BackendError {
+    if is_transient_ddcci_error(last_win32_error()) {
+        BackendError::transient_io(msg)
+    } else {
+        BackendError::io(msg)
+    }
+}
+
+/// Retries a DXVA2 read operation up to `DDCCI_RETRY_MAX_ATTEMPTS` times when it fails
+/// with a transient Win32 DDC/CI error, stopping immediately on non-transient errors.
+/// Returns `Ok(val)` on success, or `Err(had_transient)` on failure.
+fn retry_transient_ddcci_with_sleep<T>(
+    mut op: impl FnMut() -> Result<T, u32>,
+    mut sleep_fn: impl FnMut(Duration),
+) -> Result<T, bool> {
+    let mut saw_transient = false;
+    for attempt in 0..DDCCI_RETRY_MAX_ATTEMPTS {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(code) if is_transient_ddcci_error(code) => {
+                saw_transient = true;
+                if attempt + 1 < DDCCI_RETRY_MAX_ATTEMPTS {
+                    sleep_fn(DDCCI_RETRY_DELAY);
+                }
+            }
+            Err(_) => return Err(saw_transient),
+        }
+    }
+    Err(saw_transient)
+}
+
+fn retry_transient_ddcci<T>(op: impl FnMut() -> Result<T, u32>) -> Result<T, bool> {
+    retry_transient_ddcci_with_sleep(op, std::thread::sleep)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeMode {
     Fast,
     DiscoverCapabilities,
     RefreshLive,
+}
+
+enum DdcProbeOutcome {
+    Supported(DdcProbeResult, PhysicalMonitorsGuard),
+    Unsupported,
+    NoHandle,
 }
 
 struct DdcProbeResult {
@@ -912,6 +1074,7 @@ struct DdcProbeResult {
     max: u32,
     use_high_level: bool,
     vcp_code: Option<u8>,
+    brightness_state: BrightnessProbeState,
     update_cache: bool,
     static_caps: StaticCapabilities,
     live_state: LiveControlState,
@@ -940,194 +1103,413 @@ impl DdcProbeResult {
     }
 }
 
+fn read_high_level_brightness(handle: HANDLE) -> Result<(u32, u32, u32), bool> {
+    retry_transient_ddcci(|| {
+        let mut min_b = 0u32;
+        let mut cur_b = 0u32;
+        let mut max_b = 0u32;
+        let ok = unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) != 0 };
+        if ok && max_b > 0 {
+            Ok((min_b, cur_b, max_b))
+        } else if ok {
+            Err(0)
+        } else {
+            Err(last_win32_error())
+        }
+    })
+}
+
+fn read_vcp_checked(handle: HANDLE, code: u8) -> Result<(u32, u32), bool> {
+    retry_transient_ddcci(|| {
+        let mut cur = 0u32;
+        let mut max = 0u32;
+        let ok = unsafe {
+            GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut cur, Some(&mut max)) != 0
+        };
+        if ok {
+            Ok((cur, max))
+        } else {
+            Err(last_win32_error())
+        }
+    })
+}
+
 fn read_vcp(handle: HANDLE, code: u8) -> Option<(u32, u32)> {
-    let mut cur = 0u32;
-    let mut max = 0u32;
-    let ok = unsafe {
-        GetVCPFeatureAndVCPFeatureReply(handle, code, None, &mut cur, Some(&mut max)) != 0
+    read_vcp_checked(handle, code).ok()
+}
+
+fn read_capabilities_string_checked(handle: HANDLE) -> Result<String, bool> {
+    retry_transient_ddcci(|| {
+        let mut len = 0u32;
+        let ok = unsafe { GetCapabilitiesStringLength(handle, &mut len) != 0 };
+        if !ok {
+            return Err(last_win32_error());
+        }
+        if len == 0 || len > 16_384 {
+            return Err(0);
+        }
+        let mut buf = vec![0u8; len as usize];
+        let ok = unsafe { CapabilitiesRequestAndCapabilitiesReply(handle, &mut buf) != 0 };
+        if !ok {
+            return Err(last_win32_error());
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok(String::from_utf8_lossy(&buf[..nul]).into_owned())
+    })
+}
+
+fn read_contrast_bounds_checked(handle: HANDLE) -> Result<(u32, u32, u32), bool> {
+    let hl_res = retry_transient_ddcci(|| {
+        let mut min_c = 0u32;
+        let mut cur_c = 0u32;
+        let mut max_c = 0u32;
+        let ok = unsafe { GetMonitorContrast(handle, &mut min_c, &mut cur_c, &mut max_c) != 0 };
+        if ok && max_c > 0 {
+            Ok((min_c, cur_c, max_c))
+        } else if ok {
+            Err(0)
+        } else {
+            Err(last_win32_error())
+        }
+    });
+    if let Ok(bounds) = hl_res {
+        return Ok(bounds);
+    }
+    let hl_transient = hl_res.err().unwrap_or(false);
+    match read_vcp_checked(handle, VCP_CONTRAST) {
+        Ok((cur, mx)) if mx > 0 => Ok((0, cur, mx)),
+        Ok(_) => Err(hl_transient),
+        Err(vcp_transient) => Err(hl_transient || vcp_transient),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BrightnessProbeHit {
+    brightness: u8,
+    raw: u32,
+    min: u32,
+    max: u32,
+    use_high_level: bool,
+    vcp_code: Option<u8>,
+    state: BrightnessProbeState,
+}
+
+fn probe_brightness_transport(
+    vcp_override: Option<u8>,
+    cached_brightness: Option<BrightnessProbeState>,
+    brightness_features: &mut BTreeMap<u8, (u32, u32)>,
+    mut read_hl: impl FnMut() -> Option<(u32, u32, u32)>,
+    mut read_vcp_fn: impl FnMut(u8) -> Option<(u32, u32)>,
+) -> Option<BrightnessProbeHit> {
+    // 0. Prefer any user-configured VCP brightness override over DXVA2 high-level and defaults.
+    if let Some(code) = vcp_override
+        && let Some((cur, mx)) = read_vcp_fn(code)
+        && mx > 0
+    {
+        brightness_features.insert(code, (cur, mx));
+        let pct = raw_to_percent_range(cur, 0, mx);
+        return Some(BrightnessProbeHit {
+            brightness: pct,
+            raw: cur,
+            min: 0,
+            max: mx,
+            use_high_level: false,
+            vcp_code: Some(code),
+            state: BrightnessProbeState::Vcp(code),
+        });
+    }
+
+    // 1. Try cached brightness transport first when no override is configured.
+    let mut tried_high_level = false;
+    let mut tried_vcp: Option<u8> = None;
+    if vcp_override.is_none() {
+        match cached_brightness {
+            Some(BrightnessProbeState::HighLevel) => {
+                tried_high_level = true;
+                if let Some((min_b, cur_b, max_b)) = read_hl()
+                    && max_b > 0
+                {
+                    let pct = raw_to_percent_range(cur_b, min_b, max_b);
+                    brightness_features.insert(0x10, (cur_b, max_b));
+                    return Some(BrightnessProbeHit {
+                        brightness: pct,
+                        raw: cur_b,
+                        min: min_b,
+                        max: max_b,
+                        use_high_level: true,
+                        vcp_code: Some(0x10),
+                        state: BrightnessProbeState::HighLevel,
+                    });
+                }
+            }
+            Some(BrightnessProbeState::Vcp(code)) => {
+                tried_vcp = Some(code);
+                if let Some((cur, mx)) = read_vcp_fn(code)
+                    && mx > 0
+                {
+                    brightness_features.insert(code, (cur, mx));
+                    let pct = raw_to_percent_range(cur, 0, mx);
+                    return Some(BrightnessProbeHit {
+                        brightness: pct,
+                        raw: cur,
+                        min: 0,
+                        max: mx,
+                        use_high_level: false,
+                        vcp_code: Some(code),
+                        state: BrightnessProbeState::Vcp(code),
+                    });
+                }
+            }
+            Some(BrightnessProbeState::Unsupported) | None => {}
+        }
+    }
+
+    // 2. Fallback waterfall: try high-level DXVA2 GetMonitorBrightness (unless already tried).
+    if !tried_high_level
+        && let Some((min_b, cur_b, max_b)) = read_hl()
+        && max_b > 0
+    {
+        let pct = raw_to_percent_range(cur_b, min_b, max_b);
+        brightness_features.insert(0x10, (cur_b, max_b));
+        return Some(BrightnessProbeHit {
+            brightness: pct,
+            raw: cur_b,
+            min: min_b,
+            max: max_b,
+            use_high_level: true,
+            vcp_code: Some(0x10),
+            state: BrightnessProbeState::HighLevel,
+        });
+    }
+
+    // 3. Fallback to low-level VCP feature scan in Twinkle Tray's priority order.
+    for code in VCP_BRIGHTNESS_CANDIDATES {
+        if tried_vcp == Some(code) {
+            continue;
+        }
+        if let Some((cur, mx)) = read_vcp_fn(code)
+            && mx > 0
+        {
+            brightness_features.insert(code, (cur, mx));
+            let pct = raw_to_percent_range(cur, 0, mx);
+            return Some(BrightnessProbeHit {
+                brightness: pct,
+                raw: cur,
+                min: 0,
+                max: mx,
+                use_high_level: false,
+                vcp_code: Some(code),
+                state: BrightnessProbeState::Vcp(code),
+            });
+        }
+    }
+
+    None
+}
+
+enum SecondaryProbeTarget<'a> {
+    Cached,
+    Discover(&'a ParsedCapabilities),
+}
+
+/// Probes all five secondary VCP controls (`0x12` contrast, `0x62` volume, `0x8D` mute,
+/// `0xD6` power mode, `0x60` input source) in exact order for both cached live refreshes
+/// and uncached capability discovery.
+fn probe_secondary_vcp_controls(
+    target: SecondaryProbeTarget<'_>,
+    static_caps: &mut StaticCapabilities,
+    live_state: &mut LiveControlState,
+    mut read_contrast: impl FnMut() -> Option<(u32, u32, u32)>,
+    mut read_vcp_fn: impl FnMut(u8) -> Option<(u32, u32)>,
+) {
+    let should_probe = |cached_flag: bool, code: u8| match target {
+        SecondaryProbeTarget::Cached => cached_flag,
+        SecondaryProbeTarget::Discover(parsed) => !parsed.should_gate() || parsed.supports(code),
     };
-    if ok {
-        Some((cur, max))
-    } else {
-        None
+    let is_discover = matches!(target, SecondaryProbeTarget::Discover(_));
+
+    // Contrast (0x12)
+    if should_probe(static_caps.supports_contrast, VCP_CONTRAST)
+        && let Some((min_c, cur_c, max_c)) = read_contrast()
+    {
+        if is_discover {
+            static_caps.supports_contrast = true;
+        }
+        static_caps.contrast_min = min_c;
+        static_caps.contrast_max = max_c;
+        live_state.contrast = raw_to_percent_range(cur_c, min_c, max_c);
+        live_state.features.insert(VCP_CONTRAST, (cur_c, max_c));
+    }
+
+    // Volume (0x62)
+    if should_probe(static_caps.supports_volume, VCP_VOLUME)
+        && let Some((cur, mx)) = read_vcp_fn(VCP_VOLUME)
+    {
+        let eff_max = get_volume_maximum(cur, mx, None);
+        if eff_max > 0 {
+            if is_discover {
+                static_caps.supports_volume = true;
+            }
+            static_caps.volume_max = eff_max;
+            live_state.volume = unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
+            live_state.features.insert(VCP_VOLUME, (cur, eff_max));
+        }
+    }
+
+    // Mute (0x8D)
+    if should_probe(static_caps.supports_mute, VCP_MUTE)
+        && let Some((cur, mx)) = read_vcp_fn(VCP_MUTE)
+    {
+        if is_discover {
+            static_caps.supports_mute = true;
+        }
+        live_state.muted = cur == 1;
+        live_state.features.insert(VCP_MUTE, (cur, mx.max(2)));
+    }
+
+    // Power mode (0xD6)
+    if should_probe(static_caps.supports_power, VCP_POWER_MODE)
+        && let Some((cur, mx)) = read_vcp_fn(VCP_POWER_MODE)
+    {
+        if is_discover {
+            static_caps.supports_power = true;
+        }
+        live_state.power_on = cur == 1;
+        live_state.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
+    }
+
+    // Input source (0x60) — prefer capabilities string inputs, falling back to direct
+    // VCP 0x60 probe with common MCCS input codes when capability replies omit `60(...)`.
+    if should_probe(static_caps.supports_input, VCP_INPUT_SOURCE) {
+        let has_parsed_inputs = match target {
+            SecondaryProbeTarget::Discover(parsed) if !parsed.input_sources.is_empty() => {
+                static_caps.inputs = parsed.input_sources.clone();
+                static_caps.supports_input = true;
+                true
+            }
+            _ => false,
+        };
+        if let Some((cur, mx)) = read_vcp_fn(VCP_INPUT_SOURCE) {
+            if is_discover && !has_parsed_inputs {
+                static_caps.inputs = fallback_input_sources(cur as u16);
+                static_caps.supports_input = true;
+            }
+            live_state.current_input = Some(cur as u16);
+            live_state
+                .features
+                .insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
+        }
     }
 }
 
-fn read_capabilities_string(handle: HANDLE) -> Option<String> {
-    let mut len = 0u32;
-    let ok = unsafe { GetCapabilitiesStringLength(handle, &mut len) != 0 };
-    if !ok || len == 0 || len > 16_384 {
-        return None;
-    }
-    let mut buf = vec![0u8; len as usize];
-    let ok = unsafe { CapabilitiesRequestAndCapabilitiesReply(handle, &mut buf) != 0 };
-    if !ok {
-        return None;
-    }
-    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
-}
-
-fn read_contrast_bounds(handle: HANDLE) -> Option<(u32, u32, u32)> {
-    let mut min_c = 0u32;
-    let mut cur_c = 0u32;
-    let mut max_c = 0u32;
-    let hl_c = unsafe { GetMonitorContrast(handle, &mut min_c, &mut cur_c, &mut max_c) != 0 };
-    if hl_c && max_c > 0 {
-        return Some((min_c, cur_c, max_c));
-    }
-    let (cur, mx) = read_vcp(handle, VCP_CONTRAST)?;
-    if mx > 0 {
-        Some((0, cur, mx))
-    } else {
-        None
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn probe_ddc_monitor(
     sentinel: &DdcSentinel,
     monitor_id: &str,
     hmonitor: HMONITOR,
     mode: ProbeMode,
     vcp_override: Option<u8>,
+    cached_brightness: Option<BrightnessProbeState>,
     cached_static: Option<&StaticCapabilities>,
     cached_live: Option<&LiveControlState>,
-) -> Option<(DdcProbeResult, PhysicalMonitorsGuard)> {
+) -> DdcProbeOutcome {
     let _guard = sentinel.guard(monitor_id, "probe_ddc");
-    let phys = get_physical_monitors(hmonitor).ok()?;
-    let handle = phys.monitors.first()?.hPhysicalMonitor;
+    let Ok(phys) = get_physical_monitors(hmonitor) else {
+        return DdcProbeOutcome::NoHandle;
+    };
+    let Some(first_phys) = phys.monitors.first() else {
+        return DdcProbeOutcome::NoHandle;
+    };
+    let handle = first_phys.hPhysicalMonitor;
     let mut brightness_features = BTreeMap::new();
 
-    // 0. Prefer any user-configured VCP brightness override over DXVA2 high-level and defaults.
-    let override_result = vcp_override.and_then(|code| {
-        let (cur, mx) = read_vcp(handle, code)?;
-        if mx > 0 {
-            brightness_features.insert(code, (cur, mx));
-            let pct = raw_to_percent_range(cur, 0, mx);
-            Some((pct, cur, 0, mx, false, Some(code)))
-        } else {
-            None
-        }
-    });
-
-    let (brightness, raw, min, max, use_high_level, vcp_code) = if let Some(found) = override_result
-    {
-        found
-    } else {
-        // 1. Try high-level DXVA2 GetMonitorBrightness.
-        let mut min_b = 0u32;
-        let mut cur_b = 0u32;
-        let mut max_b = 0u32;
-        let hl_ok =
-            unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) != 0 };
-
-        if hl_ok && max_b > 0 {
-            let pct = raw_to_percent_range(cur_b, min_b, max_b);
-            brightness_features.insert(0x10, (cur_b, max_b));
-            (pct, cur_b, min_b, max_b, true, Some(0x10))
-        } else {
-            // 2. Fallback to low-level VCP feature scan in Twinkle Tray's priority order.
-            let mut found = None;
-            for code in VCP_BRIGHTNESS_CANDIDATES {
-                if let Some((cur, mx)) = read_vcp(handle, code)
-                    && mx > 0
-                {
-                    brightness_features.insert(code, (cur, mx));
-                    let pct = raw_to_percent_range(cur, 0, mx);
-                    found = Some((pct, cur, 0, mx, false, Some(code)));
-                    break;
-                }
-            }
-            found?
-        }
+    let Some(hit) = probe_brightness_transport(
+        vcp_override,
+        cached_brightness,
+        &mut brightness_features,
+        || read_high_level_brightness(handle).ok(),
+        |code| read_vcp(handle, code),
+    ) else {
+        return DdcProbeOutcome::Unsupported;
     };
 
     // Fast path: reuse cached static capabilities + live control state when available
-    // during routine fast refreshes or when capabilities were already discovered.
+    // during routine fast refreshes, or during DiscoverCapabilities when discovery completed cleanly.
     if let Some(sc) = cached_static {
         match mode {
-            ProbeMode::Fast | ProbeMode::DiscoverCapabilities => {
+            ProbeMode::Fast => {
                 let mut live = cached_live.cloned().unwrap_or_default();
                 for (k, v) in brightness_features {
                     live.features.insert(k, v);
                 }
-                return Some((
+                return DdcProbeOutcome::Supported(
                     DdcProbeResult {
-                        brightness,
-                        raw,
-                        min,
-                        max,
-                        use_high_level,
-                        vcp_code,
+                        brightness: hit.brightness,
+                        raw: hit.raw,
+                        min: hit.min,
+                        max: hit.max,
+                        use_high_level: hit.use_high_level,
+                        vcp_code: hit.vcp_code,
+                        brightness_state: hit.state,
                         update_cache: false,
                         static_caps: sc.clone(),
                         live_state: live,
                     },
                     phys,
-                ));
+                );
             }
-            ProbeMode::RefreshLive => {
-                // Full refresh: retain static capabilities (avoiding slow CapabilitiesReply)
-                // and re-read live hardware values for supported controls, keeping previous
-                // live values intact if a transient DDC/CI read fails.
+            ProbeMode::DiscoverCapabilities if sc.discovery_complete => {
+                let mut live = cached_live.cloned().unwrap_or_default();
+                for (k, v) in brightness_features {
+                    live.features.insert(k, v);
+                }
+                return DdcProbeOutcome::Supported(
+                    DdcProbeResult {
+                        brightness: hit.brightness,
+                        raw: hit.raw,
+                        min: hit.min,
+                        max: hit.max,
+                        use_high_level: hit.use_high_level,
+                        vcp_code: hit.vcp_code,
+                        brightness_state: hit.state,
+                        update_cache: false,
+                        static_caps: sc.clone(),
+                        live_state: live,
+                    },
+                    phys,
+                );
+            }
+            ProbeMode::RefreshLive if sc.discovery_complete => {
                 let mut static_caps = sc.clone();
                 let mut live = cached_live.cloned().unwrap_or_default();
                 for (k, v) in brightness_features {
                     live.features.insert(k, v);
                 }
-
-                if static_caps.supports_contrast
-                    && let Some((min_c, cur_c, max_c)) = read_contrast_bounds(handle)
-                {
-                    static_caps.contrast_min = min_c;
-                    static_caps.contrast_max = max_c;
-                    live.contrast = raw_to_percent_range(cur_c, min_c, max_c);
-                    live.features.insert(VCP_CONTRAST, (cur_c, max_c));
-                }
-                if static_caps.supports_volume
-                    && let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME)
-                {
-                    let eff_max = get_volume_maximum(cur, mx, None);
-                    if eff_max > 0 {
-                        static_caps.volume_max = eff_max;
-                        live.volume =
-                            unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
-                        live.features.insert(VCP_VOLUME, (cur, eff_max));
-                    }
-                }
-                if static_caps.supports_mute
-                    && let Some((cur, mx)) = read_vcp(handle, VCP_MUTE)
-                {
-                    live.muted = cur == 1;
-                    live.features.insert(VCP_MUTE, (cur, mx.max(2)));
-                }
-                if static_caps.supports_power
-                    && let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE)
-                {
-                    live.power_on = cur == 1;
-                    live.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
-                }
-                if static_caps.supports_input
-                    && let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE)
-                {
-                    live.current_input = Some(cur as u16);
-                    live.features.insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
-                }
-
-                return Some((
+                probe_secondary_vcp_controls(
+                    SecondaryProbeTarget::Cached,
+                    &mut static_caps,
+                    &mut live,
+                    || read_contrast_bounds_checked(handle).ok(),
+                    |code| read_vcp(handle, code),
+                );
+                return DdcProbeOutcome::Supported(
                     DdcProbeResult {
-                        brightness,
-                        raw,
-                        min,
-                        max,
-                        use_high_level,
-                        vcp_code,
+                        brightness: hit.brightness,
+                        raw: hit.raw,
+                        min: hit.min,
+                        max: hit.max,
+                        use_high_level: hit.use_high_level,
+                        vcp_code: hit.vcp_code,
+                        brightness_state: hit.state,
                         update_cache: true,
                         static_caps,
                         live_state: live,
                     },
                     phys,
-                ));
+                );
+            }
+            ProbeMode::DiscoverCapabilities | ProbeMode::RefreshLive => {
+                // Previous discovery was incomplete/transiently failed: fall through to re-probe.
             }
         }
     }
@@ -1144,94 +1526,60 @@ fn probe_ddc_monitor(
         ProbeMode::DiscoverCapabilities | ProbeMode::RefreshLive
     ) {
         update_cache = true;
-
         // Read capabilities string FIRST to gate secondary VCP probes.
+        let had_transient_failure = std::cell::Cell::new(false);
         // Falls back to direct VCP probing when capabilities are absent or omit `vcp(...)`.
-        let parsed: ParsedCapabilities = read_capabilities_string(handle)
-            .map(|caps| parse_capabilities(&caps))
-            .unwrap_or_default();
-        let use_gating = parsed.should_gate();
-
-        // Contrast (0x12)
-        if (!use_gating || parsed.supports(VCP_CONTRAST))
-            && let Some((min_c, cur_c, max_c)) = read_contrast_bounds(handle)
-        {
-            static_caps.supports_contrast = true;
-            static_caps.contrast_min = min_c;
-            static_caps.contrast_max = max_c;
-            live_state.contrast = raw_to_percent_range(cur_c, min_c, max_c);
-            live_state.features.insert(VCP_CONTRAST, (cur_c, max_c));
-        }
-
-        // Volume (0x62)
-        if (!use_gating || parsed.supports(VCP_VOLUME))
-            && let Some((cur, mx)) = read_vcp(handle, VCP_VOLUME)
-        {
-            let eff_max = get_volume_maximum(cur, mx, None);
-            if eff_max > 0 {
-                static_caps.supports_volume = true;
-                static_caps.volume_max = eff_max;
-                live_state.volume =
-                    unscale_volume(cur as f64, eff_max, None, 0.0, 100.0).round() as u8;
-                live_state.features.insert(VCP_VOLUME, (cur, eff_max));
-            }
-        }
-
-        // Mute (0x8D)
-        if (!use_gating || parsed.supports(VCP_MUTE))
-            && let Some((cur, mx)) = read_vcp(handle, VCP_MUTE)
-        {
-            static_caps.supports_mute = true;
-            live_state.muted = cur == 1;
-            live_state.features.insert(VCP_MUTE, (cur, mx.max(2)));
-        }
-
-        // Power mode (0xD6)
-        if (!use_gating || parsed.supports(VCP_POWER_MODE))
-            && let Some((cur, mx)) = read_vcp(handle, VCP_POWER_MODE)
-        {
-            static_caps.supports_power = true;
-            live_state.power_on = cur == 1;
-            live_state.features.insert(VCP_POWER_MODE, (cur, mx.max(5)));
-        }
-
-        // Input source (0x60) — prefer capabilities string inputs, falling back to direct
-        // VCP 0x60 probe with common MCCS input codes when capability replies omit `60(...)`.
-        if !use_gating || parsed.supports(VCP_INPUT_SOURCE) {
-            if !parsed.input_sources.is_empty() {
-                static_caps.inputs = parsed.input_sources;
-                static_caps.supports_input = true;
-                if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
-                    live_state.current_input = Some(cur as u16);
-                    live_state
-                        .features
-                        .insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
+        let parsed: ParsedCapabilities = match read_capabilities_string_checked(handle) {
+            Ok(caps) => parse_capabilities(&caps),
+            Err(transient) => {
+                if transient {
+                    had_transient_failure.set(true);
                 }
-            } else if let Some((cur, mx)) = read_vcp(handle, VCP_INPUT_SOURCE) {
-                static_caps.inputs = fallback_input_sources(cur as u16);
-                static_caps.supports_input = true;
-                live_state.current_input = Some(cur as u16);
-                live_state
-                    .features
-                    .insert(VCP_INPUT_SOURCE, (cur, mx.max(0xFF)));
+                ParsedCapabilities::default()
             }
-        }
+        };
+
+        probe_secondary_vcp_controls(
+            SecondaryProbeTarget::Discover(&parsed),
+            &mut static_caps,
+            &mut live_state,
+            || match read_contrast_bounds_checked(handle) {
+                Ok(v) => Some(v),
+                Err(transient) => {
+                    if transient {
+                        had_transient_failure.set(true);
+                    }
+                    None
+                }
+            },
+            |code| match read_vcp_checked(handle, code) {
+                Ok(v) => Some(v),
+                Err(transient) => {
+                    if transient {
+                        had_transient_failure.set(true);
+                    }
+                    None
+                }
+            },
+        );
+        static_caps.discovery_complete = !had_transient_failure.get();
     }
 
-    Some((
+    DdcProbeOutcome::Supported(
         DdcProbeResult {
-            brightness,
-            raw,
-            min,
-            max,
-            use_high_level,
-            vcp_code,
+            brightness: hit.brightness,
+            raw: hit.raw,
+            min: hit.min,
+            max: hit.max,
+            use_high_level: hit.use_high_level,
+            vcp_code: hit.vcp_code,
+            brightness_state: hit.state,
             update_cache,
             static_caps,
             live_state,
         },
         phys,
-    ))
+    )
 }
 
 /// RAII wrapper ensuring `DestroyPhysicalMonitors` is always called.
@@ -1636,4 +1984,242 @@ fn set_lcd_brightness(value: u8) -> Result<(), BackendError> {
 fn utf16_slice_to_string(slice: &[u16]) -> String {
     let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tt_core::InputSource;
+
+    #[test]
+    fn transient_ddcci_error_classification_and_bounded_retries() {
+        assert!(is_transient_ddcci_error(0xC026_2582));
+        assert!(is_transient_ddcci_error(0xC026_2589));
+        assert!(is_transient_ddcci_error(0xC026_258A));
+        assert!(is_transient_ddcci_error(0xC026_258B));
+        assert!(!is_transient_ddcci_error(0));
+        assert!(!is_transient_ddcci_error(0xC026_2581));
+        assert!(!is_transient_ddcci_error(0xC026_258C));
+
+        // Transient failure recovers on attempt 3 with 2 sleeps.
+        let mut attempts = 0usize;
+        let mut sleeps = 0usize;
+        let res = retry_transient_ddcci_with_sleep(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(0xC026_2582)
+                } else {
+                    Ok(42u32)
+                }
+            },
+            |_| sleeps += 1,
+        );
+        assert_eq!(res, Ok(42));
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, 2);
+
+        // Non-transient error stops immediately without sleeping or retrying.
+        let mut non_transient_attempts = 0usize;
+        let mut non_transient_sleeps = 0usize;
+        let res2 = retry_transient_ddcci_with_sleep(
+            || {
+                non_transient_attempts += 1;
+                Err::<u32, u32>(0x8007_0005)
+            },
+            |_| non_transient_sleeps += 1,
+        );
+        assert_eq!(res2, Err(false));
+        assert_eq!(non_transient_attempts, 1);
+        assert_eq!(non_transient_sleeps, 0);
+    }
+
+    #[test]
+    fn brightness_transport_uses_cache_falls_back_and_records_unsupported() {
+        // Cached fallback VCP code runs only 1 probe call on cache hit.
+        let mut features = BTreeMap::new();
+        let mut hl_calls = 0usize;
+        let mut vcp_calls = Vec::new();
+        let hit = probe_brightness_transport(
+            None,
+            Some(BrightnessProbeState::Vcp(0x13)),
+            &mut features,
+            || {
+                hl_calls += 1;
+                Some((0, 50, 100))
+            },
+            |code| {
+                vcp_calls.push(code);
+                (code == 0x13).then_some((60, 100))
+            },
+        )
+        .expect("cached VCP hit");
+        assert_eq!(hl_calls, 0);
+        assert_eq!(vcp_calls, vec![0x13]);
+        assert_eq!(hit.state, BrightnessProbeState::Vcp(0x13));
+        assert_eq!(hit.brightness, 60);
+
+        // If cached transport fails, falls back to waterfall without double-calling cached code.
+        let mut features2 = BTreeMap::new();
+        let mut vcp_calls2 = Vec::new();
+        let hit2 = probe_brightness_transport(
+            None,
+            Some(BrightnessProbeState::Vcp(0x13)),
+            &mut features2,
+            || None,
+            |code| {
+                vcp_calls2.push(code);
+                (code == 0x6B).then_some((75, 100))
+            },
+        )
+        .expect("fallback VCP hit");
+        assert_eq!(vcp_calls2, vec![0x13, 0x10, 0x6B]);
+        assert_eq!(hit2.state, BrightnessProbeState::Vcp(0x6B));
+
+        // All 5 probes failing returns None (caller caches Unsupported).
+        let mut features3 = BTreeMap::new();
+        let total_calls = std::cell::Cell::new(0usize);
+        let none = probe_brightness_transport(
+            None,
+            None,
+            &mut features3,
+            || {
+                total_calls.set(total_calls.get() + 1);
+                None
+            },
+            |_| {
+                total_calls.set(total_calls.get() + 1);
+                None
+            },
+        );
+        assert!(none.is_none());
+        assert_eq!(total_calls.get(), 5);
+    }
+
+    #[test]
+    fn probe_secondary_vcp_controls_cached_refresh_and_transient_preservation() {
+        let mut caps = StaticCapabilities {
+            supports_contrast: true,
+            contrast_min: 0,
+            contrast_max: 100,
+            supports_volume: true,
+            volume_max: 100,
+            supports_mute: true,
+            supports_power: true,
+            supports_input: true,
+            inputs: vec![InputSource::new(0x0F, "DisplayPort-1")],
+            discovery_complete: true,
+        };
+        let mut live = LiveControlState {
+            contrast: 40,
+            volume: 30,
+            muted: true,
+            power_on: false,
+            current_input: Some(0x0F),
+            features: BTreeMap::new(),
+        };
+
+        let order = std::cell::RefCell::new(Vec::new());
+        probe_secondary_vcp_controls(
+            SecondaryProbeTarget::Cached,
+            &mut caps,
+            &mut live,
+            || {
+                order.borrow_mut().push(VCP_CONTRAST);
+                Some((10, 60, 110))
+            },
+            |code| {
+                order.borrow_mut().push(code);
+                match code {
+                    VCP_VOLUME => Some((50, 100)),
+                    VCP_MUTE => None, // transient failure preserves prior live.muted = true
+                    VCP_POWER_MODE => Some((1, 4)),
+                    VCP_INPUT_SOURCE => Some((0x11, 0x20)),
+                    _ => None,
+                }
+            },
+        );
+
+        assert_eq!(
+            order.into_inner(),
+            vec![
+                VCP_CONTRAST,
+                VCP_VOLUME,
+                VCP_MUTE,
+                VCP_POWER_MODE,
+                VCP_INPUT_SOURCE
+            ]
+        );
+        assert_eq!(caps.contrast_min, 10);
+        assert_eq!(caps.contrast_max, 110);
+        assert_eq!(live.contrast, 50);
+        assert_eq!(live.volume, 50);
+        assert!(
+            live.muted,
+            "transient mute read failure must retain prior value"
+        );
+        assert!(live.power_on);
+        assert_eq!(live.features.get(&VCP_POWER_MODE), Some(&(1, 5)));
+        assert_eq!(live.current_input, Some(0x11));
+        assert_eq!(live.features.get(&VCP_INPUT_SOURCE), Some(&(0x11, 0xFF)));
+    }
+
+    #[test]
+    fn probe_secondary_vcp_controls_discovery_gating_parsed_vs_fallback_inputs_and_zero_vol_max() {
+        // Gated discovery with parsed inputs where VCP 0x60 live read returns None:
+        // supports_input must still be true and parsed inputs retained.
+        let parsed = parse_capabilities("(prot(monitor)vcp(10 12 60(0F 11) 62))");
+        let mut caps = StaticCapabilities::default();
+        let mut live = LiveControlState::default();
+        let probed = std::cell::RefCell::new(Vec::new());
+        probe_secondary_vcp_controls(
+            SecondaryProbeTarget::Discover(&parsed),
+            &mut caps,
+            &mut live,
+            || {
+                probed.borrow_mut().push(VCP_CONTRAST);
+                Some((0, 70, 100))
+            },
+            |code| {
+                probed.borrow_mut().push(code);
+                match code {
+                    VCP_VOLUME => Some((0, 0)), // eff_max == 0 (get_volume_maximum returns 100 for 0/0; test explicit check)
+                    VCP_INPUT_SOURCE => None,
+                    _ => Some((1, 2)),
+                }
+            },
+        );
+        assert_eq!(
+            probed.into_inner(),
+            vec![VCP_CONTRAST, VCP_VOLUME, VCP_INPUT_SOURCE]
+        );
+        assert!(caps.supports_contrast);
+        assert!(!caps.supports_mute);
+        assert!(!caps.supports_power);
+        assert!(caps.supports_input);
+        assert_eq!(caps.inputs.len(), 2);
+        assert_eq!(live.current_input, None);
+
+        // Ungated discovery without parsed inputs uses fallback_input_sources on live 0x60 hit.
+        let empty_parsed = ParsedCapabilities::default();
+        let mut caps2 = StaticCapabilities::default();
+        let mut live2 = LiveControlState::default();
+        probe_secondary_vcp_controls(
+            SecondaryProbeTarget::Discover(&empty_parsed),
+            &mut caps2,
+            &mut live2,
+            || None,
+            |code| match code {
+                VCP_MUTE => Some((1, 1)),
+                VCP_INPUT_SOURCE => Some((0x1B, 0xFF)),
+                _ => None,
+            },
+        );
+        assert!(caps2.supports_mute);
+        assert!(live2.muted);
+        assert_eq!(live2.features.get(&VCP_MUTE), Some(&(1, 2)));
+        assert!(caps2.supports_input);
+        assert!(!caps2.inputs.is_empty());
+        assert_eq!(live2.current_input, Some(0x1B));
+    }
 }

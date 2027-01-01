@@ -14,6 +14,7 @@ use tt_core::{
 pub struct BackendError {
     pub code: &'static str,
     pub message: String,
+    pub transient: bool,
 }
 
 impl BackendError {
@@ -21,6 +22,7 @@ impl BackendError {
         Self {
             code: "not_found",
             message: format!("monitor not found: {id}"),
+            transient: false,
         }
     }
 
@@ -28,6 +30,7 @@ impl BackendError {
         Self {
             code: "unsupported",
             message: msg.into(),
+            transient: false,
         }
     }
 
@@ -36,6 +39,16 @@ impl BackendError {
         Self {
             code: "io_error",
             message: msg.into(),
+            transient: false,
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn transient_io(msg: impl Into<String>) -> Self {
+        Self {
+            code: "io_error",
+            message: msg.into(),
+            transient: true,
         }
     }
 }
@@ -60,6 +73,10 @@ pub trait MonitorBackend: Send + Sync {
     fn is_quarantined(&self, _id: &str, _key: &str) -> bool {
         false
     }
+
+    /// Records candidate monitor IDs that were concurrently active during a prior crash so
+    /// the startup enumeration pass probes them sequentially to isolate any repeat crash.
+    fn set_sequential_probe_candidates(&self, _monitor_ids: BTreeSet<String>) {}
 
     /// Enumerates all active monitors. When `include_capabilities` is true, probes contrast/VCP/inputs.
     fn enumerate(&self, include_capabilities: bool) -> Vec<MonitorInfo>;
@@ -106,6 +123,7 @@ pub struct MockBackend {
     monitors: RwLock<Vec<MonitorInfo>>,
     config: RwLock<WorkerConfig>,
     quarantined: RwLock<BTreeSet<String>>,
+    sequential_probe_candidates: RwLock<BTreeSet<String>>,
     state_cache: MonitorStateCache,
     #[cfg(test)]
     discovery_count: AtomicUsize,
@@ -136,6 +154,7 @@ impl MockBackend {
                     supports_power: m.supports_power,
                     supports_input: m.supports_input,
                     inputs: m.inputs.clone(),
+                    discovery_complete: true,
                 },
                 LiveControlState {
                     contrast: m.contrast,
@@ -151,6 +170,7 @@ impl MockBackend {
             monitors: RwLock::new(monitors),
             config: RwLock::new(WorkerConfig::default()),
             quarantined: RwLock::new(BTreeSet::new()),
+            sequential_probe_candidates: RwLock::new(BTreeSet::new()),
             state_cache,
             #[cfg(test)]
             discovery_count: AtomicUsize::new(0),
@@ -173,6 +193,14 @@ impl MockBackend {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|m| m.id != id && m.key != id);
+    }
+
+    #[cfg(test)]
+    pub fn sequential_probe_candidates(&self) -> BTreeSet<String> {
+        self.sequential_probe_candidates
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn is_ddc_blocked(&self, mon: &MonitorInfo) -> bool {
@@ -247,6 +275,13 @@ impl MonitorBackend for MockBackend {
         q.contains(id) || (!key.is_empty() && q.contains(key))
     }
 
+    fn set_sequential_probe_candidates(&self, monitor_ids: BTreeSet<String>) {
+        *self
+            .sequential_probe_candidates
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = monitor_ids;
+    }
+
     fn enumerate(&self, _include_capabilities: bool) -> Vec<MonitorInfo> {
         let cfg = self
             .config
@@ -261,10 +296,9 @@ impl MonitorBackend for MockBackend {
                 continue;
             }
             let mut info = m.clone();
-            if !info.is_internal
-                && (cfg.is_ddc_disabled(&info.id, &info.key)
-                    || self.is_quarantined(&info.id, &info.key))
-            {
+            let is_quarantined = !info.is_internal && self.is_quarantined(&info.id, &info.key);
+            info.ddc_quarantined = is_quarantined;
+            if !info.is_internal && (cfg.is_ddc_disabled(&info.id, &info.key) || is_quarantined) {
                 info.disabled = true;
             } else if let Some(override_code) = cfg.vcp_override(&info.id, &info.key) {
                 info.brightness_vcp_code = Some(override_code);
@@ -298,6 +332,7 @@ impl MonitorBackend for MockBackend {
                         supports_power: info.supports_power,
                         supports_input: info.supports_input,
                         inputs: info.inputs.clone(),
+                        discovery_complete: true,
                     },
                     live_state,
                 );
@@ -540,6 +575,18 @@ impl MonitorBackend for MockBackend {
     }
 }
 
+/// Cached brightness transport or negative DDC/CI probe outcome per monitor ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum BrightnessProbeState {
+    /// High-level DXVA2 `GetMonitorBrightness` / `SetMonitorBrightness`.
+    HighLevel,
+    /// Low-level VCP feature code (e.g. `0x10`, `0x13`, `0x6B`, `0x12`).
+    Vcp(u8),
+    /// All DDC/CI brightness probes failed on a valid physical handle.
+    Unsupported,
+}
+
 /// Static hardware capabilities discovered once per monitor ID.
 /// Kept separate from mutable live control values so routine refreshes never revert user changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,6 +600,8 @@ pub struct StaticCapabilities {
     pub supports_power: bool,
     pub supports_input: bool,
     pub inputs: Vec<InputSource>,
+    /// `true` when capability discovery finished without transient DDC/CI errors.
+    pub discovery_complete: bool,
 }
 
 impl Default for StaticCapabilities {
@@ -567,6 +616,7 @@ impl Default for StaticCapabilities {
             supports_power: false,
             supports_input: false,
             inputs: Vec::new(),
+            discovery_complete: true,
         }
     }
 }
@@ -595,17 +645,34 @@ impl Default for LiveControlState {
     }
 }
 
-/// Thread-safe cache separating static monitor capabilities from mutable live control state.
+/// Thread-safe cache separating static monitor capabilities, mutable live control state,
+/// and cached brightness transport / negative probe outcomes.
 #[derive(Debug, Default)]
 pub struct MonitorStateCache {
     static_caps: RwLock<HashMap<String, StaticCapabilities>>,
     live_state: RwLock<HashMap<String, LiveControlState>>,
+    brightness_probe: RwLock<HashMap<String, BrightnessProbeState>>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl MonitorStateCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn brightness_probe(&self, id: &str) -> Option<BrightnessProbeState> {
+        self.brightness_probe
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .copied()
+    }
+
+    pub fn set_brightness_probe(&self, id: String, state: BrightnessProbeState) {
+        self.brightness_probe
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, state);
     }
 
     pub fn snapshot(&self, id: &str) -> (Option<StaticCapabilities>, Option<LiveControlState>) {
@@ -662,6 +729,13 @@ impl MonitorStateCache {
             .unwrap_or((0, 100))
     }
 
+    pub fn clear_static_caps(&self) {
+        self.static_caps
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
     pub fn invalidate(&self, id: &str) {
         self.static_caps
             .write()
@@ -671,6 +745,26 @@ impl MonitorStateCache {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
+        self.brightness_probe
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+
+    #[cfg(test)]
+    pub fn clear(&self) {
+        self.static_caps
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.live_state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.brightness_probe
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     #[cfg(test)]
@@ -687,6 +781,10 @@ impl MonitorStateCache {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|id, _| active_ids.contains(id));
         self.live_state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, _| active_ids.contains(id));
+        self.brightness_probe
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|id, _| active_ids.contains(id));
@@ -721,11 +819,22 @@ impl<H> HandleCache<H> {
             .clone()
     }
 
-    /// Runs `op` using the cached handle for `id`, calling `open` only on a cache miss
-    /// or once to recover from an `io_error` on a stale cached handle.
-    pub fn with_handle<T, Open, Op>(
+    /// Runs `op` using the cached handle for `id`, calling `open` on a cache miss,
+    /// once to recover from a non-transient stale-handle `io_error`, or up to 3 attempts
+    /// with short backoff on transient DDC/CI `io_error`s (for both cached and fresh handles).
+    pub fn with_handle<T, Open, Op>(&self, id: &str, open: Open, op: Op) -> Result<T, BackendError>
+    where
+        Open: FnMut() -> Result<H, BackendError>,
+        Op: FnMut(&H) -> Result<T, BackendError>,
+    {
+        self.with_handle_backoff(id, std::time::Duration::from_millis(50), open, op)
+    }
+
+    /// Testable variant of [`Self::with_handle`] with a configurable transient-retry backoff.
+    pub fn with_handle_backoff<T, Open, Op>(
         &self,
         id: &str,
+        retry_delay: std::time::Duration,
         mut open: Open,
         mut op: Op,
     ) -> Result<T, BackendError>
@@ -733,36 +842,46 @@ impl<H> HandleCache<H> {
         Open: FnMut() -> Result<H, BackendError>,
         Op: FnMut(&H) -> Result<T, BackendError>,
     {
+        const MAX_TRANSIENT_ATTEMPTS: usize = 3;
+
         let slot = self.slot_for(id);
         let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
 
-        if let Some(handle) = guard.as_ref() {
-            match op(handle) {
+        let had_cached = guard.is_some();
+        let mut attempt = 0usize;
+        let mut retried_stale = false;
+
+        loop {
+            if guard.is_none() {
+                let fresh = open()?;
+                *guard = Some(fresh);
+            }
+            let res = op(guard.as_ref().expect("handle just populated"));
+            match res {
                 Ok(val) => return Ok(val),
-                Err(err) if err.code == "io_error" => {
-                    // Stale handle (e.g. sleep/wake/hotplug): evict and retry once with a fresh handle.
+                Err(err) if err.code == "io_error" && err.transient => {
                     *guard = None;
-                    let fresh = open()?;
-                    *guard = Some(fresh);
-                    let res = op(guard.as_ref().expect("just inserted"));
-                    if res.is_err() {
-                        *guard = None;
+                    attempt += 1;
+                    if attempt >= MAX_TRANSIENT_ATTEMPTS {
+                        return Err(err);
                     }
-                    return res;
+                    if !retry_delay.is_zero() {
+                        std::thread::sleep(retry_delay);
+                    }
+                }
+                Err(err) if err.code == "io_error" => {
+                    *guard = None;
+                    if had_cached && !retried_stale && attempt == 0 {
+                        // Stale cached handle (e.g. sleep/wake/hotplug): evict and retry once.
+                        retried_stale = true;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             }
         }
-
-        let fresh = open()?;
-        *guard = Some(fresh);
-        let res = op(guard.as_ref().expect("just inserted"));
-        if let Err(ref err) = res
-            && err.code == "io_error"
-        {
-            *guard = None;
-        }
-        res
     }
 
     /// Seeds or replaces the cached handle for `id` using only its per-monitor slot lock.

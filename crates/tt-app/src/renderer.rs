@@ -988,6 +988,7 @@ pub enum SettingsHit {
     MonitorToggleHdrSdr(usize),
     MonitorToggleGamma(usize),
     MonitorToggleExtendMin(usize),
+    MonitorClearQuarantine(usize),
     // Features
     ToggleFeatureContrast,
     ToggleFeatureVolume,
@@ -2251,7 +2252,8 @@ pub fn clamp_settings_focus(
         | SettingsHit::MonitorToggleDisableDdc(i)
         | SettingsHit::MonitorToggleHdrSdr(i)
         | SettingsHit::MonitorToggleGamma(i)
-        | SettingsHit::MonitorToggleExtendMin(i) => {
+        | SettingsHit::MonitorToggleExtendMin(i)
+        | SettingsHit::MonitorClearQuarantine(i) => {
             if !layout.monitor_cards.is_empty() {
                 let clamped = i.min(layout.monitor_cards.len() - 1);
                 return SettingsHit::MonitorRename(clamped);
@@ -2358,6 +2360,8 @@ pub struct MonitorCardLayout {
     pub toggle_hdr_sdr: D2D_RECT_F,
     pub toggle_gamma: D2D_RECT_F,
     pub toggle_extend_min: D2D_RECT_F,
+    pub quarantine_badge_rect: Option<D2D_RECT_F>,
+    pub clear_quarantine_btn: Option<D2D_RECT_F>,
 }
 
 #[derive(Debug, Clone)]
@@ -2755,6 +2759,47 @@ impl SettingsLayout {
         active_tab: SettingsTab,
         monitors_len: usize,
         monitors_empty_reason: Option<EmptyDisplayReason>,
+        rules_len: usize,
+        expanded_time_rules: &[bool],
+        hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
+        scroll_y: f32,
+        sidebar_scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
+    ) -> Self {
+        Self::compute_with_monitor_flags(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            monitors_empty_reason,
+            &[],
+            rules_len,
+            expanded_time_rules,
+            hotkeys_len,
+            hotkey_conflicts,
+            scroll_y,
+            sidebar_scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+            text_scale,
+            is_rtl,
+            language_dropdown_open,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_monitor_flags(
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        monitors_empty_reason: Option<EmptyDisplayReason>,
+        monitors_quarantined: &[bool],
         rules_len: usize,
         expanded_time_rules: &[bool],
         hotkeys_len: usize,
@@ -3298,7 +3343,34 @@ impl SettingsLayout {
             let toggle_gamma = pill_flow.place(pill_w, pill_h);
             let toggle_extend_min = pill_flow.place(pill_w, pill_h);
 
-            let card_bot = pill_flow.bottom() + 10.0;
+            let is_quarantined = monitors_quarantined
+                .get(monitor_cards.len())
+                .copied()
+                .unwrap_or(false);
+            let (quarantine_badge_rect, clear_quarantine_btn, card_bot) = if is_quarantined {
+                let q_top = pill_flow.bottom() + 8.0;
+                let q_h = (MIN_TARGET_SIZE_DIP * (1.0 + (ts - 1.0) * 0.2))
+                    .round()
+                    .max(MIN_TARGET_SIZE_DIP);
+                let q_btn_w = (128.0 * (1.0 + (ts - 1.0) * 0.2)).round().min(inner_w);
+                if inner_w >= q_btn_w + 96.0 {
+                    let badge_r = rect(inner_l, q_top, inner_r - q_btn_w - 8.0, q_top + q_h);
+                    let btn_r = rect(inner_r - q_btn_w, q_top, inner_r, q_top + q_h);
+                    (Some(badge_r), Some(btn_r), q_top + q_h + 10.0)
+                } else {
+                    let badge_r = rect(inner_l, q_top, inner_r, q_top + q_h);
+                    let btn_top = q_top + q_h + 6.0;
+                    let btn_r = rect(
+                        inner_l,
+                        btn_top,
+                        (inner_l + q_btn_w).min(inner_r),
+                        btn_top + q_h,
+                    );
+                    (Some(badge_r), Some(btn_r), btn_top + q_h + 10.0)
+                }
+            } else {
+                (None, None, pill_flow.bottom() + 10.0)
+            };
             let card = rect(content_left, card_top, content_right, card_bot);
             monitor_cards.push(MonitorCardLayout {
                 card,
@@ -3323,6 +3395,8 @@ impl SettingsLayout {
                 toggle_hdr_sdr,
                 toggle_gamma,
                 toggle_extend_min,
+                quarantine_badge_rect,
+                clear_quarantine_btn,
             });
             my = card_bot + card_gap;
         }
@@ -4012,6 +4086,12 @@ impl SettingsLayout {
             shift_rect_y(&mut c.toggle_hdr_sdr, mon_dy);
             shift_rect_y(&mut c.toggle_gamma, mon_dy);
             shift_rect_y(&mut c.toggle_extend_min, mon_dy);
+            if let Some(r) = &mut c.quarantine_badge_rect {
+                shift_rect_y(r, mon_dy);
+            }
+            if let Some(r) = &mut c.clear_quarantine_btn {
+                shift_rect_y(r, mon_dy);
+            }
         }
 
         // Features tab toggles (scrollable)
@@ -4288,6 +4368,12 @@ impl SettingsLayout {
                 c.toggle_hdr_sdr = m(c.toggle_hdr_sdr);
                 c.toggle_gamma = m(c.toggle_gamma);
                 c.toggle_extend_min = m(c.toggle_extend_min);
+                if let Some(r) = &mut c.quarantine_badge_rect {
+                    *r = m(*r);
+                }
+                if let Some(r) = &mut c.clear_quarantine_btn {
+                    *r = m(*r);
+                }
             }
             toggle_feat_contrast = m(toggle_feat_contrast);
             toggle_feat_volume = m(toggle_feat_volume);
@@ -4731,6 +4817,11 @@ impl SettingsLayout {
                     if hit_rect(c.toggle_extend_min, x, y) {
                         return SettingsHit::MonitorToggleExtendMin(i);
                     }
+                    if let Some(r) = c.clear_quarantine_btn
+                        && hit_rect(r, x, y)
+                    {
+                        return SettingsHit::MonitorClearQuarantine(i);
+                    }
                 }
             }
             SettingsTab::Features => {
@@ -5084,6 +5175,9 @@ impl SettingsLayout {
                         SettingsHit::MonitorToggleExtendMin(i),
                         card.toggle_extend_min,
                     ));
+                    if let Some(r) = card.clear_quarantine_btn {
+                        items.push((SettingsHit::MonitorClearQuarantine(i), r));
+                    }
                 }
             }
             SettingsTab::Features => {
@@ -5255,6 +5349,7 @@ pub struct SettingsLayoutKey {
     pub active_tab: SettingsTab,
     pub monitors_len: usize,
     pub monitors_empty_reason: Option<EmptyDisplayReason>,
+    pub monitors_quarantined_hash: u64,
     pub rules_len: usize,
     pub expanded_time_rules_hash: u64,
     pub hotkeys_len: usize,
@@ -5270,12 +5365,13 @@ pub struct SettingsLayoutKey {
 
 impl SettingsLayoutKey {
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_expanded_rules(
+    pub fn new_with_monitor_flags(
         width: f32,
         height: f32,
         active_tab: SettingsTab,
         monitors_len: usize,
         monitors_empty_reason: Option<EmptyDisplayReason>,
+        monitors_quarantined: &[bool],
         rules_len: usize,
         expanded_time_rules: &[bool],
         hotkeys_len: usize,
@@ -5294,6 +5390,7 @@ impl SettingsLayoutKey {
             active_tab,
             monitors_len,
             monitors_empty_reason,
+            monitors_quarantined_hash: hash_bool_slice(monitors_quarantined),
             rules_len,
             expanded_time_rules_hash: hash_bool_slice(expanded_time_rules),
             hotkeys_len,
@@ -5482,6 +5579,7 @@ impl SettingsLayoutCache {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_compute_with_expanded_rules(
         &mut self,
@@ -5502,12 +5600,55 @@ impl SettingsLayoutCache {
         is_rtl: bool,
         language_dropdown_open: bool,
     ) -> &SettingsLayout {
-        let key = SettingsLayoutKey::new_with_expanded_rules(
+        self.get_or_compute_with_monitor_flags(
             width,
             height,
             active_tab,
             monitors_len,
             monitors_empty_reason,
+            &[],
+            rules_len,
+            expanded_time_rules,
+            hotkeys_len,
+            hotkey_conflicts,
+            scroll_y,
+            sidebar_scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+            text_scale,
+            is_rtl,
+            language_dropdown_open,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_compute_with_monitor_flags(
+        &mut self,
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        monitors_empty_reason: Option<EmptyDisplayReason>,
+        monitors_quarantined: &[bool],
+        rules_len: usize,
+        expanded_time_rules: &[bool],
+        hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
+        scroll_y: f32,
+        sidebar_scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
+    ) -> &SettingsLayout {
+        let key = SettingsLayoutKey::new_with_monitor_flags(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            monitors_empty_reason,
+            monitors_quarantined,
             rules_len,
             expanded_time_rules,
             hotkeys_len,
@@ -5522,12 +5663,13 @@ impl SettingsLayoutCache {
         );
         let hit = self.cached.as_ref().is_some_and(|(k, _)| *k == key);
         if !hit {
-            let layout = SettingsLayout::compute_with_expanded_rules(
+            let layout = SettingsLayout::compute_with_monitor_flags(
                 width,
                 height,
                 active_tab,
                 monitors_len,
                 monitors_empty_reason,
+                monitors_quarantined,
                 rules_len,
                 expanded_time_rules,
                 hotkeys_len,
@@ -9099,6 +9241,53 @@ unsafe fn draw_tab_monitors(
                 extend_min,
                 state.hovered == SettingsHit::MonitorToggleExtendMin(i),
             );
+            if m.ddc_quarantined {
+                if let Some(q_badge) = card_l.quarantine_badge_rect {
+                    let fill = D2D1_COLOR_F {
+                        r: palette.status_warn.r,
+                        g: palette.status_warn.g,
+                        b: palette.status_warn.b,
+                        a: 0.14,
+                    };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: q_badge,
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    if let Some(bg_brush) = brushes.get(rt, fill) {
+                        rt.FillRoundedRectangle(&rr, &bg_brush);
+                    }
+                    if let Some(border_brush) = brushes.get(rt, palette.status_warn_border) {
+                        rt.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+                    }
+                    let txt_r = rect(
+                        q_badge.left + 8.0,
+                        q_badge.top,
+                        (q_badge.right - 8.0).max(q_badge.left + 8.0),
+                        q_badge.bottom,
+                    );
+                    draw_text(
+                        rt,
+                        res,
+                        "Paused after driver crash",
+                        &res.fmt_caption,
+                        &txt_r,
+                        text_brush,
+                    );
+                }
+                if let Some(q_btn) = card_l.clear_quarantine_btn {
+                    draw_segment_button(
+                        rt,
+                        res,
+                        brushes,
+                        palette,
+                        q_btn,
+                        &s.reenable_ddc_label,
+                        true,
+                        state.hovered == SettingsHit::MonitorClearQuarantine(i),
+                    );
+                }
+            }
         }
 
         if state.dragging_monitor.is_some()

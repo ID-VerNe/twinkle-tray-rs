@@ -767,6 +767,7 @@ struct AppState {
     last_ipc_send: Instant,
     last_brightness_target: HashMap<String, (Instant, u8)>,
     last_feature_target: HashMap<(String, u8), (Instant, u8)>,
+    confirmed_monitor_values: HashMap<String, ConfirmedMonitorValues>,
 
     settings_tab: SettingsTab,
     settings_scroll_y: f32,
@@ -910,6 +911,129 @@ fn filter_visible_monitor_indices(
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConfirmedMonitorValues {
+    brightness: u8,
+    brightness_raw: u32,
+    contrast: u8,
+    volume: u8,
+    volume_max: u32,
+    muted: bool,
+    power_on: bool,
+    current_input: Option<u16>,
+    sdr_white_level_nits: Option<f32>,
+    gamma_brightness: Option<u8>,
+}
+
+impl ConfirmedMonitorValues {
+    fn from_monitor(m: &MonitorInfo) -> Self {
+        Self {
+            brightness: m.brightness,
+            brightness_raw: m.brightness_raw,
+            contrast: m.contrast,
+            volume: m.volume,
+            volume_max: m.volume_max,
+            muted: m.muted,
+            power_on: m.power_on,
+            current_input: m.current_input,
+            sdr_white_level_nits: m.sdr_white_level_nits,
+            gamma_brightness: m.gamma_brightness,
+        }
+    }
+
+    fn apply_to(&self, m: &mut MonitorInfo) {
+        m.brightness = self.brightness;
+        m.brightness_raw = self.brightness_raw;
+        m.contrast = self.contrast;
+        m.volume = self.volume;
+        m.volume_max = self.volume_max;
+        m.muted = self.muted;
+        m.power_on = self.power_on;
+        m.current_input = self.current_input;
+        m.sdr_white_level_nits = self.sdr_white_level_nits;
+        m.gamma_brightness = self.gamma_brightness;
+    }
+}
+
+fn is_quarantine_error(code: &str, message: &str) -> bool {
+    code == "ddc_quarantined" || message.to_ascii_lowercase().contains("quarantin")
+}
+
+fn is_quarantine_warning(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("quarantin")
+}
+
+fn rollback_monitor_state(
+    monitor_id: &str,
+    monitors: &mut [MonitorInfo],
+    confirmed_monitor_values: &HashMap<String, ConfirmedMonitorValues>,
+    last_brightness_target: &mut HashMap<String, (Instant, u8)>,
+    last_feature_target: &mut HashMap<(String, u8), (Instant, u8)>,
+) -> bool {
+    let cleared_brightness = last_brightness_target.remove(monitor_id).is_some();
+    let prev_feature_len = last_feature_target.len();
+    last_feature_target.retain(|(id, _), _| id != monitor_id);
+    let cleared_feature = last_feature_target.len() != prev_feature_len;
+
+    let mut reverted = false;
+    if let Some(confirmed) = confirmed_monitor_values.get(monitor_id)
+        && let Some(m) = monitors.iter_mut().find(|m| m.id == monitor_id)
+    {
+        confirmed.apply_to(m);
+        reverted = true;
+    }
+    cleared_brightness || cleared_feature || reverted
+}
+
+fn build_ipc_error_banner_from_parts(
+    code: &str,
+    message: &str,
+    quarantine_file: &std::path::Path,
+    monitors: &[MonitorInfo],
+    custom_names: &std::collections::BTreeMap<String, String>,
+) -> PanelBanner {
+    let q_ids = if is_quarantine_error(code, message) {
+        DdcQuarantine::new(quarantine_file).monitor_ids()
+    } else {
+        Vec::new()
+    };
+    let banner_msg = if !q_ids.is_empty() {
+        format_quarantine_banner_message(&q_ids, monitors, custom_names)
+    } else {
+        sanitize_user_error(code, message)
+    };
+    PanelBanner {
+        severity: BannerSeverity::Error,
+        message: banner_msg,
+        show_retry: true,
+        quarantined_monitor_ids: q_ids,
+    }
+}
+
+fn build_worker_warning_banner_from_parts(
+    message: &str,
+    quarantine_file: &std::path::Path,
+    monitors: &[MonitorInfo],
+    custom_names: &std::collections::BTreeMap<String, String>,
+) -> PanelBanner {
+    let q_ids = if is_quarantine_warning(message) {
+        DdcQuarantine::new(quarantine_file).monitor_ids()
+    } else {
+        Vec::new()
+    };
+    let banner_msg = if !q_ids.is_empty() {
+        format_quarantine_banner_message(&q_ids, monitors, custom_names)
+    } else {
+        sanitize_user_error("worker_warning", message)
+    };
+    PanelBanner {
+        severity: BannerSeverity::Warning,
+        message: banner_msg,
+        show_retry: true,
+        quarantined_monitor_ids: q_ids,
+    }
 }
 
 fn sanitize_user_error(code: &str, message: &str) -> String {
@@ -1445,6 +1569,43 @@ impl AppState {
         self.request_tray_update(true);
     }
 
+    fn ensure_confirmed_snapshot(&mut self, index: usize) {
+        if let Some(m) = self.monitors.get(index) {
+            self.confirmed_monitor_values
+                .entry(m.id.clone())
+                .or_insert_with(|| ConfirmedMonitorValues::from_monitor(m));
+        }
+    }
+
+    fn rollback_monitor_optimistic_state(&mut self, monitor_id: &str) -> bool {
+        rollback_monitor_state(
+            monitor_id,
+            &mut self.monitors,
+            &self.confirmed_monitor_values,
+            &mut self.last_brightness_target,
+            &mut self.last_feature_target,
+        )
+    }
+
+    fn build_ipc_error_banner(&self, code: &str, message: &str) -> PanelBanner {
+        build_ipc_error_banner_from_parts(
+            code,
+            message,
+            &self.storage_paths.quarantine_file(),
+            &self.monitors,
+            &self.settings.custom_names,
+        )
+    }
+
+    fn build_worker_warning_banner(&self, message: &str) -> PanelBanner {
+        build_worker_warning_banner_from_parts(
+            message,
+            &self.storage_paths.quarantine_file(),
+            &self.monitors,
+            &self.settings.custom_names,
+        )
+    }
+
     fn dispatch_brightness_route(&mut self, index: usize, ui_percent: u8, send_ipc: bool) -> bool {
         let Some(m) = self.monitors.get(index) else {
             return false;
@@ -1454,6 +1615,7 @@ impl AppState {
         match route {
             BrightnessRoute::Blocked => false,
             BrightnessRoute::Sdr(pct) => {
+                self.ensure_confirmed_snapshot(index);
                 if let Some(m) = self.monitors.get_mut(index) {
                     m.brightness = pct;
                     m.sdr_white_level_nits = Some(tt_core::percent_to_sdr_nits(pct));
@@ -1464,6 +1626,7 @@ impl AppState {
                 true
             }
             BrightnessRoute::Gamma(pct) => {
+                self.ensure_confirmed_snapshot(index);
                 if let Some(m) = self.monitors.get_mut(index) {
                     m.brightness = pct;
                     m.gamma_brightness = Some(pct);
@@ -1474,6 +1637,7 @@ impl AppState {
                 true
             }
             BrightnessRoute::Hardware { hw, gamma } => {
+                self.ensure_confirmed_snapshot(index);
                 let clamped = ui_percent.min(100);
                 if let Some(m) = self.monitors.get_mut(index) {
                     m.brightness = clamped;
@@ -1617,16 +1781,19 @@ impl AppState {
             self.settings.hotkeys.len() + usize::from(self.pending_hotkey_draft().is_some());
         let monitors_empty_reason =
             classify_monitors_tab_empty_state(&self.monitors, &self.settings);
+        let monitors_quarantined: Vec<bool> =
+            self.monitors.iter().map(|m| m.ddc_quarantined).collect();
         let expanded_rules: Vec<bool> = (0..self.settings.adjustment_times.len())
             .map(|i| self.expanded_time_rules.contains(&i))
             .collect();
         self.settings_layout_cache
-            .get_or_compute_with_expanded_rules(
+            .get_or_compute_with_monitor_flags(
                 w,
                 h,
                 self.settings_tab,
                 self.monitors.len(),
                 monitors_empty_reason,
+                &monitors_quarantined,
                 self.settings.adjustment_times.len(),
                 &expanded_rules,
                 hotkey_count,
@@ -2185,8 +2352,13 @@ impl AppState {
                         &self.settings.display_order,
                     );
                     let count_changed = list.len() != self.monitors.len();
+                    self.confirmed_monitor_values = list
+                        .iter()
+                        .map(|m| (m.id.clone(), ConfirmedMonitorValues::from_monitor(m)))
+                        .collect();
                     self.monitors = list;
                     self.panel_layout_cache.invalidate();
+                    self.settings_layout_cache.invalidate();
                     TASKBAR_RECT_CACHE.refresh();
                     self.refresh_tray_icon_rect();
                     got_monitors = true;
@@ -2223,6 +2395,12 @@ impl AppState {
                         .unwrap_or((0, 100));
                     let ui_val = remap_from_hardware(value, remap.0, remap.1);
                     if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
+                        let entry = self
+                            .confirmed_monitor_values
+                            .entry(id.clone())
+                            .or_insert_with(|| ConfirmedMonitorValues::from_monitor(m));
+                        entry.brightness = ui_val;
+                        entry.brightness_raw = raw;
                         if !is_dragging && !suppress {
                             m.brightness = ui_val;
                             m.brightness_raw = raw;
@@ -2267,6 +2445,23 @@ impl AppState {
                     };
                     if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
                         m.features.insert(code, (value, max));
+                        let entry = self
+                            .confirmed_monitor_values
+                            .entry(id.clone())
+                            .or_insert_with(|| ConfirmedMonitorValues::from_monitor(m));
+                        match code {
+                            0x12 => entry.contrast = value.min(100) as u8,
+                            0x62 => {
+                                if let Some(p) = pct {
+                                    entry.volume = p;
+                                }
+                                entry.volume_max = max;
+                            }
+                            0x8D => entry.muted = value == 1,
+                            0x60 => entry.current_input = Some(value as u16),
+                            0xD6 => entry.power_on = value == 1,
+                            _ => {}
+                        }
                         if !suppress {
                             match code {
                                 0x12 => m.contrast = value.min(100) as u8,
@@ -2294,45 +2489,29 @@ impl AppState {
                         "tt-app",
                         &format!("ipc error [{code}] (monitor={monitor_id:?}): {message}"),
                     );
-                    let q_ids =
-                        DdcQuarantine::new(self.storage_paths.quarantine_file()).monitor_ids();
-                    let banner_msg = if !q_ids.is_empty() {
-                        format_quarantine_banner_message(
-                            &q_ids,
-                            &self.monitors,
-                            &self.settings.custom_names,
-                        )
-                    } else {
-                        sanitize_user_error(&code, &message)
-                    };
-                    self.panel_banner = Some(PanelBanner {
-                        severity: BannerSeverity::Error,
-                        message: banner_msg,
-                        show_retry: true,
-                        quarantined_monitor_ids: q_ids,
-                    });
+                    if let Some(err_id) = monitor_id.as_deref() {
+                        if self.rollback_monitor_optimistic_state(err_id) {
+                            need_tooltip = true;
+                        }
+                        if !matches!(
+                            code.as_str(),
+                            "worker_disconnected"
+                                | "worker_exited"
+                                | "worker_spawn_failed"
+                                | "ddc_quarantined"
+                                | "ddc_disabled"
+                        ) && let Some(ipc) = self.ipc.as_ref()
+                        {
+                            ipc.refresh();
+                        }
+                    }
+                    self.panel_banner = Some(self.build_ipc_error_banner(&code, &message));
                     need_panel_repaint = true;
                     need_resize = true;
                 }
                 IpcMessage::WorkerWarning { message } => {
                     default_logger().warn("tt-app", &format!("worker warning: {message}"));
-                    let q_ids =
-                        DdcQuarantine::new(self.storage_paths.quarantine_file()).monitor_ids();
-                    let banner_msg = if !q_ids.is_empty() {
-                        format_quarantine_banner_message(
-                            &q_ids,
-                            &self.monitors,
-                            &self.settings.custom_names,
-                        )
-                    } else {
-                        sanitize_user_error("worker_warning", &message)
-                    };
-                    self.panel_banner = Some(PanelBanner {
-                        severity: BannerSeverity::Warning,
-                        message: banner_msg,
-                        show_retry: true,
-                        quarantined_monitor_ids: q_ids,
-                    });
+                    self.panel_banner = Some(self.build_worker_warning_banner(&message));
                     need_panel_repaint = true;
                     need_resize = true;
                 }
@@ -2621,18 +2800,29 @@ impl AppState {
         let Some(index) = self.monitor_index_by_id(monitor_id) else {
             return;
         };
+        let already_same = match self.monitors.get(index) {
+            Some(m) => {
+                let current = match vcp_code {
+                    0x12 => m.contrast,
+                    0x62 => m.volume,
+                    _ => return,
+                };
+                m.disabled || (current == clamped && !force_send)
+            }
+            None => return,
+        };
+        if already_same {
+            return;
+        }
+        self.ensure_confirmed_snapshot(index);
         let Some(m) = self.monitors.get_mut(index) else {
             return;
         };
-        let field = match vcp_code {
-            0x12 => &mut m.contrast,
-            0x62 => &mut m.volume,
+        match vcp_code {
+            0x12 => m.contrast = clamped,
+            0x62 => m.volume = clamped,
             _ => return,
-        };
-        if m.disabled || (*field == clamped && !force_send) {
-            return;
         }
-        *field = clamped;
         let id = m.id.clone();
         self.last_feature_target
             .insert((id.clone(), vcp_code), (Instant::now(), clamped));
@@ -2654,6 +2844,7 @@ impl AppState {
         let Some(index) = self.monitor_index_by_id(monitor_id) else {
             return;
         };
+        self.ensure_confirmed_snapshot(index);
         let Some(m) = self.monitors.get_mut(index) else {
             return;
         };
@@ -2901,13 +3092,13 @@ impl AppState {
                 acts.push(DeferredAction::ResizePanelIfVisible);
             }
             PanelHit::MuteToggle(monitor_id) => {
-                let toggle = self
-                    .monitor_index_by_id(monitor_id)
-                    .and_then(|idx| self.monitors.get_mut(idx))
-                    .map(|m| {
+                let toggle = self.monitor_index_by_id(monitor_id).and_then(|idx| {
+                    self.ensure_confirmed_snapshot(idx);
+                    self.monitors.get_mut(idx).map(|m| {
                         m.muted = !m.muted;
                         (m.id.clone(), m.muted)
-                    });
+                    })
+                });
                 if let Some((id, muted)) = toggle {
                     if let Some(ipc) = self.ipc.as_ref() {
                         ipc.set_mute(id, muted);
@@ -2916,13 +3107,13 @@ impl AppState {
                 }
             }
             PanelHit::InputButton(monitor_id, code) => {
-                let change = self
-                    .monitor_index_by_id(monitor_id)
-                    .and_then(|idx| self.monitors.get_mut(idx))
-                    .map(|m| {
+                let change = self.monitor_index_by_id(monitor_id).and_then(|idx| {
+                    self.ensure_confirmed_snapshot(idx);
+                    self.monitors.get_mut(idx).map(|m| {
                         m.current_input = Some(*code);
                         m.id.clone()
-                    });
+                    })
+                });
                 if let Some(id) = change {
                     if let Some(ipc) = self.ipc.as_ref() {
                         ipc.set_input(id, *code);
@@ -2931,13 +3122,13 @@ impl AppState {
                 }
             }
             PanelHit::PowerButton(monitor_id) => {
-                let toggle = self
-                    .monitor_index_by_id(monitor_id)
-                    .and_then(|idx| self.monitors.get_mut(idx))
-                    .map(|m| {
+                let toggle = self.monitor_index_by_id(monitor_id).and_then(|idx| {
+                    self.ensure_confirmed_snapshot(idx);
+                    self.monitors.get_mut(idx).map(|m| {
                         m.power_on = !m.power_on;
                         (m.id.clone(), m.power_on)
-                    });
+                    })
+                });
                 if let Some((id, on)) = toggle {
                     if let Some(ipc) = self.ipc.as_ref() {
                         ipc.set_power(id, on);
@@ -6054,6 +6245,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             last_ipc_send: Instant::now(),
             last_brightness_target: HashMap::new(),
             last_feature_target: HashMap::new(),
+            confirmed_monitor_values: HashMap::new(),
             settings_tab: SettingsTab::General,
             settings_scroll_y: 0.0,
             settings_sidebar_scroll_y: 0.0,
@@ -8253,6 +8445,16 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             if let Some((key, ui_b)) = s.monitors.get(i).map(|m| (m.key.clone(), m.brightness)) {
                 AppState::toggle_in_vec(&mut s.settings.extend_minimum_displays, &key);
                 s.send_monitor_brightness(i, ui_b);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorClearQuarantine(i) => {
+            if let Some(id) = s.monitors.get(i).map(|m| m.id.clone()) {
+                if let Some(ipc) = s.ipc.as_ref() {
+                    let _ = ipc.restart_if_disconnected();
+                    ipc.clear_quarantine(id);
+                }
+                s.refresh_or_reconnect(true);
                 changed = true;
             }
         }
@@ -11733,5 +11935,108 @@ mod tests {
             80.0
         ));
         assert_eq!(settings.hotkeys[1].vcp_value, Some(80));
+    }
+
+    #[test]
+    fn optimistic_rollback_clears_suppression_and_reverts_monitor_values() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        monitors[0].brightness = 45;
+        monitors[0].contrast = 60;
+        monitors[0].volume = 35;
+        monitors[0].muted = false;
+        monitors[0].power_on = true;
+        monitors[0].current_input = Some(0x0F);
+        let mon_id = monitors[0].id.clone();
+
+        let mut confirmed = HashMap::new();
+        confirmed.insert(
+            mon_id.clone(),
+            ConfirmedMonitorValues::from_monitor(&monitors[0]),
+        );
+
+        // Simulate optimistic UI mutations + active suppression timers.
+        monitors[0].brightness = 90;
+        monitors[0].contrast = 15;
+        monitors[0].volume = 80;
+        monitors[0].muted = true;
+        monitors[0].power_on = false;
+        monitors[0].current_input = Some(0x11);
+        let mut last_brightness_target = HashMap::new();
+        last_brightness_target.insert(mon_id.clone(), (Instant::now(), 90));
+        let mut last_feature_target = HashMap::new();
+        last_feature_target.insert((mon_id.clone(), 0x12), (Instant::now(), 15));
+        last_feature_target.insert((mon_id.clone(), 0x62), (Instant::now(), 80));
+
+        assert!(rollback_monitor_state(
+            &mon_id,
+            &mut monitors,
+            &confirmed,
+            &mut last_brightness_target,
+            &mut last_feature_target,
+        ));
+        assert!(!last_brightness_target.contains_key(&mon_id));
+        assert!(!last_feature_target.contains_key(&(mon_id.clone(), 0x12)));
+        assert!(!last_feature_target.contains_key(&(mon_id.clone(), 0x62)));
+        assert_eq!(monitors[0].brightness, 45);
+        assert_eq!(monitors[0].contrast, 60);
+        assert_eq!(monitors[0].volume, 35);
+        assert!(!monitors[0].muted);
+        assert!(monitors[0].power_on);
+        assert_eq!(monitors[0].current_input, Some(0x0F));
+    }
+
+    #[test]
+    fn unrelated_ipc_error_banner_is_not_overwritten_by_existing_quarantine_file() {
+        let root =
+            std::env::temp_dir().join(format!("tt_app_banner_isolation_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = StoragePaths::new(root.clone());
+        let monitors = MonitorInfo::mock_monitors();
+        let custom_names = std::collections::BTreeMap::new();
+        let quarantined_id = monitors[0].id.clone();
+
+        // Populate a non-empty quarantine file on disk.
+        let q = DdcQuarantine::new(paths.quarantine_file());
+        q.add(&quarantined_id, "previous driver crash").unwrap();
+
+        // An unrelated transient DDC error must NOT be rewritten into a quarantine banner.
+        let unrelated = build_ipc_error_banner_from_parts(
+            "set_brightness_failed",
+            "display timed out",
+            &paths.quarantine_file(),
+            &monitors,
+            &custom_names,
+        );
+        assert!(unrelated.quarantined_monitor_ids.is_empty());
+        assert_eq!(unrelated.message, "display timed out");
+
+        // A genuine quarantine error or warning MUST include quarantined_monitor_ids and formatted message.
+        let q_err = build_ipc_error_banner_from_parts(
+            "ddc_quarantined",
+            "display quarantined",
+            &paths.quarantine_file(),
+            &monitors,
+            &custom_names,
+        );
+        assert_eq!(q_err.quarantined_monitor_ids, vec![quarantined_id.clone()]);
+        assert!(q_err.message.contains("paused"));
+
+        let q_warn = build_worker_warning_banner_from_parts(
+            "Display was quarantined after crash",
+            &paths.quarantine_file(),
+            &monitors,
+            &custom_names,
+        );
+        assert_eq!(q_warn.quarantined_monitor_ids, vec![quarantined_id]);
+
+        let non_q_warn = build_worker_warning_banner_from_parts(
+            "Multiple displays probed sequentially",
+            &paths.quarantine_file(),
+            &monitors,
+            &custom_names,
+        );
+        assert!(non_q_warn.quarantined_monitor_ids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
