@@ -1208,6 +1208,7 @@ impl IntroLayout {
 pub struct IntroRenderState<'a> {
     pub strings: &'a PanelStrings,
     pub hovered: IntroHit,
+    pub pressed: IntroHit,
     pub focused: IntroHit,
     pub show_focus_ring: bool,
     pub backdrop_transparent: bool,
@@ -5940,6 +5941,7 @@ pub struct PanelRenderState<'a> {
     pub worker_status: WorkerStatus,
     pub expanded_features: &'a HashSet<String>,
     pub hovered: &'a PanelHit,
+    pub pressed: &'a PanelHit,
     pub focused: &'a PanelHit,
     pub keyboard_focus_visible: bool,
     pub tooltip_dismissed_for: Option<&'a PanelHit>,
@@ -5983,6 +5985,7 @@ pub struct SettingsRenderState<'a> {
     pub current_lux: Option<f64>,
     pub current_sensor_error: Option<&'a SensorError>,
     pub hovered: SettingsHit,
+    pub pressed: SettingsHit,
     pub focused: SettingsHit,
     pub keyboard_focus_visible: bool,
     pub backdrop_transparent: bool,
@@ -6613,6 +6616,7 @@ pub fn draw_brightness_panel(
                 brushes,
                 palette,
                 state.hovered,
+                state.pressed,
                 state.strings,
                 layout,
             );
@@ -6695,7 +6699,7 @@ pub fn draw_brightness_panel(
             palette,
             layout.power_btn,
             *state.hovered == PanelHit::FooterPowerButton,
-            false,
+            *state.pressed == PanelHit::FooterPowerButton,
             IconKind::Power,
         );
         draw_icon_button(
@@ -6705,7 +6709,7 @@ pub fn draw_brightness_panel(
             palette,
             layout.link_btn,
             *state.hovered == PanelHit::LinkButton,
-            state.settings.linked_levels,
+            state.settings.linked_levels || *state.pressed == PanelHit::LinkButton,
             link_icon_kind(state.settings.linked_levels),
         );
         draw_icon_button(
@@ -6715,7 +6719,7 @@ pub fn draw_brightness_panel(
             palette,
             layout.refresh_btn,
             *state.hovered == PanelHit::RefreshButton,
-            false,
+            *state.pressed == PanelHit::RefreshButton,
             IconKind::Refresh,
         );
         draw_icon_button(
@@ -6725,7 +6729,7 @@ pub fn draw_brightness_panel(
             palette,
             layout.settings_btn,
             *state.hovered == PanelHit::SettingsButton,
-            false,
+            *state.pressed == PanelHit::SettingsButton,
             IconKind::Settings,
         );
 
@@ -6876,7 +6880,7 @@ fn draw_panel_banner(
             );
         }
         if let Some(r) = layout.banner_retry_rect {
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -6885,10 +6889,11 @@ fn draw_panel_banner(
                 &state.strings.retry,
                 false,
                 *state.hovered == PanelHit::BannerRetry,
+                *state.pressed == PanelHit::BannerRetry,
             );
         }
         if let Some(r) = layout.banner_reenable_rect {
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -6897,10 +6902,11 @@ fn draw_panel_banner(
                 &state.strings.reenable_ddc_label,
                 true,
                 *state.hovered == PanelHit::BannerReenableDdc,
+                *state.pressed == PanelHit::BannerReenableDdc,
             );
         }
         if let Some(r) = layout.banner_dismiss_rect {
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -6909,17 +6915,20 @@ fn draw_panel_banner(
                 &state.strings.dismiss_label,
                 false,
                 *state.hovered == PanelHit::BannerDismiss,
+                *state.pressed == PanelHit::BannerDismiss,
             );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_empty_state(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
     brushes: &mut BrushCache,
     palette: &Palette,
     hovered: &PanelHit,
+    pressed: &PanelHit,
     strings: &PanelStrings,
     layout: &PanelLayout,
 ) {
@@ -6992,7 +7001,7 @@ fn draw_empty_state(
         }
 
         if let Some(settings_rect) = layout.empty_settings_rect {
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -7001,11 +7010,12 @@ fn draw_empty_state(
                 &strings.empty_open_settings_label,
                 true,
                 *hovered == PanelHit::EmptyOpenSettings,
+                *pressed == PanelHit::EmptyOpenSettings,
             );
         }
 
         if let Some(btn_rect) = layout.empty_retry_rect {
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -7014,6 +7024,7 @@ fn draw_empty_state(
                 &strings.retry,
                 false,
                 *hovered == PanelHit::RetryButton,
+                *pressed == PanelHit::RetryButton,
             );
         }
 
@@ -7107,7 +7118,9 @@ fn draw_monitor_row(
         if let Some(power_rect) = row.power_btn_rect {
             let hovered =
                 matches!(state.hovered, PanelHit::PowerButton(id) if id == &row.monitor_id);
-            let active = !monitor.power_on;
+            let pressed =
+                matches!(state.pressed, PanelHit::PowerButton(id) if id == &row.monitor_id);
+            let active = !monitor.power_on || pressed;
             draw_small_icon_btn(
                 rt,
                 res,
@@ -7128,6 +7141,8 @@ fn draw_monitor_row(
         if let Some(toggle_rect) = row.features_toggle_rect {
             let hovered =
                 matches!(state.hovered, PanelHit::FeaturesToggle(id) if id == &row.monitor_id);
+            let pressed =
+                matches!(state.pressed, PanelHit::FeaturesToggle(id) if id == &row.monitor_id);
             let expanded = state.expanded_features.contains(&monitor.id);
             draw_small_icon_btn(
                 rt,
@@ -7137,7 +7152,7 @@ fn draw_monitor_row(
                 toggle_rect,
                 ButtonState {
                     hovered,
-                    active: false,
+                    active: pressed,
                 },
                 if expanded {
                     IconKind::ChevronUp
@@ -7226,6 +7241,8 @@ fn draw_monitor_row(
         {
             let m_hover =
                 matches!(state.hovered, PanelHit::MuteToggle(id) if id == &row.monitor_id);
+            let m_pressed =
+                matches!(state.pressed, PanelHit::MuteToggle(id) if id == &row.monitor_id);
             let icon = if monitor.muted {
                 IconKind::VolumeMuted
             } else {
@@ -7244,7 +7261,7 @@ fn draw_monitor_row(
                 mute_rect,
                 ButtonState {
                     hovered: m_hover,
-                    active: monitor.muted,
+                    active: monitor.muted || m_pressed,
                 },
                 icon,
                 icon_col,
@@ -7336,6 +7353,10 @@ fn draw_monitor_row(
                     state.hovered,
                     PanelHit::InputButton(id, code) if id == &row.monitor_id && *code == pill.code
                 );
+                let pressed = matches!(
+                    state.pressed,
+                    PanelHit::InputButton(id, code) if id == &row.monitor_id && *code == pill.code
+                );
                 draw_input_pill(
                     rt,
                     res,
@@ -7344,6 +7365,7 @@ fn draw_monitor_row(
                     pill.rect,
                     &pill.label,
                     ButtonState { hovered, active },
+                    pressed,
                     alpha,
                 );
             }
@@ -7417,6 +7439,7 @@ fn draw_input_pill(
     r: D2D_RECT_F,
     label: &str,
     btn_state: ButtonState,
+    pressed: bool,
     alpha: f32,
 ) {
     let ButtonState { hovered, active } = btn_state;
@@ -7426,7 +7449,9 @@ fn draw_input_pill(
             radiusX: 4.0,
             radiusY: 4.0,
         };
-        let bg = if active {
+        let bg = if pressed {
+            palette.button_active_bg
+        } else if active {
             palette.accent_fill
         } else if hovered {
             palette.button_hover
@@ -7437,6 +7462,7 @@ fn draw_input_pill(
             rt.FillRoundedRectangle(&rr, &b);
         }
         if !active
+            && !pressed
             && let Some(border) = brushes.get(
                 rt,
                 with_alpha(palette.pill_border, palette.pill_border.a * alpha),
@@ -7444,7 +7470,9 @@ fn draw_input_pill(
         {
             rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
         }
-        let fg = if active {
+        let fg = if pressed {
+            with_alpha(palette.button_active_fg, alpha)
+        } else if active {
             with_alpha(palette.on_accent_fg, alpha)
         } else if hovered {
             with_alpha(palette.button_hover_fg, alpha)
@@ -7849,6 +7877,7 @@ struct SegmentRowCtx<'a> {
     content_right: f32,
     is_rtl: bool,
     hovered: SettingsHit,
+    pressed: SettingsHit,
 }
 
 unsafe fn draw_labeled_segment_row<const N: usize>(
@@ -7872,7 +7901,7 @@ unsafe fn draw_labeled_segment_row<const N: usize>(
         ctx.text_brush,
     );
     for &(seg_rect, seg_label, active, hit) in segments {
-        draw_segment_button(
+        draw_segment_button_ex(
             ctx.rt,
             ctx.res,
             brushes,
@@ -7881,6 +7910,7 @@ unsafe fn draw_labeled_segment_row<const N: usize>(
             seg_label,
             active,
             ctx.hovered == hit,
+            ctx.pressed == hit,
         );
     }
 }
@@ -8100,8 +8130,11 @@ pub fn draw_settings_window(
             }
             let active = *tab == state.active_tab;
             let hovered = state.hovered == SettingsHit::Tab(*tab);
-            if active || hovered {
-                let col = if active {
+            let pressed = state.pressed == SettingsHit::Tab(*tab);
+            if pressed || active || hovered {
+                let col = if pressed {
+                    palette.button_active_bg
+                } else if active {
                     palette.row_hover_bg
                 } else {
                     with_alpha(palette.row_hover_bg, palette.row_hover_bg.a * 0.7)
@@ -8128,7 +8161,9 @@ pub fn draw_settings_window(
                 };
                 rt.FillRoundedRectangle(&bar, &ab);
             }
-            let icon_col = if active {
+            let icon_col = if pressed {
+                palette.button_active_fg
+            } else if active {
                 palette.accent_text
             } else {
                 palette.text_secondary
@@ -8156,7 +8191,18 @@ pub fn draw_settings_window(
                     &ib,
                 );
             }
-            let label_brush = if active { &text_brush } else { &sec_brush };
+            let pressed_brush = if pressed {
+                brushes.get(rt, palette.button_active_fg)
+            } else {
+                None
+            };
+            let label_brush = if let Some(ref pb) = pressed_brush {
+                pb
+            } else if active {
+                &text_brush
+            } else {
+                &sec_brush
+            };
             draw_text(
                 rt,
                 res,
@@ -8237,7 +8283,7 @@ pub fn draw_settings_window(
         }
 
         // Footer Close button
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -8246,6 +8292,7 @@ pub fn draw_settings_window(
             &state.strings.close_label,
             false,
             state.hovered == SettingsHit::CloseButton,
+            state.pressed == SettingsHit::CloseButton,
         );
 
         // Keyboard focus ring for the active settings control
@@ -8366,7 +8413,7 @@ unsafe fn draw_tab_general(
             "▴"
         };
         let lang_btn_label = format!("{current_lang_name}  {lang_chevron}");
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -8375,6 +8422,7 @@ unsafe fn draw_tab_general(
             &lang_btn_label,
             !layout.language_option_rects.is_empty(),
             state.hovered == SettingsHit::LanguageSelector,
+            state.pressed == SettingsHit::LanguageSelector,
         );
         if !layout.language_option_rects.is_empty() {
             for (i, &opt_r) in layout.language_option_rects.iter().enumerate() {
@@ -8396,7 +8444,7 @@ unsafe fn draw_tab_general(
                 } else {
                     continue;
                 };
-                draw_segment_button(
+                draw_segment_button_ex(
                     rt,
                     res,
                     brushes,
@@ -8405,6 +8453,7 @@ unsafe fn draw_tab_general(
                     opt_label,
                     is_selected,
                     state.hovered == SettingsHit::LanguageOption(i),
+                    state.pressed == SettingsHit::LanguageOption(i),
                 );
             }
         }
@@ -8418,6 +8467,7 @@ unsafe fn draw_tab_general(
             content_right: cr,
             is_rtl,
             hovered: state.hovered,
+            pressed: state.pressed,
         };
 
         draw_labeled_segment_row(
@@ -8558,7 +8608,7 @@ unsafe fn draw_tab_general(
             Some("right") => s.taskbar_right_label.as_ref(),
             _ => s.taskbar_auto_label.as_ref(),
         };
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -8567,6 +8617,7 @@ unsafe fn draw_tab_general(
             tb_label,
             state.settings.override_taskbar_position.is_some(),
             state.hovered == SettingsHit::TaskbarPosCycle,
+            state.pressed == SettingsHit::TaskbarPosCycle,
         );
 
         draw_labeled_segment_row(
@@ -8609,7 +8660,7 @@ unsafe fn draw_tab_general(
             tt_core::TrayMiddleClickAction::SleepDisplays => s.tray_middle_sleep_label.as_ref(),
             tt_core::TrayMiddleClickAction::RefreshMonitors => s.tray_middle_refresh_label.as_ref(),
         };
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -8618,6 +8669,7 @@ unsafe fn draw_tab_general(
             mid_label,
             state.settings.tray_middle_click_action != tt_core::TrayMiddleClickAction::None,
             state.hovered == SettingsHit::TrayMiddleClickCycle,
+            state.pressed == SettingsHit::TrayMiddleClickCycle,
         );
 
         let toggles = [
@@ -8756,7 +8808,7 @@ unsafe fn draw_tab_general(
         );
 
         // Pinned bottom utility buttons (always visible below viewport)
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -8765,6 +8817,7 @@ unsafe fn draw_tab_general(
             &s.open_settings_label,
             false,
             state.hovered == SettingsHit::OpenSettingsFile,
+            state.pressed == SettingsHit::OpenSettingsFile,
         );
         if let (Some(confirm_r), Some(cancel_r)) =
             (layout.reset_confirm_btn, layout.reset_cancel_btn)
@@ -8778,8 +8831,9 @@ unsafe fn draw_tab_general(
                 &s.confirm_reset_label,
                 true,
                 state.hovered == SettingsHit::ConfirmResetSettings,
+                state.pressed == SettingsHit::ConfirmResetSettings,
             );
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -8788,6 +8842,7 @@ unsafe fn draw_tab_general(
                 &s.cancel_label,
                 false,
                 state.hovered == SettingsHit::CancelResetSettings,
+                state.pressed == SettingsHit::CancelResetSettings,
             );
         } else {
             draw_danger_button(
@@ -8799,10 +8854,11 @@ unsafe fn draw_tab_general(
                 &s.reset_settings_label,
                 false,
                 state.hovered == SettingsHit::ResetSettings,
+                state.pressed == SettingsHit::ResetSettings,
             );
         }
         if let Some(report_r) = layout.generate_report_btn {
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -8811,6 +8867,7 @@ unsafe fn draw_tab_general(
                 &s.generate_report_label,
                 false,
                 state.hovered == SettingsHit::GenerateReport,
+                state.pressed == SettingsHit::GenerateReport,
             );
         }
         if let Some(status) = state.report_status {
@@ -8895,7 +8952,7 @@ unsafe fn draw_tab_monitors(
                 );
             }
             if let Some(retry_r) = layout.monitors_retry_rect {
-                draw_segment_button(
+                draw_segment_button_ex(
                     rt,
                     res,
                     brushes,
@@ -8904,6 +8961,7 @@ unsafe fn draw_tab_monitors(
                     &s.retry,
                     false,
                     state.hovered == SettingsHit::MonitorsRetry,
+                    state.pressed == SettingsHit::MonitorsRetry,
                 );
             }
             if let Some(link_r) = layout.monitors_troubleshoot_rect {
@@ -9014,7 +9072,7 @@ unsafe fn draw_tab_monitors(
                 &card_l.name_rect,
                 text_brush,
             );
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9023,8 +9081,9 @@ unsafe fn draw_tab_monitors(
                 &s.rename_label,
                 false,
                 state.hovered == SettingsHit::MonitorRename(i),
+                state.pressed == SettingsHit::MonitorRename(i),
             );
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9033,8 +9092,9 @@ unsafe fn draw_tab_monitors(
                 "↑",
                 false,
                 state.hovered == SettingsHit::MonitorMoveUp(i),
+                state.pressed == SettingsHit::MonitorMoveUp(i),
             );
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9043,6 +9103,7 @@ unsafe fn draw_tab_monitors(
                 "↓",
                 false,
                 state.hovered == SettingsHit::MonitorMoveDown(i),
+                state.pressed == SettingsHit::MonitorMoveDown(i),
             );
             if let Some(bg) = brushes.get(rt, palette.badge_bg) {
                 rt.FillRoundedRectangle(
@@ -9146,7 +9207,7 @@ unsafe fn draw_tab_monitors(
                 Some(code) => format!("VCP: 0x{code:02X}"),
                 None => s.vcp_auto_label.to_string(),
             };
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9155,6 +9216,7 @@ unsafe fn draw_tab_monitors(
                 &vcp_label,
                 vcp_override.is_some(),
                 state.hovered == SettingsHit::MonitorCycleVcp(i),
+                state.pressed == SettingsHit::MonitorCycleVcp(i),
             );
 
             let hidden = state
@@ -9183,7 +9245,7 @@ unsafe fn draw_tab_monitors(
                 .iter()
                 .any(|k| k == &m.key || k == &m.id);
 
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9196,8 +9258,9 @@ unsafe fn draw_tab_monitors(
                 },
                 hidden,
                 state.hovered == SettingsHit::MonitorToggleHide(i),
+                state.pressed == SettingsHit::MonitorToggleHide(i),
             );
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9210,8 +9273,9 @@ unsafe fn draw_tab_monitors(
                 },
                 ddc_off,
                 state.hovered == SettingsHit::MonitorToggleDisableDdc(i),
+                state.pressed == SettingsHit::MonitorToggleDisableDdc(i),
             );
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9220,8 +9284,9 @@ unsafe fn draw_tab_monitors(
                 &s.hdr_sdr_label,
                 hdr_sdr,
                 state.hovered == SettingsHit::MonitorToggleHdrSdr(i),
+                state.pressed == SettingsHit::MonitorToggleHdrSdr(i),
             );
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9230,8 +9295,9 @@ unsafe fn draw_tab_monitors(
                 &s.gamma_label,
                 gamma,
                 state.hovered == SettingsHit::MonitorToggleGamma(i),
+                state.pressed == SettingsHit::MonitorToggleGamma(i),
             );
-            draw_segment_button(
+            draw_segment_button_ex(
                 rt,
                 res,
                 brushes,
@@ -9240,6 +9306,7 @@ unsafe fn draw_tab_monitors(
                 &s.extend_min_label,
                 extend_min,
                 state.hovered == SettingsHit::MonitorToggleExtendMin(i),
+                state.pressed == SettingsHit::MonitorToggleExtendMin(i),
             );
             if m.ddc_quarantined {
                 if let Some(q_badge) = card_l.quarantine_badge_rect {
@@ -9276,7 +9343,7 @@ unsafe fn draw_tab_monitors(
                     );
                 }
                 if let Some(q_btn) = card_l.clear_quarantine_btn {
-                    draw_segment_button(
+                    draw_segment_button_ex(
                         rt,
                         res,
                         brushes,
@@ -9285,6 +9352,7 @@ unsafe fn draw_tab_monitors(
                         &s.reenable_ddc_label,
                         true,
                         state.hovered == SettingsHit::MonitorClearQuarantine(i),
+                        state.pressed == SettingsHit::MonitorClearQuarantine(i),
                     );
                 }
             }
@@ -9536,7 +9604,7 @@ unsafe fn draw_tab_time(
                     Some(other) => other,
                     None => s.sun_fixed_label.as_ref(),
                 };
-                draw_segment_button(
+                draw_segment_button_ex(
                     rt,
                     res,
                     brushes,
@@ -9545,9 +9613,10 @@ unsafe fn draw_tab_time(
                     sun_lbl,
                     rule.sun_event.is_some(),
                     state.hovered == SettingsHit::TimeRuleCycleSun(i),
+                    state.pressed == SettingsHit::TimeRuleCycleSun(i),
                 );
 
-                draw_segment_button(
+                draw_segment_button_ex(
                     rt,
                     res,
                     brushes,
@@ -9556,6 +9625,7 @@ unsafe fn draw_tab_time(
                     &s.time_monitors_label,
                     !row_l.monitor_rows.is_empty() || !rule.individual_monitors.is_empty(),
                     state.hovered == SettingsHit::TimeRuleMonitorsToggle(i),
+                    state.pressed == SettingsHit::TimeRuleMonitorsToggle(i),
                 );
 
                 draw_toggle(
@@ -9566,7 +9636,7 @@ unsafe fn draw_tab_time(
                     rule.enabled,
                     state.hovered == SettingsHit::TimeRuleToggle(i),
                 );
-                draw_segment_button(
+                draw_segment_button_ex(
                     rt,
                     res,
                     brushes,
@@ -9575,6 +9645,7 @@ unsafe fn draw_tab_time(
                     "×",
                     false,
                     state.hovered == SettingsHit::TimeRuleRemove(i),
+                    state.pressed == SettingsHit::TimeRuleRemove(i),
                 );
 
                 for (mi, mrow) in row_l.monitor_rows.iter().enumerate() {
@@ -9621,7 +9692,7 @@ unsafe fn draw_tab_time(
                 }
             }
         }
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -9630,6 +9701,7 @@ unsafe fn draw_tab_time(
             &s.add_rule_label,
             false,
             state.hovered == SettingsHit::TimeRuleAdd,
+            state.pressed == SettingsHit::TimeRuleAdd,
         );
         draw_text(
             rt,
@@ -9708,7 +9780,7 @@ unsafe fn draw_tab_time(
             &layout.time_speed_label_rect,
             sec_brush,
         );
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -9717,6 +9789,7 @@ unsafe fn draw_tab_time(
             speed_lbl,
             state.settings.adjustment_time_speed != ScheduleTransitionSpeed::Instant,
             state.hovered == SettingsHit::TimeSpeedCycle,
+            state.pressed == SettingsHit::TimeSpeedCycle,
         );
 
         draw_text(
@@ -9834,7 +9907,7 @@ unsafe fn draw_tab_time(
             &layout.time_priority_hint_rect,
             muted_brush,
         );
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -9843,6 +9916,7 @@ unsafe fn draw_tab_time(
             prio_lbl,
             true,
             state.hovered == SettingsHit::TimePriorityCycle,
+            state.pressed == SettingsHit::TimePriorityCycle,
         );
 
         // Idle Detection & Fullscreen Pause card
@@ -10252,7 +10326,7 @@ unsafe fn draw_tab_hotkeys(
                     hk.enabled,
                     state.hovered == SettingsHit::HotkeyToggle(i),
                 );
-                draw_segment_button(
+                draw_segment_button_ex(
                     rt,
                     res,
                     brushes,
@@ -10261,10 +10335,11 @@ unsafe fn draw_tab_hotkeys(
                     "×",
                     false,
                     state.hovered == SettingsHit::HotkeyRemove(i),
+                    state.pressed == SettingsHit::HotkeyRemove(i),
                 );
 
                 // Second line: inline action, target monitor, and preset controls
-                draw_segment_button(
+                draw_segment_button_ex(
                     rt,
                     res,
                     brushes,
@@ -10273,6 +10348,7 @@ unsafe fn draw_tab_hotkeys(
                     hotkey_action_label(&hk.action, s),
                     false,
                     state.hovered == SettingsHit::HotkeyCycleAction(i),
+                    state.pressed == SettingsHit::HotkeyCycleAction(i),
                 );
 
                 if hotkey_action_has_target(&hk.action) {
@@ -10291,7 +10367,7 @@ unsafe fn draw_tab_hotkeys(
                             }
                         }
                     };
-                    draw_segment_button(
+                    draw_segment_button_ex(
                         rt,
                         res,
                         brushes,
@@ -10300,6 +10376,7 @@ unsafe fn draw_tab_hotkeys(
                         &target_lbl,
                         hk.target_monitor.is_some(),
                         state.hovered == SettingsHit::HotkeyCycleTarget(i),
+                        state.pressed == SettingsHit::HotkeyCycleTarget(i),
                     );
                 }
 
@@ -10402,7 +10479,7 @@ unsafe fn draw_tab_hotkeys(
             );
         }
 
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -10411,6 +10488,7 @@ unsafe fn draw_tab_hotkeys(
             &s.add_hotkey_label,
             false,
             state.hovered == SettingsHit::HotkeyAdd,
+            state.pressed == SettingsHit::HotkeyAdd,
         );
         draw_text(
             rt,
@@ -10490,6 +10568,7 @@ unsafe fn draw_tab_sensor(
             content_right: cr,
             is_rtl,
             hovered: state.hovered,
+            pressed: state.pressed,
         };
         draw_labeled_segment_row(
             &seg_ctx,
@@ -10754,7 +10833,7 @@ unsafe fn draw_tab_about(
             &rect(about_text_l, y0 + 10.0, about_text_r, y0 + 34.0),
             text_brush,
         );
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -10763,6 +10842,7 @@ unsafe fn draw_tab_about(
             &s.about_show_intro_label,
             false,
             state.hovered == SettingsHit::AboutShowIntro,
+            state.pressed == SettingsHit::AboutShowIntro,
         );
         draw_text(
             rt,
@@ -11114,7 +11194,7 @@ pub fn draw_intro(
         }
 
         // Action buttons
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -11123,8 +11203,9 @@ pub fn draw_intro(
             &state.strings.intro_open_panel_label,
             false,
             state.hovered == IntroHit::OpenPanel,
+            state.pressed == IntroHit::OpenPanel,
         );
-        draw_segment_button(
+        draw_segment_button_ex(
             rt,
             res,
             brushes,
@@ -11133,6 +11214,7 @@ pub fn draw_intro(
             &state.strings.intro_got_it_label,
             true,
             state.hovered == IntroHit::Dismiss,
+            state.pressed == IntroHit::Dismiss,
         );
 
         // Keyboard focus ring
@@ -11436,8 +11518,25 @@ fn draw_segment_button(
     active: bool,
     hovered: bool,
 ) {
+    draw_segment_button_ex(rt, res, brushes, palette, r, label, active, hovered, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_segment_button_ex(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    r: D2D_RECT_F,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    pressed: bool,
+) {
     unsafe {
-        let bg = if active {
+        let bg = if pressed {
+            palette.button_active_bg
+        } else if active {
             palette.accent_fill
         } else if hovered {
             palette.button_hover
@@ -11452,10 +11551,16 @@ fn draw_segment_button(
         if let Some(b) = brushes.get(rt, bg) {
             rt.FillRoundedRectangle(&rr, &b);
         }
-        if !active && let Some(border) = brushes.get(rt, palette.button_border) {
+        if pressed {
+            if let Some(border) = brushes.get(rt, palette.button_active_fg) {
+                rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            }
+        } else if !active && let Some(border) = brushes.get(rt, palette.button_border) {
             rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
         }
-        let fg = if active {
+        let fg = if pressed {
+            palette.button_active_fg
+        } else if active {
             palette.on_accent_fg
         } else if hovered {
             palette.button_hover_fg
@@ -11478,6 +11583,7 @@ fn draw_danger_button(
     label: &str,
     filled: bool,
     hovered: bool,
+    pressed: bool,
 ) {
     unsafe {
         let rr = D2D1_ROUNDED_RECT {
@@ -11485,7 +11591,9 @@ fn draw_danger_button(
             radiusX: 5.0,
             radiusY: 5.0,
         };
-        let bg = if filled {
+        let bg = if pressed {
+            palette.button_active_bg
+        } else if filled {
             if hovered {
                 with_alpha(palette.status_err, 0.90)
             } else {
@@ -11499,13 +11607,19 @@ fn draw_danger_button(
         if let Some(b) = brushes.get(rt, bg) {
             rt.FillRoundedRectangle(&rr, &b);
         }
-        if !filled {
+        if pressed {
+            if let Some(border) = brushes.get(rt, palette.button_active_fg) {
+                rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            }
+        } else if !filled {
             let border_col = palette.status_err_border;
             if let Some(border) = brushes.get(rt, border_col) {
                 rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
             }
         }
-        let fg = if filled {
+        let fg = if pressed {
+            palette.button_active_fg
+        } else if filled {
             best_on_accent_fg(palette.status_err)
         } else if hovered {
             palette.danger_hover_fg

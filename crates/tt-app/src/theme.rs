@@ -26,7 +26,7 @@ pub struct AccentVariants {
     pub dark1: D2D1_COLOR_F,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub is_dark: bool,
     pub is_high_contrast: bool,

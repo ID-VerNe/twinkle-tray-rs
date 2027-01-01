@@ -80,6 +80,24 @@ impl A11yWindowKind {
     }
 }
 
+/// `LPARAM` marker passed by `DeferredActivationHandler::request_initial_tree` when posting
+/// `WM_APP_A11Y_REFRESH` so initial UIA client attachment always populates the full tree even when
+/// `A11yDirtyFlags` is clean. Normal scheduled refreshes pass `LPARAM(0)`.
+pub const A11Y_REFRESH_ACTIVATION: isize = 1;
+
+/// Decides whether a `WM_APP_A11Y_REFRESH` message should rebuild the UIA tree for `kind`.
+///
+/// Consumes `dirty.take_dirty(kind)` so any pending dirty bit is cleared, and returns `true` only
+/// when `kind` was dirty OR `lparam` carries the explicit [`A11Y_REFRESH_ACTIVATION`] marker.
+pub fn should_run_a11y_refresh(
+    dirty: &mut A11yDirtyFlags,
+    kind: A11yWindowKind,
+    lparam: isize,
+) -> bool {
+    let was_dirty = dirty.take_dirty(kind);
+    was_dirty || lparam == A11Y_REFRESH_ACTIVATION
+}
+
 /// Per-window dirty flags used to coalesce high-frequency AccessKit tree updates
 /// into a single `WM_APP_A11Y_REFRESH` message per window per message-loop turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +254,10 @@ impl DeferredActivationHandler {
     pub const fn window_kind(&self) -> A11yWindowKind {
         self.window_kind
     }
+
+    pub const fn activation_lparam() -> LPARAM {
+        LPARAM(A11Y_REFRESH_ACTIVATION)
+    }
 }
 
 impl ActivationHandler for DeferredActivationHandler {
@@ -246,7 +268,7 @@ impl ActivationHandler for DeferredActivationHandler {
                     HWND(self.notify_hwnd_raw as *mut _),
                     self.refresh_msg,
                     self.window_kind.to_wparam(),
-                    LPARAM(0),
+                    Self::activation_lparam(),
                 );
             }
         }
@@ -2574,6 +2596,89 @@ mod tests {
         assert!(!flags.take_dirty(A11yWindowKind::Panel));
         assert!(flags.is_dirty(A11yWindowKind::Settings));
         assert!(flags.mark_dirty(A11yWindowKind::Panel));
+    }
+
+    #[test]
+    fn should_run_a11y_refresh_gates_on_dirty_flag_and_activation_marker() {
+        let mut flags = A11yDirtyFlags::default();
+
+        // Clean + non-activation message is skipped (prevents duplicate rebuild after immediate sync).
+        assert!(!should_run_a11y_refresh(
+            &mut flags,
+            A11yWindowKind::Panel,
+            0
+        ));
+
+        // Dirty + non-activation message runs once and clears the dirty flag.
+        assert!(flags.mark_dirty(A11yWindowKind::Panel));
+        assert!(should_run_a11y_refresh(
+            &mut flags,
+            A11yWindowKind::Panel,
+            0
+        ));
+        assert!(!flags.is_dirty(A11yWindowKind::Panel));
+        assert!(!should_run_a11y_refresh(
+            &mut flags,
+            A11yWindowKind::Panel,
+            0
+        ));
+
+        // Clean + activation marker always runs so initial WM_GETOBJECT attachment populates full tree.
+        assert_eq!(
+            DeferredActivationHandler::activation_lparam().0,
+            A11Y_REFRESH_ACTIVATION
+        );
+        assert_ne!(A11Y_REFRESH_ACTIVATION, 0);
+        assert!(should_run_a11y_refresh(
+            &mut flags,
+            A11yWindowKind::Settings,
+            DeferredActivationHandler::activation_lparam().0,
+        ));
+        assert!(!flags.is_dirty(A11yWindowKind::Settings));
+
+        // Dirty + activation marker runs and also clears the dirty bit so a queued LPARAM(0) is skipped.
+        assert!(flags.mark_dirty(A11yWindowKind::Intro));
+        assert!(should_run_a11y_refresh(
+            &mut flags,
+            A11yWindowKind::Intro,
+            A11Y_REFRESH_ACTIVATION,
+        ));
+        assert!(!flags.is_dirty(A11yWindowKind::Intro));
+        assert!(!should_run_a11y_refresh(
+            &mut flags,
+            A11yWindowKind::Intro,
+            0
+        ));
+    }
+
+    #[test]
+    fn simulated_show_hover_and_timer_burst_reduces_uia_rebuilds() {
+        let mut flags = A11yDirtyFlags::default();
+        let mut rebuilds = 0usize;
+
+        // 100 show/render actions that paint immediately and call sync_*_a11y() (taking dirty flag):
+        for _ in 0..100 {
+            let _ = flags.take_dirty(A11yWindowKind::Panel);
+            rebuilds += 1;
+            // Any stale queued LPARAM(0) refresh on the next message-loop turn is skipped.
+            if should_run_a11y_refresh(&mut flags, A11yWindowKind::Panel, 0) {
+                rebuilds += 1;
+            }
+        }
+        // 100 hover toggles (visual-only invalidation, never marks UIA dirty):
+        for _ in 0..100 {
+            if should_run_a11y_refresh(&mut flags, A11yWindowKind::Panel, 0) {
+                rebuilds += 1;
+            }
+        }
+        // 60 1 Hz memory timer ticks (visual-only invalidation, never marks UIA dirty):
+        for _ in 0..60 {
+            if should_run_a11y_refresh(&mut flags, A11yWindowKind::Settings, 0) {
+                rebuilds += 1;
+            }
+        }
+
+        assert_eq!(rebuilds, 100);
     }
 
     #[test]
