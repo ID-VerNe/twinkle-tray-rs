@@ -288,10 +288,10 @@ fn is_normalized_curve(points: &[(f64, f64)]) -> bool {
         {
             return false;
         }
-        if let Some(px) = prev_x {
-            if px.total_cmp(&x) == std::cmp::Ordering::Greater {
-                return false;
-            }
+        if let Some(px) = prev_x
+            && px.total_cmp(&x) == std::cmp::Ordering::Greater
+        {
+            return false;
         }
         prev_x = Some(x);
     }

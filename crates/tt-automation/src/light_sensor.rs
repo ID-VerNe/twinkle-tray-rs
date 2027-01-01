@@ -1,4 +1,4 @@
-//! Ambient light sensor framework, lux-to-brightness curves, hysteresis, smoothing,
+//! Ambient light sensor framework, lux-to-brightness curves, smoothing,
 //! deterministic [`FakeLightSensor`], and Windows COM [`WindowsAmbientLightSensor`].
 //!
 //! Parity targets:
@@ -9,7 +9,7 @@
 //! - `tests/light-sensor.test.cjs`
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -90,15 +90,6 @@ impl LuxCurve {
     }
 }
 
-/// Exact parity with `getBrightnessFromLux(lux, minLux = 5, maxLux = 250)`.
-pub fn get_brightness_from_lux(lux: f64, min_lux: f64, max_lux: f64) -> u8 {
-    let span = max_lux - min_lux;
-    if !span.is_finite() || span <= 0.0 || !lux.is_finite() {
-        return 0;
-    }
-    (((lux - min_lux) / span) * 100.0).clamp(0.0, 100.0).round() as u8
-}
-
 /// Evaluate ambient `lux` against bounded `[min_lux, max_lux]` and `[min_brightness, max_brightness]`
 /// using [`LuxCurve::linear`].
 ///
@@ -145,11 +136,11 @@ pub fn build_lux_preview_points(
 
     let mut pts: Vec<(f64, u8)> = Vec::with_capacity(4);
     let push_pt = |pts: &mut Vec<(f64, u8)>, x: f64, y: u8| {
-        if let Some(last) = pts.last_mut() {
-            if (last.0 - x).abs() <= f64::EPSILON {
-                last.1 = y;
-                return;
-            }
+        if let Some(last) = pts.last_mut()
+            && (last.0 - x).abs() <= f64::EPSILON
+        {
+            last.1 = y;
+            return;
         }
         pts.push((x, y));
     };
@@ -250,10 +241,10 @@ pub fn get_brightness_from_curve(
     if lux <= sorted[0].lux {
         return sorted[0].brightness.clamp(lo, hi).round() as u8;
     }
-    if let Some(last) = sorted.last() {
-        if lux >= last.lux {
-            return last.brightness.clamp(lo, hi).round() as u8;
-        }
+    if let Some(last) = sorted.last()
+        && lux >= last.lux
+    {
+        return last.brightness.clamp(lo, hi).round() as u8;
     }
 
     for pair in sorted.windows(2) {
@@ -271,158 +262,6 @@ pub fn get_brightness_from_curve(
     }
 
     lo.round() as u8
-}
-
-/// Per-monitor ambient light sensor settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MonitorSensorSettings {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_min_lux")]
-    pub min_lux: f64,
-    #[serde(default = "default_max_lux")]
-    pub max_lux: f64,
-    #[serde(default)]
-    pub min_brightness: u8,
-    #[serde(default = "default_max_brightness")]
-    pub max_brightness: u8,
-    #[serde(default)]
-    pub curve: Option<Vec<LuxCurvePoint>>,
-    /// Deadband in percent: suppress updates smaller than this threshold once a value is set.
-    #[serde(default)]
-    pub hysteresis_percent: u8,
-}
-
-fn default_min_lux() -> f64 {
-    5.0
-}
-fn default_max_lux() -> f64 {
-    250.0
-}
-fn default_max_brightness() -> u8 {
-    100
-}
-
-impl Default for MonitorSensorSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            min_lux: default_min_lux(),
-            max_lux: default_max_lux(),
-            min_brightness: 0,
-            max_brightness: 100,
-            curve: None,
-            hysteresis_percent: 0,
-        }
-    }
-}
-
-impl MonitorSensorSettings {
-    pub fn compute_brightness(&self, lux: f64) -> Option<u8> {
-        if !self.enabled {
-            return None;
-        }
-        if let Some(points) = &self.curve {
-            if points.len() >= 2 {
-                return Some(get_brightness_from_curve(
-                    lux,
-                    points,
-                    self.min_brightness,
-                    self.max_brightness,
-                ));
-            }
-        }
-        if self.max_lux - self.min_lux <= 0.0 {
-            return None;
-        }
-        let raw = get_brightness_from_lux(lux, self.min_lux, self.max_lux);
-        Some(raw.clamp(self.min_brightness.min(100), self.max_brightness.min(100)))
-    }
-}
-
-/// Top-level light sensor configuration matching `src/light-sensor/light-sensor.js`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LightSensorConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub active: SensorKind,
-    #[serde(default = "default_poll_interval")]
-    pub sensor_polling_interval_secs: u64,
-    #[serde(default = "default_fake_lux")]
-    pub fake_overridden_lux: f64,
-    #[serde(default = "default_smoothing_window")]
-    pub smoothing_window: usize,
-    #[serde(default)]
-    pub monitor_settings: BTreeMap<String, MonitorSensorSettings>,
-}
-
-fn default_poll_interval() -> u64 {
-    10
-}
-fn default_fake_lux() -> f64 {
-    50.0
-}
-fn default_smoothing_window() -> usize {
-    1
-}
-
-impl Default for LightSensorConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            active: SensorKind::Fake,
-            sensor_polling_interval_secs: default_poll_interval(),
-            fake_overridden_lux: default_fake_lux(),
-            smoothing_window: default_smoothing_window(),
-            monitor_settings: BTreeMap::new(),
-        }
-    }
-}
-
-/// Apply lux reading across monitors with per-monitor range, hysteresis, and returning-monitor
-/// detection (matching `applyMonitorBrightnessFromLux` in `light-sensor.utilts.js`).
-///
-/// `monitors` maps `monitor_key -> monitor_id`.
-/// Returns `(updates_to_apply, rebuilt_previous_levels)`.
-pub fn apply_monitor_brightness_from_lux(
-    lux: f64,
-    monitors: &BTreeMap<String, String>,
-    monitor_settings: &BTreeMap<String, MonitorSensorSettings>,
-    previous_levels: Option<&BTreeMap<String, u8>>,
-) -> (Vec<(String, u8)>, BTreeMap<String, u8>) {
-    let mut updates = Vec::new();
-    let mut levels = BTreeMap::new();
-
-    for (key, monitor_id) in monitors {
-        let Some(setting) = monitor_settings.get(key) else {
-            continue;
-        };
-        let Some(brightness) = setting.compute_brightness(lux) else {
-            continue;
-        };
-
-        let prev = previous_levels.and_then(|m| m.get(monitor_id).copied());
-        let should_write = match prev {
-            None => true,
-            Some(old) if old == brightness => false,
-            Some(old) if setting.hysteresis_percent > 0 => {
-                (old as i16 - brightness as i16).unsigned_abs() >= setting.hysteresis_percent as u16
-            }
-            Some(_) => true,
-        };
-
-        if should_write {
-            updates.push((monitor_id.clone(), brightness));
-            levels.insert(monitor_id.clone(), brightness);
-        } else if let Some(old) = prev {
-            levels.insert(monitor_id.clone(), old);
-        }
-    }
-
-    (updates, levels)
 }
 
 /// Sliding-window average / debounce smoother for raw lux readings.
@@ -476,7 +315,6 @@ pub trait LightSensorBackend {
 pub struct FakeLightSensor {
     available: bool,
     current_lux: f64,
-    sequence: VecDeque<f64>,
 }
 
 impl FakeLightSensor {
@@ -484,13 +322,7 @@ impl FakeLightSensor {
         Self {
             available: true,
             current_lux: initial_lux,
-            sequence: VecDeque::new(),
         }
-    }
-
-    /// Queue readings to return sequentially before falling back to `current_lux`.
-    pub fn push_sequence(&mut self, readings: impl IntoIterator<Item = f64>) {
-        self.sequence.extend(readings);
     }
 }
 
@@ -521,11 +353,10 @@ impl LightSensorBackend for FakeLightSensor {
         if !self.available {
             return Err(SensorError::Unavailable);
         }
-        let val = self.sequence.pop_front().unwrap_or(self.current_lux);
+        let val = self.current_lux;
         if !val.is_finite() || val < 0.0 {
             return Err(SensorError::InvalidReading(val));
         }
-        self.current_lux = val;
         Ok(val)
     }
 }
@@ -825,17 +656,20 @@ impl LightSensorWorker {
             return false;
         }
         let (lock, cv) = &*self.shared;
-        if let Ok(mut state) = lock.lock() {
-            if state.shutdown {
-                self.in_flight.store(false, Ordering::Release);
-                return false;
+        match lock.lock() {
+            Ok(mut state) => {
+                if state.shutdown {
+                    self.in_flight.store(false, Ordering::Release);
+                    return false;
+                }
+                state.pending_kind = Some(kind);
+                cv.notify_one();
+                true
             }
-            state.pending_kind = Some(kind);
-            cv.notify_one();
-            true
-        } else {
-            self.in_flight.store(false, Ordering::Release);
-            false
+            Err(_) => {
+                self.in_flight.store(false, Ordering::Release);
+                false
+            }
         }
     }
 
@@ -890,182 +724,24 @@ impl LightSensorBackend for WindowsAmbientLightSensor {
     }
 }
 
-/// High-level controller combining a sensor backend, smoother, and per-monitor state tracking.
-pub struct LightSensorController {
-    pub config: LightSensorConfig,
-    smoother: LuxSmoother,
-    last_applied_levels: Option<BTreeMap<String, u8>>,
-    current_lux: Option<f64>,
-}
-
-impl LightSensorController {
-    pub fn new(config: LightSensorConfig) -> Self {
-        let window = config.smoothing_window;
-        Self {
-            config,
-            smoother: LuxSmoother::new(window),
-            last_applied_levels: None,
-            current_lux: None,
-        }
-    }
-
-    pub fn current_lux(&self) -> Option<f64> {
-        self.current_lux
-    }
-
-    pub fn reset(&mut self) {
-        self.smoother.reset();
-        self.last_applied_levels = None;
-        self.current_lux = None;
-    }
-
-    /// Poll `backend` once and return brightness updates for monitors whose target changed.
-    pub fn poll(
-        &mut self,
-        backend: &mut dyn LightSensorBackend,
-        monitors: &BTreeMap<String, String>,
-    ) -> Result<Vec<(String, u8)>, SensorError> {
-        if !self.config.enabled {
-            return Ok(Vec::new());
-        }
-        let raw_lux = backend.read_lux()?;
-        Ok(self.apply_lux(raw_lux, monitors))
-    }
-
-    /// Feed a known lux reading through smoothing, curves, and hysteresis tracking.
-    pub fn apply_lux(
-        &mut self,
-        raw_lux: f64,
-        monitors: &BTreeMap<String, String>,
-    ) -> Vec<(String, u8)> {
-        if !self.config.enabled {
-            return Vec::new();
-        }
-        let Some(smoothed) = self.smoother.push(raw_lux) else {
-            return Vec::new();
-        };
-        self.current_lux = Some(smoothed);
-
-        let (updates, levels) = apply_monitor_brightness_from_lux(
-            smoothed,
-            monitors,
-            &self.config.monitor_settings,
-            self.last_applied_levels.as_ref(),
-        );
-        self.last_applied_levels = Some(levels);
-        updates
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn default_monitor_settings() -> BTreeMap<String, MonitorSensorSettings> {
-        let mut m = BTreeMap::new();
-        m.insert(
-            "normal".into(),
-            MonitorSensorSettings {
-                enabled: true,
-                min_lux: 5.0,
-                max_lux: 250.0,
-                ..Default::default()
-            },
-        );
-        m.insert(
-            "wide".into(),
-            MonitorSensorSettings {
-                enabled: true,
-                min_lux: 0.0,
-                max_lux: 600.0,
-                ..Default::default()
-            },
-        );
-        m
-    }
-
     #[test]
-    fn filters_repeated_brightness_values_using_each_display_lux_range() {
-        let mut monitors = BTreeMap::new();
-        monitors.insert("normal".into(), "A".into());
-        monitors.insert("wide".into(), "B".into());
-        let settings = default_monitor_settings();
-
-        let (u1, prev) = apply_monitor_brightness_from_lux(300.0, &monitors, &settings, None);
-        let (u2, prev) =
-            apply_monitor_brightness_from_lux(450.0, &monitors, &settings, Some(&prev));
-        let (u3, _) = apply_monitor_brightness_from_lux(451.0, &monitors, &settings, Some(&prev));
-
-        let mut all = Vec::new();
-        all.extend(u1);
-        all.extend(u2);
-        all.extend(u3);
-        assert_eq!(
-            all,
-            vec![("A".into(), 100), ("B".into(), 50), ("B".into(), 75)]
-        );
-    }
-
-    #[test]
-    fn applies_unchanged_reading_when_displays_become_available() {
-        let settings = default_monitor_settings();
-        let mut all = Vec::new();
-
-        let m_empty = BTreeMap::new();
-        let (u, prev) = apply_monitor_brightness_from_lux(5.0, &m_empty, &settings, None);
-        all.extend(u);
-
-        let mut m_a = BTreeMap::new();
-        m_a.insert("normal".into(), "A".into());
-        let (u, prev) = apply_monitor_brightness_from_lux(5.0, &m_a, &settings, Some(&prev));
-        all.extend(u);
-
-        let mut m_ab = BTreeMap::new();
-        m_ab.insert("normal".into(), "A".into());
-        m_ab.insert("wide".into(), "B".into());
-        let (u, prev) = apply_monitor_brightness_from_lux(5.0, &m_ab, &settings, Some(&prev));
-        all.extend(u);
-
-        let mut m_b = BTreeMap::new();
-        m_b.insert("wide".into(), "B".into());
-        let (u, prev) = apply_monitor_brightness_from_lux(5.0, &m_b, &settings, Some(&prev));
-        all.extend(u);
-
-        let (u, _) = apply_monitor_brightness_from_lux(5.0, &m_ab, &settings, Some(&prev));
-        all.extend(u);
-
-        assert_eq!(all, vec![("A".into(), 0), ("B".into(), 1), ("A".into(), 0)]);
-    }
-
-    #[test]
-    fn rechecks_configured_range_at_constant_lux() {
-        let mut settings = default_monitor_settings();
-        let mut monitors = BTreeMap::new();
-        monitors.insert("wide".into(), "B".into());
-        let mut all = Vec::new();
-
-        let (u, prev) = apply_monitor_brightness_from_lux(300.0, &monitors, &settings, None);
-        all.extend(u);
-
-        settings.get_mut("wide").unwrap().max_lux = 400.0;
-        let (u, prev) = apply_monitor_brightness_from_lux(300.0, &monitors, &settings, Some(&prev));
-        all.extend(u);
-
-        settings.get_mut("wide").unwrap().enabled = false;
-        let (u, prev) = apply_monitor_brightness_from_lux(300.0, &monitors, &settings, Some(&prev));
-        all.extend(u);
-
-        settings.get_mut("wide").unwrap().enabled = true;
-        let (u, prev) = apply_monitor_brightness_from_lux(300.0, &monitors, &settings, Some(&prev));
-        all.extend(u);
-
-        let (u, _) = apply_monitor_brightness_from_lux(300.0, &monitors, &settings, Some(&prev));
-        all.extend(u);
-
-        assert_eq!(
-            all,
-            vec![("B".into(), 50), ("B".into(), 75), ("B".into(), 75)]
-        );
+    fn lux_smoother_sliding_window_filtering_and_reset() {
+        let mut smoother = LuxSmoother::new(2);
+        assert_eq!(smoother.average(), 0.0);
+        assert_eq!(smoother.push(-5.0), None);
+        assert_eq!(smoother.push(f64::NAN), None);
+        assert_eq!(smoother.push(f64::INFINITY), None);
+        assert_eq!(smoother.push(20.0), Some(20.0));
+        assert_eq!(smoother.push(60.0), Some(40.0));
+        // Oldest sample (20.0) is evicted when window capacity (2) is exceeded.
+        assert_eq!(smoother.push(100.0), Some(80.0));
+        smoother.reset();
+        assert_eq!(smoother.average(), 0.0);
+        assert_eq!(smoother.push(10.0), Some(10.0));
     }
 
     #[test]
@@ -1090,68 +766,6 @@ mod tests {
         assert_eq!(curve.evaluate(50.0, 15, 85), 30);
         assert_eq!(curve.evaluate(300.0, 15, 85), 70);
         assert_eq!(curve.evaluate(1000.0, 15, 85), 85);
-    }
-
-    #[test]
-    fn hysteresis_deadband_suppresses_small_jitter() {
-        let mut settings = BTreeMap::new();
-        settings.insert(
-            "m1".into(),
-            MonitorSensorSettings {
-                enabled: true,
-                min_lux: 0.0,
-                max_lux: 100.0,
-                hysteresis_percent: 5,
-                ..Default::default()
-            },
-        );
-        let mut monitors = BTreeMap::new();
-        monitors.insert("m1".into(), "A".into());
-
-        let (u1, prev) = apply_monitor_brightness_from_lux(50.0, &monitors, &settings, None);
-        assert_eq!(u1, vec![("A".into(), 50)]);
-
-        // Change of +3% is within 5% deadband
-        let (u2, prev) = apply_monitor_brightness_from_lux(53.0, &monitors, &settings, Some(&prev));
-        assert!(u2.is_empty());
-
-        // Change of +5% triggers update
-        let (u3, _) = apply_monitor_brightness_from_lux(55.0, &monitors, &settings, Some(&prev));
-        assert_eq!(u3, vec![("A".into(), 55)]);
-    }
-
-    #[test]
-    fn fake_sensor_controller_and_smoothing() {
-        let mut config = LightSensorConfig {
-            enabled: true,
-            smoothing_window: 2,
-            ..Default::default()
-        };
-        config.monitor_settings.insert(
-            "primary".into(),
-            MonitorSensorSettings {
-                enabled: true,
-                min_lux: 0.0,
-                max_lux: 100.0,
-                ..Default::default()
-            },
-        );
-        let mut monitors = BTreeMap::new();
-        monitors.insert("primary".into(), "MON1".into());
-
-        let mut fake = FakeLightSensor::new(0.0);
-        fake.push_sequence([20.0, 60.0]);
-
-        let mut ctrl = LightSensorController::new(config);
-        assert_eq!(
-            ctrl.poll(&mut fake, &monitors).unwrap(),
-            vec![("MON1".into(), 20)]
-        );
-        // Smoothed average of (20, 60) = 40
-        assert_eq!(
-            ctrl.poll(&mut fake, &monitors).unwrap(),
-            vec![("MON1".into(), 40)]
-        );
     }
 
     #[test]

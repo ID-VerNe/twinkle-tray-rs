@@ -26,8 +26,8 @@ To prevent buggy GPU or monitor DDC/CI drivers from freezing or crashing the sys
   - `ping`, `apply_worker_config`, `clear_quarantine`, `enumerate` (`include_capabilities`), `refresh_all`, `shutdown`
   - Per-monitor commands: `set_brightness`, `set_contrast`, `set_volume`, `set_mute`, `set_input`, `set_power`, `set_sdr_white_level`, `set_gamma_brightness`, `set_vcp_feature`, `get_vcp_feature`
 - **`tt-monitor` → `tt-app` (`WorkerMessage`)**:
-  - `Response`: `ready`, `pong`, `monitors`, `brightness_updated`, `feature_updated`, `inputs_discovered`, `error`
-  - `Event`: `display_changed`, `monitor_updated`, `worker_warning`
+  - `Response`: `ready`, `pong`, `monitors`, `brightness_updated`, `feature_updated`, `error`
+  - `Event`: `worker_warning`
 - **`stderr` capture**: `tt-app` reads `tt-monitor`'s `stderr` on a dedicated `tt-ipc-err` thread, writing lines to the rotating log file and retaining a 64-line ring buffer for diagnostic reports.
 
 ### Coalescing & Non-Blocking Dispatch

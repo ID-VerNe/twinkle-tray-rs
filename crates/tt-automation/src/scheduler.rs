@@ -290,13 +290,12 @@ impl TimeScheduler {
             let cycle_bits = cycle.to_bits();
             let lat_bits = lat.to_bits();
             let lon_bits = lon.to_bits();
-            if let Some(cached) = self.sun_times_cache {
-                if cached.julian_cycle_bits == cycle_bits
-                    && cached.lat_bits == lat_bits
-                    && cached.lon_bits == lon_bits
-                {
-                    return cached.times;
-                }
+            if let Some(cached) = self.sun_times_cache
+                && cached.julian_cycle_bits == cycle_bits
+                && cached.lat_bits == lat_bits
+                && cached.lon_bits == lon_bits
+            {
+                return cached.times;
             }
             let times = get_times_at_surface(unix_ms, lat, lon);
             self.sun_times_cache = Some(CachedSunTimes {
@@ -461,13 +460,14 @@ impl TimeScheduler {
         if individual_displays {
             let mut out = BTreeMap::new();
             for (key, next_val) in &next.0.monitors {
-                if let Some(&cur_val) = current.0.monitors.get(key) {
-                    if cur_val >= 0 && *next_val >= 0 {
-                        let v = lerp_f64(cur_val as f64, *next_val as f64, percent)
-                            .round()
-                            .clamp(0.0, 100.0) as u8;
-                        out.insert(key.clone(), v);
-                    }
+                if let Some(&cur_val) = current.0.monitors.get(key)
+                    && cur_val >= 0
+                    && *next_val >= 0
+                {
+                    let v = lerp_f64(cur_val as f64, *next_val as f64, percent)
+                        .round()
+                        .clamp(0.0, 100.0) as u8;
+                    out.insert(key.clone(), v);
                 }
             }
             Some(LerpResult::Individual(out))
@@ -582,18 +582,18 @@ impl TimeScheduler {
 
         if options.force {
             self.last_time_event = None;
-        } else if let Some(last) = self.last_time_event {
-            if last.day != snapshot.day {
-                if found_wrapped && last.minutes == found_minutes {
-                    // Same overnight evening rule continuing past midnight; keep deduplicated.
-                    self.last_time_event = Some(LastEventRecord {
-                        day: snapshot.day,
-                        minutes: found_minutes,
-                        wrapped: true,
-                    });
-                } else {
-                    self.last_time_event = None;
-                }
+        } else if let Some(last) = self.last_time_event
+            && last.day != snapshot.day
+        {
+            if found_wrapped && last.minutes == found_minutes {
+                // Same overnight evening rule continuing past midnight; keep deduplicated.
+                self.last_time_event = Some(LastEventRecord {
+                    day: snapshot.day,
+                    minutes: found_minutes,
+                    wrapped: true,
+                });
+            } else {
+                self.last_time_event = None;
             }
         }
 

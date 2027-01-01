@@ -107,23 +107,20 @@ fn parse_key_token(lower: &str) -> Option<u32> {
         };
     }
 
-    if let Some(num_str) = lower.strip_prefix('f') {
-        if let Ok(n) = num_str.parse::<u32>() {
-            if (1..=24).contains(&n) {
-                return Some(0x70 + (n - 1)); // VK_F1..=VK_F24
-            }
-        }
+    if let Some(num_str) = lower.strip_prefix('f')
+        && let Ok(n) = num_str.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return Some(0x70 + (n - 1)); // VK_F1..=VK_F24
     }
 
     if let Some(num_str) = lower
         .strip_prefix("numpad")
         .or_else(|| lower.strip_prefix("num"))
+        && let Ok(n) = num_str.parse::<u32>()
+        && n <= 9
     {
-        if let Ok(n) = num_str.parse::<u32>() {
-            if n <= 9 {
-                return Some(0x60 + n); // VK_NUMPAD0..=VK_NUMPAD9
-            }
-        }
+        return Some(0x60 + n); // VK_NUMPAD0..=VK_NUMPAD9
     }
 
     match lower {

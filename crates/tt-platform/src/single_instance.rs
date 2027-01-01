@@ -98,7 +98,7 @@ pub unsafe fn decode_copydata(dw_data: usize, ptr: *const u8, len: usize) -> Opt
     if dw_data != COPYDATA_CLI_MAGIC || ptr.is_null() || len == 0 {
         return None;
     }
-    let bytes = slice::from_raw_parts(ptr, len);
+    let bytes = unsafe { slice::from_raw_parts(ptr, len) };
     let text = std::str::from_utf8(bytes).ok()?;
     deserialize_command(text).ok()
 }

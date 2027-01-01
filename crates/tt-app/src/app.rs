@@ -230,34 +230,36 @@ unsafe extern "system" fn taskbar_wheel_hook_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL {
-        let mode = TaskbarScrollMode::from_u8(TASKBAR_SCROLL_MODE.load(Ordering::Relaxed));
-        if mode != TaskbarScrollMode::Off {
-            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let matched = match mode {
-                TaskbarScrollMode::Off => false,
-                TaskbarScrollMode::TrayIconOnly => {
-                    TRAY_ICON_RECT_CACHE.contains_point(info.pt.x, info.pt.y)
-                }
-                TaskbarScrollMode::FullTaskbar => {
-                    TASKBAR_RECT_CACHE.contains_point(info.pt.x, info.pt.y)
-                }
-            };
-            if matched {
-                let hwnd_val = TASKBAR_WHEEL_TARGET_HWND.load(Ordering::Relaxed);
-                if hwnd_val != 0 {
-                    let delta = ((info.mouseData >> 16) as i16) as isize;
-                    let _ = PostMessageW(
-                        HWND(hwnd_val as *mut _),
-                        WM_APP_TASKBAR_WHEEL,
-                        WPARAM(delta as usize),
-                        LPARAM(0),
-                    );
+    unsafe {
+        if code >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL {
+            let mode = TaskbarScrollMode::from_u8(TASKBAR_SCROLL_MODE.load(Ordering::Relaxed));
+            if mode != TaskbarScrollMode::Off {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let matched = match mode {
+                    TaskbarScrollMode::Off => false,
+                    TaskbarScrollMode::TrayIconOnly => {
+                        TRAY_ICON_RECT_CACHE.contains_point(info.pt.x, info.pt.y)
+                    }
+                    TaskbarScrollMode::FullTaskbar => {
+                        TASKBAR_RECT_CACHE.contains_point(info.pt.x, info.pt.y)
+                    }
+                };
+                if matched {
+                    let hwnd_val = TASKBAR_WHEEL_TARGET_HWND.load(Ordering::Relaxed);
+                    if hwnd_val != 0 {
+                        let delta = ((info.mouseData >> 16) as i16) as isize;
+                        let _ = PostMessageW(
+                            HWND(hwnd_val as *mut _),
+                            WM_APP_TASKBAR_WHEEL,
+                            WPARAM(delta as usize),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
         }
+        CallNextHookEx(None, code, wparam, lparam)
     }
-    CallNextHookEx(None, code, wparam, lparam)
 }
 const WM_LBUTTONUP_MSG: u32 = 0x0202;
 const WM_RBUTTONUP_MSG: u32 = 0x0205;
@@ -589,26 +591,26 @@ fn resolve_active_monitor_index(monitors: &[MonitorInfo]) -> Option<usize> {
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_ok() {
             let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-            if let Some(name) = hmonitor_gdi_device_name(hmon) {
-                if let Some(idx) = match_monitor_by_gdi_name(monitors, &name) {
-                    return Some(idx);
-                }
+            if let Some(name) = hmonitor_gdi_device_name(hmon)
+                && let Some(idx) = match_monitor_by_gdi_name(monitors, &name)
+            {
+                return Some(idx);
             }
         }
         let fg = GetForegroundWindow();
         if !fg.0.is_null() {
             let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-            if let Some(name) = hmonitor_gdi_device_name(hmon) {
-                if let Some(idx) = match_monitor_by_gdi_name(monitors, &name) {
-                    return Some(idx);
-                }
+            if let Some(name) = hmonitor_gdi_device_name(hmon)
+                && let Some(idx) = match_monitor_by_gdi_name(monitors, &name)
+            {
+                return Some(idx);
             }
         }
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if let Some(name) = hmonitor_gdi_device_name(hmon) {
-            if let Some(idx) = match_monitor_by_gdi_name(monitors, &name) {
-                return Some(idx);
-            }
+        if let Some(name) = hmonitor_gdi_device_name(hmon)
+            && let Some(idx) = match_monitor_by_gdi_name(monitors, &name)
+        {
+            return Some(idx);
         }
     }
     monitors.iter().position(|m| !m.disabled)
@@ -667,10 +669,10 @@ fn should_apply_sensor_target(
         overrides.remove(monitor_id);
     }
 
-    if let Some(&prev) = last_applied.get(monitor_id) {
-        if prev.abs_diff(target) < SENSOR_HYSTERESIS_PERCENT {
-            return false;
-        }
+    if let Some(&prev) = last_applied.get(monitor_id)
+        && prev.abs_diff(target) < SENSOR_HYSTERESIS_PERCENT
+    {
+        return false;
     }
     true
 }
@@ -1040,17 +1042,18 @@ impl AppState {
     }
 
     fn sync_idle_controller_config(&mut self) -> Vec<DeferredAction> {
-        if !self.settings.idle_detection_enabled && self.idle_controller.is_dimmed() {
-            if let IdleDimmingAction::Restore(saved) = self.idle_controller.poll(
+        if !self.settings.idle_detection_enabled
+            && self.idle_controller.is_dimmed()
+            && let IdleDimmingAction::Restore(saved) = self.idle_controller.poll(
                 0,
                 false,
                 self.settings.idle_timeout_minutes,
                 false,
                 &[],
                 self.settings.idle_brightness,
-            ) {
-                return self.restore_idle_brightness_snapshot(&saved);
-            }
+            )
+        {
+            return self.restore_idle_brightness_snapshot(&saved);
         }
         Vec::new()
     }
@@ -1058,11 +1061,11 @@ impl AppState {
     fn restore_idle_brightness_snapshot(&mut self, saved: &[(String, u8)]) -> Vec<DeferredAction> {
         let mut changed = false;
         for (id, level) in saved {
-            if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
-                if !self.monitors[idx].disabled && self.dispatch_brightness_route(idx, *level, true)
-                {
-                    changed = true;
-                }
+            if let Some(idx) = self.monitors.iter().position(|m| &m.id == id)
+                && !self.monitors[idx].disabled
+                && self.dispatch_brightness_route(idx, *level, true)
+            {
+                changed = true;
             }
         }
         if changed {
@@ -1384,13 +1387,13 @@ impl AppState {
     }
 
     fn refresh_or_reconnect(&self, full: bool) {
-        if let Some(ipc) = self.ipc.as_ref() {
-            if !ipc.restart_if_disconnected() {
-                if full {
-                    ipc.refresh_all();
-                } else {
-                    ipc.refresh();
-                }
+        if let Some(ipc) = self.ipc.as_ref()
+            && !ipc.restart_if_disconnected()
+        {
+            if full {
+                ipc.refresh_all();
+            } else {
+                ipc.refresh();
             }
         }
     }
@@ -1455,10 +1458,8 @@ impl AppState {
                     m.brightness = pct;
                     m.sdr_white_level_nits = Some(tt_core::percent_to_sdr_nits(pct));
                 }
-                if send_ipc {
-                    if let Some(ipc) = self.ipc.as_ref() {
-                        ipc.set_sdr_white_level(id, pct);
-                    }
+                if send_ipc && let Some(ipc) = self.ipc.as_ref() {
+                    ipc.set_sdr_white_level(id, pct);
                 }
                 true
             }
@@ -1467,10 +1468,8 @@ impl AppState {
                     m.brightness = pct;
                     m.gamma_brightness = Some(pct);
                 }
-                if send_ipc {
-                    if let Some(ipc) = self.ipc.as_ref() {
-                        ipc.set_gamma_brightness(id, pct);
-                    }
+                if send_ipc && let Some(ipc) = self.ipc.as_ref() {
+                    ipc.set_gamma_brightness(id, pct);
                 }
                 true
             }
@@ -1481,12 +1480,10 @@ impl AppState {
                 }
                 self.last_brightness_target
                     .insert(id.clone(), (Instant::now(), hw));
-                if send_ipc {
-                    if let Some(ipc) = self.ipc.as_ref() {
-                        ipc.set_brightness(id.clone(), hw);
-                        if let Some(g) = gamma {
-                            ipc.set_gamma_brightness(id, g);
-                        }
+                if send_ipc && let Some(ipc) = self.ipc.as_ref() {
+                    ipc.set_brightness(id.clone(), hw);
+                    if let Some(g) = gamma {
+                        ipc.set_gamma_brightness(id, g);
                     }
                 }
                 true
@@ -1583,10 +1580,9 @@ impl AppState {
             index,
             previous_accelerator,
         } = cap
+            && let Some(hk) = self.settings.hotkeys.get_mut(index)
         {
-            if let Some(hk) = self.settings.hotkeys.get_mut(index) {
-                hk.accelerator = previous_accelerator;
-            }
+            hk.accelerator = previous_accelerator;
         }
         self.settings_layout_cache.invalidate();
         true
@@ -2158,15 +2154,13 @@ impl AppState {
                             quarantined_monitor_ids: Vec::new(),
                         });
                         need_resize = true;
-                    } else if s == WorkerStatus::Live {
-                        if let Some(ref b) = self.panel_banner {
-                            if b.quarantined_monitor_ids.is_empty()
-                                && b.severity == BannerSeverity::Error
-                            {
-                                self.panel_banner = None;
-                                need_resize = true;
-                            }
-                        }
+                    } else if s == WorkerStatus::Live
+                        && let Some(ref b) = self.panel_banner
+                        && b.quarantined_monitor_ids.is_empty()
+                        && b.severity == BannerSeverity::Error
+                    {
+                        self.panel_banner = None;
+                        need_resize = true;
                     }
                     need_panel_repaint = true;
                 }
@@ -2291,22 +2285,6 @@ impl AppState {
                         }
                     }
                 }
-                IpcMessage::InputsDiscovered {
-                    id,
-                    inputs,
-                    current,
-                } => {
-                    if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
-                        m.supports_input = !inputs.is_empty();
-                        m.inputs = inputs;
-                        if current.is_some() {
-                            m.current_input = current;
-                        }
-                        self.panel_layout_cache.invalidate();
-                        need_panel_repaint = true;
-                        need_resize = true;
-                    }
-                }
                 IpcMessage::Error {
                     code,
                     message,
@@ -2371,15 +2349,15 @@ impl AppState {
                 self.startup_schedule_checked = true;
                 actions.extend(self.run_startup_schedule_check());
             }
-            if let Some(since) = self.pending_wake_catchup.take() {
-                if since.elapsed() <= WAKE_CATCHUP_TIMEOUT {
-                    actions.extend(self.run_wake_catchup_check());
-                }
+            if let Some(since) = self.pending_wake_catchup.take()
+                && since.elapsed() <= WAKE_CATCHUP_TIMEOUT
+            {
+                actions.extend(self.run_wake_catchup_check());
             }
-            if let Some(cli) = self.pending_cli.take() {
-                if let Ok(cli_acts) = self.apply_cli_command(&cli) {
-                    actions.extend(cli_acts);
-                }
+            if let Some(cli) = self.pending_cli.take()
+                && let Ok(cli_acts) = self.apply_cli_command(&cli)
+            {
+                actions.extend(cli_acts);
             }
         }
         if need_resize {
@@ -2441,10 +2419,10 @@ impl AppState {
             return Err("No matching monitor found.".to_string());
         }
 
-        if let Some(vcp) = cli.vcp {
-            if !is_vcp_code_allowed(vcp.code, self.settings.allow_arbitrary_vcp) {
-                return Err(format!("vcp code 0x{:02X} is not allowed", vcp.code));
-            }
+        if let Some(vcp) = cli.vcp
+            && !is_vcp_code_allowed(vcp.code, self.settings.allow_arbitrary_vcp)
+        {
+            return Err(format!("vcp code 0x{:02X} is not allowed", vcp.code));
         }
 
         let mut panel_dirty = false;
@@ -2615,11 +2593,11 @@ impl AppState {
         let should_send = self.take_ipc_send_slot(force_send);
         let mut cancelled_ids: Vec<String> = Vec::with_capacity(updates.len());
         for (id, val) in &updates {
-            if let Some(idx) = self.monitors.iter().position(|m| &m.id == id) {
-                if self.dispatch_brightness_route(idx, *val, should_send) {
-                    self.record_manual_brightness_override(id);
-                    cancelled_ids.push(id.clone());
-                }
+            if let Some(idx) = self.monitors.iter().position(|m| &m.id == id)
+                && self.dispatch_brightness_route(idx, *val, should_send)
+            {
+                self.record_manual_brightness_override(id);
+                cancelled_ids.push(id.clone());
             }
         }
         if self.cancel_transitions_for(&cancelled_ids) && self.active_transitions.is_empty() {
@@ -2659,13 +2637,13 @@ impl AppState {
         self.last_feature_target
             .insert((id.clone(), vcp_code), (Instant::now(), clamped));
 
-        if self.take_ipc_send_slot(force_send) {
-            if let Some(ipc) = self.ipc.as_ref() {
-                match vcp_code {
-                    0x12 => ipc.set_contrast(id, clamped),
-                    0x62 => ipc.set_volume(id, clamped),
-                    _ => {}
-                }
+        if self.take_ipc_send_slot(force_send)
+            && let Some(ipc) = self.ipc.as_ref()
+        {
+            match vcp_code {
+                0x12 => ipc.set_contrast(id, clamped),
+                0x62 => ipc.set_volume(id, clamped),
+                _ => {}
             }
         }
         self.render_panel();
@@ -2683,10 +2661,10 @@ impl AppState {
         m.sdr_white_level_nits = Some(nits);
         let id = m.id.clone();
 
-        if self.take_ipc_send_slot(force_send) {
-            if let Some(ipc) = self.ipc.as_ref() {
-                ipc.set_sdr_white_level(id, clamped);
-            }
+        if self.take_ipc_send_slot(force_send)
+            && let Some(ipc) = self.ipc.as_ref()
+        {
+            ipc.set_sdr_white_level(id, clamped);
         }
         self.render_panel();
     }
@@ -2981,10 +2959,8 @@ impl AppState {
                     self.clamp_panel_focus_state();
                     acts.push(DeferredAction::ResizePanelIfVisible);
                 }
-                if need_caps {
-                    if let Some(ipc) = self.ipc.as_ref() {
-                        ipc.probe_capabilities();
-                    }
+                if need_caps && let Some(ipc) = self.ipc.as_ref() {
+                    ipc.probe_capabilities();
                 }
             }
             PanelHit::FooterPowerButton => {
@@ -3916,10 +3892,10 @@ impl AppState {
     }
 
     fn resolve_action_target_for_monitor(action: &ScheduledAction, m: &MonitorInfo) -> Option<u8> {
-        if let Some(LerpResult::Individual(map)) = action.lerp.as_ref() {
-            if let Some(&v) = map.get(&m.key).or_else(|| map.get(&m.id)) {
-                return Some(v.min(100));
-            }
+        if let Some(LerpResult::Individual(map)) = action.lerp.as_ref()
+            && let Some(&v) = map.get(&m.key).or_else(|| map.get(&m.id))
+        {
+            return Some(v.min(100));
         }
         if let Some(&v) = action
             .event
@@ -4321,10 +4297,9 @@ impl AppState {
                         });
                         if let Some(target) =
                             arbitrate_automation_target(mode, Some(s_target), sched_cap)
+                            && self.apply_sensor_target_to_monitor(idx, target, now)
                         {
-                            if self.apply_sensor_target_to_monitor(idx, target, now) {
-                                changed = true;
-                            }
+                            changed = true;
                         }
                     }
                     if changed {
@@ -4437,29 +4412,28 @@ impl AppState {
                     | UpdateStatus::ReadyToInstall { .. }
                     | UpdateStatus::Error(_)
             );
-            if let UpdateStatus::ReadyToInstall { ref path, .. } = st {
-                if let Ok(exe) = std::env::current_exe() {
-                    if let Some(dir) = exe.parent() {
-                        let exe_name = exe
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("twinkle-tray-rs.exe");
-                        let pid = std::process::id();
-                        if let Ok(script) = write_apply_script(path, dir, exe_name, pid) {
-                            let _ = std::process::Command::new("powershell.exe")
-                                .args([
-                                    "-NoProfile",
-                                    "-ExecutionPolicy",
-                                    "Bypass",
-                                    "-WindowStyle",
-                                    "Hidden",
-                                    "-File",
-                                    &script.to_string_lossy(),
-                                ])
-                                .spawn();
-                            quit = true;
-                        }
-                    }
+            if let UpdateStatus::ReadyToInstall { ref path, .. } = st
+                && let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let exe_name = exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("twinkle-tray-rs.exe");
+                let pid = std::process::id();
+                if let Ok(script) = write_apply_script(path, dir, exe_name, pid) {
+                    let _ = std::process::Command::new("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-File",
+                            &script.to_string_lossy(),
+                        ])
+                        .spawn();
+                    quit = true;
                 }
             }
             self.update_status = st;
@@ -5413,14 +5387,14 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     .ok()
                     .and_then(|s| s.compute_overlay_rect());
                 let Some((hwnd, x, y, w, h, timeout)) = params else {
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        if unsafe { IsWindowVisible(s.overlay_hwnd).as_bool() } {
-                            unsafe {
-                                let _ = KillTimer(s.overlay_hwnd, TIMER_OVERLAY_HIDE);
-                                let _ = ShowWindow(s.overlay_hwnd, SW_HIDE);
-                            }
-                            s.overlay_rt.clear();
+                    if let Ok(mut s) = state.try_borrow_mut()
+                        && unsafe { IsWindowVisible(s.overlay_hwnd).as_bool() }
+                    {
+                        unsafe {
+                            let _ = KillTimer(s.overlay_hwnd, TIMER_OVERLAY_HIDE);
+                            let _ = ShowWindow(s.overlay_hwnd, SW_HIDE);
                         }
+                        s.overlay_rt.clear();
                     }
                     continue;
                 };
@@ -5635,10 +5609,10 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 }
             }
             DeferredAction::ShowTrayMenu { panel_visible } => {
-                if let Ok(s) = state.try_borrow() {
-                    if let Some(tray) = s.tray.as_ref() {
-                        tray.show_context_menu(panel_visible, &s.tray_labels);
-                    }
+                if let Ok(s) = state.try_borrow()
+                    && let Some(tray) = s.tray.as_ref()
+                {
+                    tray.show_context_menu(panel_visible, &s.tray_labels);
                 }
             }
             DeferredAction::SyncAutomationTimer => {
@@ -5719,14 +5693,14 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     }
                     (s.panel_hwnd, desired, changed)
                 });
-                if let Some((hwnd, desired, changed)) = params {
-                    if changed {
-                        unsafe {
-                            if let Some(ms) = desired {
-                                let _ = SetTimer(hwnd, TIMER_TRANSITION, ms as u32, None);
-                            } else {
-                                let _ = KillTimer(hwnd, TIMER_TRANSITION);
-                            }
+                if let Some((hwnd, desired, changed)) = params
+                    && changed
+                {
+                    unsafe {
+                        if let Some(ms) = desired {
+                            let _ = SetTimer(hwnd, TIMER_TRANSITION, ms as u32, None);
+                        } else {
+                            let _ = KillTimer(hwnd, TIMER_TRANSITION);
                         }
                     }
                 }
@@ -5772,20 +5746,19 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 };
                 if let Some(result) =
                     prompt_rename_dialog(owner, &current, &strings, is_rtl, text_scale)
+                    && let Ok(mut s) = state.try_borrow_mut()
                 {
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        match result {
-                            RenameResult::Set(name) => {
-                                s.settings.custom_names.insert(key, name);
-                            }
-                            RenameResult::Reset => {
-                                s.settings.custom_names.remove(&key);
-                            }
+                    match result {
+                        RenameResult::Set(name) => {
+                            s.settings.custom_names.insert(key, name);
                         }
-                        s.save_settings();
-                        s.render_settings();
-                        s.render_panel();
+                        RenameResult::Reset => {
+                            s.settings.custom_names.remove(&key);
+                        }
                     }
+                    s.save_settings();
+                    s.render_settings();
+                    s.render_panel();
                 }
             }
             DeferredAction::PromptSolarCoords => {
@@ -5832,14 +5805,13 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     &cancel_lbl,
                     is_rtl,
                     text_scale,
-                ) {
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        s.settings.suncalc_lat = new_lat;
-                        s.settings.suncalc_lon = new_lon;
-                        s.sync_scheduler_config();
-                        s.save_settings();
-                        s.render_settings();
-                    }
+                ) && let Ok(mut s) = state.try_borrow_mut()
+                {
+                    s.settings.suncalc_lat = new_lat;
+                    s.settings.suncalc_lon = new_lon;
+                    s.sync_scheduler_config();
+                    s.save_settings();
+                    s.render_settings();
                 }
             }
             DeferredAction::PromptTimeRuleTime { index } => {
@@ -5871,15 +5843,13 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     &cancel_lbl,
                     is_rtl,
                     text_scale,
-                ) {
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        if let Some(rule) = s.settings.adjustment_times.get_mut(index) {
-                            rule.time = new_time;
-                            s.sync_scheduler_config();
-                            s.save_settings();
-                            s.render_settings();
-                        }
-                    }
+                ) && let Ok(mut s) = state.try_borrow_mut()
+                    && let Some(rule) = s.settings.adjustment_times.get_mut(index)
+                {
+                    rule.time = new_time;
+                    s.sync_scheduler_config();
+                    s.save_settings();
+                    s.render_settings();
                 }
             }
             DeferredAction::PromptHotkeyVcp { index } => {
@@ -5926,13 +5896,13 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     text_scale,
                 ) {
                     let mut rereg = false;
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        if let Some(hk) = s.settings.hotkeys.get_mut(index) {
-                            hk.vcp_code = Some(new_code);
-                            hk.vcp_value = Some(new_val);
-                            s.save_settings();
-                            rereg = true;
-                        }
+                    if let Ok(mut s) = state.try_borrow_mut()
+                        && let Some(hk) = s.settings.hotkeys.get_mut(index)
+                    {
+                        hk.vcp_code = Some(new_code);
+                        hk.vcp_value = Some(new_val);
+                        s.save_settings();
+                        rereg = true;
                     }
                     if rereg {
                         execute_actions(
@@ -6322,16 +6292,16 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 s.pipe_server = Some(srv);
                 s.pipe_rx = Some(rx);
             }
-            if opts.udp_mode || s.settings.udp_enabled {
-                if let Ok((udp, rx)) = UdpCommandServer::start_default_with_token(
+            if (opts.udp_mode || s.settings.udp_enabled)
+                && let Ok((udp, rx)) = UdpCommandServer::start_default_with_token(
                     s.settings.udp_port,
                     panel_hwnd.0 as isize,
                     WM_APP_UDP,
                     s.settings.udp_auth_token.clone(),
-                ) {
-                    s.udp_server = Some(udp);
-                    s.udp_rx = Some(rx);
-                }
+                )
+            {
+                s.udp_server = Some(udp);
+                s.udp_rx = Some(rx);
             }
             s._power_guard = PowerNotificationGuard::register(panel_hwnd).ok();
             s._session_guard = SessionNotificationGuard::register(panel_hwnd).ok();
@@ -6410,23 +6380,25 @@ unsafe fn register_class(
     name: PCWSTR,
     wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
 ) -> windows::core::Result<()> {
-    let app_icon =
-        LoadIconW(hinstance, PCWSTR(std::ptr::without_provenance::<u16>(1))).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(wnd_proc),
-        hInstance: hinstance,
-        hIcon: app_icon,
-        hIconSm: app_icon,
-        hCursor: LoadCursorW(None, IDC_ARROW)?,
-        lpszClassName: name,
-        ..Default::default()
-    };
-    if RegisterClassExW(&wc) == 0 {
-        return Err(windows::core::Error::from_win32());
+    unsafe {
+        let app_icon = LoadIconW(hinstance, PCWSTR(std::ptr::without_provenance::<u16>(1)))
+            .unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            hIcon: app_icon,
+            hIconSm: app_icon,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: name,
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return Err(windows::core::Error::from_win32());
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -6438,30 +6410,34 @@ enum DesktopWindow {
 }
 
 unsafe fn arm_mouse_leave_tracking(hwnd: HWND, tracking: &mut bool) {
-    if !*tracking {
-        let mut tme = TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: hwnd,
-            dwHoverTime: 0,
-        };
-        let _ = TrackMouseEvent(&mut tme);
-        *tracking = true;
+    unsafe {
+        if !*tracking {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            *tracking = true;
+        }
     }
 }
 
 unsafe fn apply_dpi_suggested_rect(hwnd: HWND, lparam: LPARAM) {
-    if lparam.0 != 0 {
-        let suggested = &*(lparam.0 as *const RECT);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            suggested.left,
-            suggested.top,
-            suggested.right - suggested.left,
-            suggested.bottom - suggested.top,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+    unsafe {
+        if lparam.0 != 0 {
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -6473,260 +6449,267 @@ unsafe fn dispatch_app_wnd_proc(
     lparam: LPARAM,
     handle_msg: impl FnOnce(HWND, u32, WPARAM, LPARAM, &RefCell<AppState>) -> LRESULT,
 ) -> LRESULT {
-    if msg == WM_CREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return LRESULT(0);
-    }
-
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState>;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let state = &*ptr;
-
-    match msg {
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let _ = BeginPaint(hwnd, &mut ps);
-            if let Ok(mut s) = state.try_borrow_mut() {
-                match window {
-                    DesktopWindow::Panel => s.paint_panel(),
-                    DesktopWindow::Overlay => s.paint_overlay(),
-                    DesktopWindow::Settings => s.paint_settings(),
-                    DesktopWindow::Intro => s.paint_intro(),
-                }
-            }
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
+    unsafe {
+        if msg == WM_CREATE {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return LRESULT(0);
         }
-        WM_SIZE => {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                match window {
-                    DesktopWindow::Panel => {
-                        resize_rt(&mut s.panel_rt, hwnd);
-                        s.schedule_a11y_sync(A11yWindowKind::Panel);
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let state = &*ptr;
+
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    match window {
+                        DesktopWindow::Panel => s.paint_panel(),
+                        DesktopWindow::Overlay => s.paint_overlay(),
+                        DesktopWindow::Settings => s.paint_settings(),
+                        DesktopWindow::Intro => s.paint_intro(),
                     }
-                    DesktopWindow::Overlay => {
-                        resize_rt(&mut s.overlay_rt, hwnd);
-                        s.schedule_a11y_sync(A11yWindowKind::Overlay);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    match window {
+                        DesktopWindow::Panel => {
+                            resize_rt(&mut s.panel_rt, hwnd);
+                            s.schedule_a11y_sync(A11yWindowKind::Panel);
+                        }
+                        DesktopWindow::Overlay => {
+                            resize_rt(&mut s.overlay_rt, hwnd);
+                            s.schedule_a11y_sync(A11yWindowKind::Overlay);
+                        }
+                        DesktopWindow::Settings => {
+                            resize_rt(&mut s.settings_rt, hwnd);
+                            s.settings_layout_cache.invalidate();
+                            s.render_settings();
+                        }
+                        DesktopWindow::Intro => {
+                            resize_rt(&mut s.intro_rt, hwnd);
+                            s.render_intro();
+                        }
                     }
-                    DesktopWindow::Settings => {
-                        resize_rt(&mut s.settings_rt, hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => match window {
+                DesktopWindow::Panel => {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.panel_rt.clear();
+                    }
+                    execute_actions(state, vec![DeferredAction::ResizePanelIfVisible]);
+                    LRESULT(0)
+                }
+                DesktopWindow::Settings => {
+                    apply_dpi_suggested_rect(hwnd, lparam);
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.settings_rt.clear();
                         s.settings_layout_cache.invalidate();
                         s.render_settings();
                     }
-                    DesktopWindow::Intro => {
-                        resize_rt(&mut s.intro_rt, hwnd);
+                    LRESULT(0)
+                }
+                DesktopWindow::Intro => {
+                    apply_dpi_suggested_rect(hwnd, lparam);
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.intro_rt.clear();
                         s.render_intro();
                     }
+                    LRESULT(0)
                 }
-            }
-            LRESULT(0)
-        }
-        WM_DPICHANGED => match window {
-            DesktopWindow::Panel => {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.panel_rt.clear();
-                }
-                execute_actions(state, vec![DeferredAction::ResizePanelIfVisible]);
-                LRESULT(0)
-            }
-            DesktopWindow::Settings => {
-                apply_dpi_suggested_rect(hwnd, lparam);
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.settings_rt.clear();
-                    s.settings_layout_cache.invalidate();
-                    s.render_settings();
-                }
-                LRESULT(0)
-            }
-            DesktopWindow::Intro => {
-                apply_dpi_suggested_rect(hwnd, lparam);
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.intro_rt.clear();
-                    s.render_intro();
-                }
-                LRESULT(0)
-            }
-            DesktopWindow::Overlay => handle_msg(hwnd, msg, wparam, lparam, state),
-        },
-        WM_GETOBJECT => {
-            let result = state.try_borrow_mut().ok().and_then(|mut s| {
-                let lang = bcp47_language_tag(s.catalog.code());
-                let notify = s.panel_hwnd.0 as isize;
-                let (root_id, title, kind, adapter) = match window {
-                    DesktopWindow::Panel => (
-                        PANEL_ROOT_ID,
-                        s.panel_strings.title.to_string(),
-                        A11yWindowKind::Panel,
-                        s.a11y_panel.as_mut()?,
-                    ),
-                    DesktopWindow::Overlay => (
-                        OVERLAY_ROOT_ID,
-                        s.panel_strings.overlay_title.to_string(),
-                        A11yWindowKind::Overlay,
-                        s.a11y_overlay.as_mut()?,
-                    ),
-                    DesktopWindow::Settings => (
-                        SETTINGS_ROOT_ID,
-                        format!(
-                            "{} — {}",
-                            s.panel_strings.title, s.panel_strings.settings_tooltip
+                DesktopWindow::Overlay => handle_msg(hwnd, msg, wparam, lparam, state),
+            },
+            WM_GETOBJECT => {
+                let result = state.try_borrow_mut().ok().and_then(|mut s| {
+                    let lang = bcp47_language_tag(s.catalog.code());
+                    let notify = s.panel_hwnd.0 as isize;
+                    let (root_id, title, kind, adapter) = match window {
+                        DesktopWindow::Panel => (
+                            PANEL_ROOT_ID,
+                            s.panel_strings.title.to_string(),
+                            A11yWindowKind::Panel,
+                            s.a11y_panel.as_mut()?,
                         ),
-                        A11yWindowKind::Settings,
-                        s.a11y_settings.as_mut()?,
-                    ),
-                    DesktopWindow::Intro => (
-                        INTRO_ROOT_ID,
-                        s.panel_strings.intro_title.to_string(),
-                        A11yWindowKind::Intro,
-                        s.a11y_intro.as_mut()?,
-                    ),
-                };
-                let mut handler = DeferredActivationHandler::new(
-                    root_id,
-                    title,
-                    lang,
-                    notify,
-                    WM_APP_A11Y_REFRESH,
-                    kind,
-                );
-                adapter.handle_wm_getobject(wparam, lparam, &mut handler)
-            });
-            if let Some(r) = result {
-                return r.into();
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_SETFOCUS => match window {
-            DesktopWindow::Overlay => DefWindowProcW(hwnd, msg, wparam, lparam),
-            DesktopWindow::Panel | DesktopWindow::Settings | DesktopWindow::Intro => {
-                let a11y_ev = state.try_borrow_mut().ok().and_then(|mut s| {
-                    let adapter = match window {
-                        DesktopWindow::Panel => s.a11y_panel.as_mut()?,
-                        DesktopWindow::Settings => s.a11y_settings.as_mut()?,
-                        DesktopWindow::Intro => s.a11y_intro.as_mut()?,
-                        DesktopWindow::Overlay => return None,
+                        DesktopWindow::Overlay => (
+                            OVERLAY_ROOT_ID,
+                            s.panel_strings.overlay_title.to_string(),
+                            A11yWindowKind::Overlay,
+                            s.a11y_overlay.as_mut()?,
+                        ),
+                        DesktopWindow::Settings => (
+                            SETTINGS_ROOT_ID,
+                            format!(
+                                "{} — {}",
+                                s.panel_strings.title, s.panel_strings.settings_tooltip
+                            ),
+                            A11yWindowKind::Settings,
+                            s.a11y_settings.as_mut()?,
+                        ),
+                        DesktopWindow::Intro => (
+                            INTRO_ROOT_ID,
+                            s.panel_strings.intro_title.to_string(),
+                            A11yWindowKind::Intro,
+                            s.a11y_intro.as_mut()?,
+                        ),
                     };
-                    adapter.update_window_focus_state(true)
+                    let mut handler = DeferredActivationHandler::new(
+                        root_id,
+                        title,
+                        lang,
+                        notify,
+                        WM_APP_A11Y_REFRESH,
+                        kind,
+                    );
+                    adapter.handle_wm_getobject(wparam, lparam, &mut handler)
                 });
-                if let Some(ev) = a11y_ev {
-                    ev.raise();
+                if let Some(r) = result {
+                    return r.into();
                 }
-                LRESULT(0)
-            }
-        },
-        WM_KILLFOCUS => match window {
-            DesktopWindow::Overlay => DefWindowProcW(hwnd, msg, wparam, lparam),
-            DesktopWindow::Settings => {
-                let (acts, a11y_ev) = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| {
-                        let acts = if s.cancel_hotkey_capture() {
-                            vec![
-                                DeferredAction::ReregisterHotkeys,
-                                DeferredAction::RenderSettings,
-                            ]
-                        } else {
-                            Vec::new()
-                        };
-                        let ev = s
-                            .a11y_settings
-                            .as_mut()
-                            .and_then(|a| a.update_window_focus_state(false));
-                        (acts, ev)
-                    })
-                    .unwrap_or_default();
-                if let Some(ev) = a11y_ev {
-                    ev.raise();
-                }
-                execute_actions(state, acts);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            DesktopWindow::Panel | DesktopWindow::Intro => {
-                let a11y_ev = state.try_borrow_mut().ok().and_then(|mut s| {
-                    let adapter = match window {
-                        DesktopWindow::Panel => s.a11y_panel.as_mut()?,
-                        DesktopWindow::Intro => s.a11y_intro.as_mut()?,
-                        DesktopWindow::Overlay | DesktopWindow::Settings => return None,
-                    };
-                    adapter.update_window_focus_state(false)
-                });
-                if let Some(ev) = a11y_ev {
-                    ev.raise();
-                }
-                LRESULT(0)
-            }
-        },
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => match window {
-            DesktopWindow::Overlay => DefWindowProcW(hwnd, msg, wparam, lparam),
-            DesktopWindow::Panel | DesktopWindow::Settings | DesktopWindow::Intro => {
-                if matches!(window, DesktopWindow::Panel) {
-                    TASKBAR_RECT_CACHE.refresh();
-                }
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| {
-                        if matches!(window, DesktopWindow::Panel) {
-                            s.refresh_tray_icon_rect();
-                        }
-                        s.reload_system_metrics_and_theme()
-                    })
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-        },
-        WM_SETCURSOR => {
-            if !matches!(window, DesktopWindow::Overlay) && (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                let cursor_kind = state.try_borrow().ok().and_then(|s| match window {
-                    DesktopWindow::Panel => {
-                        matches!(s.panel_hover, PanelHit::TroubleshootingLink).then_some(IDC_HAND)
+            WM_SETFOCUS => match window {
+                DesktopWindow::Overlay => DefWindowProcW(hwnd, msg, wparam, lparam),
+                DesktopWindow::Panel | DesktopWindow::Settings | DesktopWindow::Intro => {
+                    let a11y_ev = state.try_borrow_mut().ok().and_then(|mut s| {
+                        let adapter = match window {
+                            DesktopWindow::Panel => s.a11y_panel.as_mut()?,
+                            DesktopWindow::Settings => s.a11y_settings.as_mut()?,
+                            DesktopWindow::Intro => s.a11y_intro.as_mut()?,
+                            DesktopWindow::Overlay => return None,
+                        };
+                        adapter.update_window_focus_state(true)
+                    });
+                    if let Some(ev) = a11y_ev {
+                        ev.raise();
                     }
-                    DesktopWindow::Settings => {
-                        if s.monitor_drag_source.is_some()
-                            || matches!(s.settings_hover, SettingsHit::MonitorDragHandle(_))
-                        {
-                            Some(IDC_SIZEALL)
-                        } else if matches!(
-                            s.settings_hover,
-                            SettingsHit::AboutGitHubLink
-                                | SettingsHit::AboutTroubleshootingLink
-                                | SettingsHit::MonitorsTroubleshootingLink
-                        ) {
-                            Some(IDC_HAND)
-                        } else {
-                            None
-                        }
+                    LRESULT(0)
+                }
+            },
+            WM_KILLFOCUS => match window {
+                DesktopWindow::Overlay => DefWindowProcW(hwnd, msg, wparam, lparam),
+                DesktopWindow::Settings => {
+                    let (acts, a11y_ev) = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            let acts = if s.cancel_hotkey_capture() {
+                                vec![
+                                    DeferredAction::ReregisterHotkeys,
+                                    DeferredAction::RenderSettings,
+                                ]
+                            } else {
+                                Vec::new()
+                            };
+                            let ev = s
+                                .a11y_settings
+                                .as_mut()
+                                .and_then(|a| a.update_window_focus_state(false));
+                            (acts, ev)
+                        })
+                        .unwrap_or_default();
+                    if let Some(ev) = a11y_ev {
+                        ev.raise();
                     }
-                    DesktopWindow::Intro => (s.intro_hover != IntroHit::None).then_some(IDC_HAND),
-                    DesktopWindow::Overlay => None,
-                });
-                if let Some(cursor_id) = cursor_kind {
-                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                    execute_actions(state, acts);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                DesktopWindow::Panel | DesktopWindow::Intro => {
+                    let a11y_ev = state.try_borrow_mut().ok().and_then(|mut s| {
+                        let adapter = match window {
+                            DesktopWindow::Panel => s.a11y_panel.as_mut()?,
+                            DesktopWindow::Intro => s.a11y_intro.as_mut()?,
+                            DesktopWindow::Overlay | DesktopWindow::Settings => return None,
+                        };
+                        adapter.update_window_focus_state(false)
+                    });
+                    if let Some(ev) = a11y_ev {
+                        ev.raise();
+                    }
+                    LRESULT(0)
+                }
+            },
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => match window {
+                DesktopWindow::Overlay => DefWindowProcW(hwnd, msg, wparam, lparam),
+                DesktopWindow::Panel | DesktopWindow::Settings | DesktopWindow::Intro => {
+                    if matches!(window, DesktopWindow::Panel) {
+                        TASKBAR_RECT_CACHE.refresh();
+                    }
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            if matches!(window, DesktopWindow::Panel) {
+                                s.refresh_tray_icon_rect();
+                            }
+                            s.reload_system_metrics_and_theme()
+                        })
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    LRESULT(0)
+                }
+            },
+            WM_SETCURSOR => {
+                if !matches!(window, DesktopWindow::Overlay)
+                    && (lparam.0 & 0xFFFF) as u32 == HTCLIENT
+                {
+                    let cursor_kind = state.try_borrow().ok().and_then(|s| match window {
+                        DesktopWindow::Panel => {
+                            matches!(s.panel_hover, PanelHit::TroubleshootingLink)
+                                .then_some(IDC_HAND)
+                        }
+                        DesktopWindow::Settings => {
+                            if s.monitor_drag_source.is_some()
+                                || matches!(s.settings_hover, SettingsHit::MonitorDragHandle(_))
+                            {
+                                Some(IDC_SIZEALL)
+                            } else if matches!(
+                                s.settings_hover,
+                                SettingsHit::AboutGitHubLink
+                                    | SettingsHit::AboutTroubleshootingLink
+                                    | SettingsHit::MonitorsTroubleshootingLink
+                            ) {
+                                Some(IDC_HAND)
+                            } else {
+                                None
+                            }
+                        }
+                        DesktopWindow::Intro => {
+                            (s.intro_hover != IntroHit::None).then_some(IDC_HAND)
+                        }
+                        DesktopWindow::Overlay => None,
+                    });
+                    if let Some(cursor_id) = cursor_kind
+                        && let Ok(cur) = LoadCursorW(None, cursor_id)
+                    {
                         SetCursor(cur);
                         return LRESULT(1);
                     }
                 }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_DESTROY => {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                match window {
-                    DesktopWindow::Panel => s.a11y_panel = None,
-                    DesktopWindow::Overlay => s.a11y_overlay = None,
-                    DesktopWindow::Settings => s.a11y_settings = None,
-                    DesktopWindow::Intro => s.a11y_intro = None,
+            WM_DESTROY => {
+                if let Ok(mut s) = state.try_borrow_mut() {
+                    match window {
+                        DesktopWindow::Panel => s.a11y_panel = None,
+                        DesktopWindow::Overlay => s.a11y_overlay = None,
+                        DesktopWindow::Settings => s.a11y_settings = None,
+                        DesktopWindow::Intro => s.a11y_intro = None,
+                    }
                 }
+                let _ = Rc::from_raw(ptr);
+                LRESULT(0)
             }
-            let _ = Rc::from_raw(ptr);
-            LRESULT(0)
+            _ => handle_msg(hwnd, msg, wparam, lparam, state),
         }
-        _ => handle_msg(hwnd, msg, wparam, lparam, state),
     }
 }
 
@@ -6736,284 +6719,301 @@ unsafe extern "system" fn panel_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    dispatch_app_wnd_proc(
-        DesktopWindow::Panel,
-        hwnd,
-        msg,
-        wparam,
-        lparam,
-        |hwnd, msg, wparam, lparam, state| match msg {
-            WM_ACTIVATE => {
-                if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
-                    execute_actions(state, vec![DeferredAction::HidePanel]);
+    unsafe {
+        dispatch_app_wnd_proc(
+            DesktopWindow::Panel,
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            |hwnd, msg, wparam, lparam, state| match msg {
+                WM_ACTIVATE => {
+                    if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
+                        execute_actions(state, vec![DeferredAction::HidePanel]);
+                    }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_KEYDOWN => {
-                let vk = wparam.0 as u16;
-                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                let (handled, actions) = if let Ok(mut s) = state.try_borrow_mut() {
-                    if vk == VK_ESCAPE.0 {
-                        // Two-step Escape: dismiss active footer tooltip first, hide panel only when none is visible.
-                        let active_tip = resolve_active_footer_tooltip(
-                            &s.panel_hover,
-                            &s.panel_focus,
-                            s.keyboard_focus_visible,
-                            s.panel_tooltip_dismissed_for.as_ref(),
-                            &s.panel_strings,
-                        )
-                        .map(|(target, _)| target);
-                        if let Some(target) = active_tip {
-                            s.panel_tooltip_dismissed_for = Some(target);
-                            (true, vec![DeferredAction::RenderPanel])
-                        } else {
-                            (true, vec![DeferredAction::HidePanel])
-                        }
-                    } else if vk == VK_TAB.0 {
-                        let order = {
-                            let (layout, _) = s.panel_layout_cached();
-                            layout.focus_order()
-                        };
-                        let cur_idx = order.iter().position(|(h, _)| *h == s.panel_focus);
-                        if let Some(next_idx) = step_focus_index(order.len(), cur_idx, shift) {
-                            s.panel_focus = order[next_idx].0.clone();
-                            s.keyboard_focus_visible = true;
-                            s.panel_tooltip_dismissed_for = None;
-                            s.scroll_panel_focus_into_view();
-                        }
-                        (true, vec![DeferredAction::RenderPanel])
-                    } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
-                        s.keyboard_focus_visible = true;
-                        let hit = s.panel_focus.clone();
-                        if hit != PanelHit::None {
-                            let acts = s.activate_panel_hit(&hit);
-                            (true, acts)
-                        } else {
-                            (false, Vec::new())
-                        }
-                    } else if let Some((mon_id, kind)) = s
-                        .panel_focus
-                        .slider_info()
-                        .map(|(id, k)| (id.to_string(), k))
-                    {
-                        let small_step = s.settings.scroll_amount.max(1) as i32;
-                        let handled_slider =
-                            if let Some(delta) = slider_arrow_delta(vk, small_step, s.is_rtl) {
-                                s.step_slider_by(&mon_id, kind, delta);
-                                true
+                WM_KEYDOWN => {
+                    let vk = wparam.0 as u16;
+                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let (handled, actions) = if let Ok(mut s) = state.try_borrow_mut() {
+                        if vk == VK_ESCAPE.0 {
+                            // Two-step Escape: dismiss active footer tooltip first, hide panel only when none is visible.
+                            let active_tip = resolve_active_footer_tooltip(
+                                &s.panel_hover,
+                                &s.panel_focus,
+                                s.keyboard_focus_visible,
+                                s.panel_tooltip_dismissed_for.as_ref(),
+                                &s.panel_strings,
+                            )
+                            .map(|(target, _)| target);
+                            if let Some(target) = active_tip {
+                                s.panel_tooltip_dismissed_for = Some(target);
+                                (true, vec![DeferredAction::RenderPanel])
                             } else {
-                                match vk {
-                                    v if v == VK_PRIOR.0 => {
-                                        s.step_slider_by(&mon_id, kind, 10);
-                                        true
-                                    }
-                                    v if v == VK_NEXT.0 => {
-                                        s.step_slider_by(&mon_id, kind, -10);
-                                        true
-                                    }
-                                    v if v == VK_HOME.0 => {
-                                        s.apply_slider_change(&mon_id, kind, 0, true);
-                                        true
-                                    }
-                                    v if v == VK_END.0 => {
-                                        s.apply_slider_change(&mon_id, kind, 100, true);
-                                        true
-                                    }
-                                    _ => false,
-                                }
+                                (true, vec![DeferredAction::HidePanel])
+                            }
+                        } else if vk == VK_TAB.0 {
+                            let order = {
+                                let (layout, _) = s.panel_layout_cached();
+                                layout.focus_order()
                             };
-                        if handled_slider {
-                            s.keyboard_focus_visible = true;
+                            let cur_idx = order.iter().position(|(h, _)| *h == s.panel_focus);
+                            if let Some(next_idx) = step_focus_index(order.len(), cur_idx, shift) {
+                                s.panel_focus = order[next_idx].0.clone();
+                                s.keyboard_focus_visible = true;
+                                s.panel_tooltip_dismissed_for = None;
+                                s.scroll_panel_focus_into_view();
+                            }
                             (true, vec![DeferredAction::RenderPanel])
+                        } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                            s.keyboard_focus_visible = true;
+                            let hit = s.panel_focus.clone();
+                            if hit != PanelHit::None {
+                                let acts = s.activate_panel_hit(&hit);
+                                (true, acts)
+                            } else {
+                                (false, Vec::new())
+                            }
+                        } else if let Some((mon_id, kind)) = s
+                            .panel_focus
+                            .slider_info()
+                            .map(|(id, k)| (id.to_string(), k))
+                        {
+                            let small_step = s.settings.scroll_amount.max(1) as i32;
+                            let handled_slider =
+                                if let Some(delta) = slider_arrow_delta(vk, small_step, s.is_rtl) {
+                                    s.step_slider_by(&mon_id, kind, delta);
+                                    true
+                                } else {
+                                    match vk {
+                                        v if v == VK_PRIOR.0 => {
+                                            s.step_slider_by(&mon_id, kind, 10);
+                                            true
+                                        }
+                                        v if v == VK_NEXT.0 => {
+                                            s.step_slider_by(&mon_id, kind, -10);
+                                            true
+                                        }
+                                        v if v == VK_HOME.0 => {
+                                            s.apply_slider_change(&mon_id, kind, 0, true);
+                                            true
+                                        }
+                                        v if v == VK_END.0 => {
+                                            s.apply_slider_change(&mon_id, kind, 100, true);
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                            if handled_slider {
+                                s.keyboard_focus_visible = true;
+                                (true, vec![DeferredAction::RenderPanel])
+                            } else {
+                                (false, Vec::new())
+                            }
                         } else {
                             (false, Vec::new())
                         }
                     } else {
                         (false, Vec::new())
+                    };
+                    if !actions.is_empty() {
+                        execute_actions(state, actions);
                     }
-                } else {
-                    (false, Vec::new())
-                };
-                if !actions.is_empty() {
-                    execute_actions(state, actions);
-                }
-                if handled {
-                    return LRESULT(0);
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_COPYDATA => {
-                #[repr(C)]
-                struct CopyDataStruct {
-                    dw_data: usize,
-                    cb_data: u32,
-                    lp_data: *const u8,
-                }
-                if lparam.0 != 0 {
-                    let cds = &*(lparam.0 as *const CopyDataStruct);
-                    if let Some(cli) =
-                        decode_copydata(cds.dw_data, cds.lp_data, cds.cb_data as usize)
-                    {
-                        let acts = state
-                            .try_borrow_mut()
-                            .ok()
-                            .and_then(|mut s| s.apply_cli_command(&cli).ok())
-                            .unwrap_or_default();
-                        execute_actions(state, acts);
-                        return LRESULT(1);
+                    if handled {
+                        return LRESULT(0);
                     }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                LRESULT(0)
-            }
-            WM_MOUSEMOVE => {
-                let (x, y) = mouse_dip(hwnd, lparam);
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    arm_mouse_leave_tracking(hwnd, &mut s.panel_tracking_mouse);
-                    if let Some((monitor_id, kind)) = s.panel_active_slider.clone() {
-                        let slider_opt = {
-                            let (layout, _) = s.panel_layout_cached();
-                            layout.row_by_id(&monitor_id).map(|row| match kind {
-                                SliderKind::Brightness => Some(row.brightness_slider),
-                                SliderKind::Contrast => row.contrast_slider,
-                                SliderKind::Volume => row.volume_slider,
-                                SliderKind::Sdr => row.sdr_slider,
-                            })
-                        };
-                        if let Some(rect_opt) = slider_opt {
-                            if let Some(sr) = rect_opt {
-                                let val = sr.value_from_x(x);
-                                s.apply_slider_change(&monitor_id, kind, val, false);
+                WM_COPYDATA => {
+                    #[repr(C)]
+                    struct CopyDataStruct {
+                        dw_data: usize,
+                        cb_data: u32,
+                        lp_data: *const u8,
+                    }
+                    if lparam.0 != 0 {
+                        let cds = &*(lparam.0 as *const CopyDataStruct);
+                        if let Some(cli) =
+                            decode_copydata(cds.dw_data, cds.lp_data, cds.cb_data as usize)
+                        {
+                            let acts = state
+                                .try_borrow_mut()
+                                .ok()
+                                .and_then(|mut s| s.apply_cli_command(&cli).ok())
+                                .unwrap_or_default();
+                            execute_actions(state, acts);
+                            return LRESULT(1);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = mouse_dip(hwnd, lparam);
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        arm_mouse_leave_tracking(hwnd, &mut s.panel_tracking_mouse);
+                        if let Some((monitor_id, kind)) = s.panel_active_slider.clone() {
+                            let slider_opt = {
+                                let (layout, _) = s.panel_layout_cached();
+                                layout.row_by_id(&monitor_id).map(|row| match kind {
+                                    SliderKind::Brightness => Some(row.brightness_slider),
+                                    SliderKind::Contrast => row.contrast_slider,
+                                    SliderKind::Volume => row.volume_slider,
+                                    SliderKind::Sdr => row.sdr_slider,
+                                })
+                            };
+                            if let Some(rect_opt) = slider_opt {
+                                if let Some(sr) = rect_opt {
+                                    let val = sr.value_from_x(x);
+                                    s.apply_slider_change(&monitor_id, kind, val, false);
+                                }
+                            } else {
+                                // Target monitor disconnected or was hidden mid-drag: end cleanly.
+                                s.panel_active_slider = None;
+                                let _ = ReleaseCapture();
+                                s.render_panel();
                             }
                         } else {
-                            // Target monitor disconnected or was hidden mid-drag: end cleanly.
-                            s.panel_active_slider = None;
-                            let _ = ReleaseCapture();
-                            s.render_panel();
-                        }
-                    } else {
-                        let prev_hover = s.panel_hover.clone();
-                        let raw_hit = {
-                            let (layout, _) = s.panel_layout_cached();
-                            layout.hit_test(x, y)
-                        };
-                        // Retain hover over an active footer tooltip or its 5 DIP vertical bridge
-                        // unless pointer moved directly onto another footer button.
-                        let hit = if !raw_hit.is_footer_button() && prev_hover.is_footer_button() {
-                            let tip_text = footer_tooltip_text(&prev_hover, &s.panel_strings)
-                                .map(str::to_string);
-                            let keep = tip_text.as_deref().is_some_and(|text| {
-                                s.panel_tooltip_dismissed_for.as_ref() != Some(&prev_hover) && {
-                                    let (layout, _) = s.panel_layout_cached();
-                                    layout.hit_test_footer_tooltip_zone(&prev_hover, text, x, y)
+                            let prev_hover = s.panel_hover.clone();
+                            let raw_hit = {
+                                let (layout, _) = s.panel_layout_cached();
+                                layout.hit_test(x, y)
+                            };
+                            // Retain hover over an active footer tooltip or its 5 DIP vertical bridge
+                            // unless pointer moved directly onto another footer button.
+                            let hit = if !raw_hit.is_footer_button()
+                                && prev_hover.is_footer_button()
+                            {
+                                let tip_text = footer_tooltip_text(&prev_hover, &s.panel_strings)
+                                    .map(str::to_string);
+                                let keep = tip_text.as_deref().is_some_and(|text| {
+                                    s.panel_tooltip_dismissed_for.as_ref() != Some(&prev_hover) && {
+                                        let (layout, _) = s.panel_layout_cached();
+                                        layout.hit_test_footer_tooltip_zone(&prev_hover, text, x, y)
+                                    }
+                                });
+                                if keep {
+                                    prev_hover.clone()
+                                } else {
+                                    raw_hit
                                 }
-                            });
-                            if keep {
-                                prev_hover.clone()
                             } else {
                                 raw_hit
+                            };
+                            if hit != s.panel_hover {
+                                s.panel_hover = hit;
+                                s.panel_tooltip_dismissed_for = None;
+                                s.render_panel();
                             }
-                        } else {
-                            raw_hit
-                        };
-                        if hit != s.panel_hover {
-                            s.panel_hover = hit;
-                            s.panel_tooltip_dismissed_for = None;
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSELEAVE => {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.panel_tracking_mouse = false;
+                        s.panel_tooltip_dismissed_for = None;
+                        if s.panel_active_slider.is_none() && s.panel_hover != PanelHit::None {
+                            s.panel_hover = PanelHit::None;
                             s.render_panel();
                         }
                     }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_MOUSELEAVE => {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.panel_tracking_mouse = false;
-                    s.panel_tooltip_dismissed_for = None;
-                    if s.panel_active_slider.is_none() && s.panel_hover != PanelHit::None {
-                        s.panel_hover = PanelHit::None;
-                        s.render_panel();
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = mouse_dip(hwnd, lparam);
-                let actions = if let Ok(mut s) = state.try_borrow_mut() {
-                    s.keyboard_focus_visible = false;
-                    let (hit, slider_val) = {
-                        let (layout, _) = s.panel_layout_cached();
-                        let hit = layout.hit_test(x, y);
-                        let slider_val = match &hit {
-                            PanelHit::BrightnessSlider(id) => layout
-                                .row_by_id(id)
-                                .map(|row| row.brightness_slider.value_from_x(x)),
-                            PanelHit::ContrastSlider(id) => layout
-                                .row_by_id(id)
-                                .and_then(|row| row.contrast_slider.map(|cs| cs.value_from_x(x))),
-                            PanelHit::VolumeSlider(id) => layout
-                                .row_by_id(id)
-                                .and_then(|row| row.volume_slider.map(|vs| vs.value_from_x(x))),
-                            PanelHit::SdrSlider(id) => layout
-                                .row_by_id(id)
-                                .and_then(|row| row.sdr_slider.map(|ss| ss.value_from_x(x))),
-                            _ => None,
+                WM_LBUTTONDOWN => {
+                    let (x, y) = mouse_dip(hwnd, lparam);
+                    let actions = if let Ok(mut s) = state.try_borrow_mut() {
+                        s.keyboard_focus_visible = false;
+                        let (hit, slider_val) = {
+                            let (layout, _) = s.panel_layout_cached();
+                            let hit = layout.hit_test(x, y);
+                            let slider_val = match &hit {
+                                PanelHit::BrightnessSlider(id) => layout
+                                    .row_by_id(id)
+                                    .map(|row| row.brightness_slider.value_from_x(x)),
+                                PanelHit::ContrastSlider(id) => {
+                                    layout.row_by_id(id).and_then(|row| {
+                                        row.contrast_slider.map(|cs| cs.value_from_x(x))
+                                    })
+                                }
+                                PanelHit::VolumeSlider(id) => layout
+                                    .row_by_id(id)
+                                    .and_then(|row| row.volume_slider.map(|vs| vs.value_from_x(x))),
+                                PanelHit::SdrSlider(id) => layout
+                                    .row_by_id(id)
+                                    .and_then(|row| row.sdr_slider.map(|ss| ss.value_from_x(x))),
+                                _ => None,
+                            };
+                            (hit, slider_val)
                         };
-                        (hit, slider_val)
+                        if hit != PanelHit::None {
+                            s.panel_focus = hit.clone();
+                        }
+                        match &hit {
+                            PanelHit::BrightnessSlider(monitor_id) => {
+                                if let Some(val) = slider_val {
+                                    s.panel_active_slider =
+                                        Some((monitor_id.clone(), SliderKind::Brightness));
+                                    let _ = SetCapture(hwnd);
+                                    s.apply_slider_change(
+                                        monitor_id,
+                                        SliderKind::Brightness,
+                                        val,
+                                        true,
+                                    );
+                                }
+                                Vec::new()
+                            }
+                            PanelHit::ContrastSlider(monitor_id) => {
+                                if let Some(val) = slider_val {
+                                    s.panel_active_slider =
+                                        Some((monitor_id.clone(), SliderKind::Contrast));
+                                    let _ = SetCapture(hwnd);
+                                    s.apply_slider_change(
+                                        monitor_id,
+                                        SliderKind::Contrast,
+                                        val,
+                                        true,
+                                    );
+                                }
+                                Vec::new()
+                            }
+                            PanelHit::VolumeSlider(monitor_id) => {
+                                if let Some(val) = slider_val {
+                                    s.panel_active_slider =
+                                        Some((monitor_id.clone(), SliderKind::Volume));
+                                    let _ = SetCapture(hwnd);
+                                    s.apply_slider_change(
+                                        monitor_id,
+                                        SliderKind::Volume,
+                                        val,
+                                        true,
+                                    );
+                                }
+                                Vec::new()
+                            }
+                            PanelHit::SdrSlider(monitor_id) => {
+                                if let Some(val) = slider_val {
+                                    s.panel_active_slider =
+                                        Some((monitor_id.clone(), SliderKind::Sdr));
+                                    let _ = SetCapture(hwnd);
+                                    s.apply_slider_change(monitor_id, SliderKind::Sdr, val, true);
+                                }
+                                Vec::new()
+                            }
+                            _ => s.activate_panel_hit(&hit),
+                        }
+                    } else {
+                        Vec::new()
                     };
-                    if hit != PanelHit::None {
-                        s.panel_focus = hit.clone();
-                    }
-                    match &hit {
-                        PanelHit::BrightnessSlider(monitor_id) => {
-                            if let Some(val) = slider_val {
-                                s.panel_active_slider =
-                                    Some((monitor_id.clone(), SliderKind::Brightness));
-                                let _ = SetCapture(hwnd);
-                                s.apply_slider_change(
-                                    monitor_id,
-                                    SliderKind::Brightness,
-                                    val,
-                                    true,
-                                );
-                            }
-                            Vec::new()
-                        }
-                        PanelHit::ContrastSlider(monitor_id) => {
-                            if let Some(val) = slider_val {
-                                s.panel_active_slider =
-                                    Some((monitor_id.clone(), SliderKind::Contrast));
-                                let _ = SetCapture(hwnd);
-                                s.apply_slider_change(monitor_id, SliderKind::Contrast, val, true);
-                            }
-                            Vec::new()
-                        }
-                        PanelHit::VolumeSlider(monitor_id) => {
-                            if let Some(val) = slider_val {
-                                s.panel_active_slider =
-                                    Some((monitor_id.clone(), SliderKind::Volume));
-                                let _ = SetCapture(hwnd);
-                                s.apply_slider_change(monitor_id, SliderKind::Volume, val, true);
-                            }
-                            Vec::new()
-                        }
-                        PanelHit::SdrSlider(monitor_id) => {
-                            if let Some(val) = slider_val {
-                                s.panel_active_slider = Some((monitor_id.clone(), SliderKind::Sdr));
-                                let _ = SetCapture(hwnd);
-                                s.apply_slider_change(monitor_id, SliderKind::Sdr, val, true);
-                            }
-                            Vec::new()
-                        }
-                        _ => s.activate_panel_hit(&hit),
-                    }
-                } else {
-                    Vec::new()
-                };
-                execute_actions(state, actions);
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    if let Some((monitor_id, kind)) = s.panel_active_slider.take() {
+                    execute_actions(state, actions);
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    if let Ok(mut s) = state.try_borrow_mut()
+                        && let Some((monitor_id, kind)) = s.panel_active_slider.take()
+                    {
                         let _ = ReleaseCapture();
                         if let Some(mon_idx) = s.monitor_index_by_id(&monitor_id) {
                             let current_val = s.monitors.get(mon_idx).map(|m| match kind {
@@ -7032,417 +7032,420 @@ unsafe extern "system" fn panel_wnd_proc(
                             s.render_panel();
                         }
                     }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) as i16) as i32;
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    let step =
-                        if delta > 0 { 1 } else { -1 } * s.settings.scroll_amount.max(1) as i32;
-                    let hover = s.panel_hover.clone();
-                    match hover {
-                        PanelHit::BrightnessSlider(monitor_id) => {
-                            s.step_slider_by(&monitor_id, SliderKind::Brightness, step);
-                        }
-                        PanelHit::ContrastSlider(monitor_id) => {
-                            s.step_slider_by(&monitor_id, SliderKind::Contrast, step);
-                        }
-                        PanelHit::VolumeSlider(monitor_id) => {
-                            s.step_slider_by(&monitor_id, SliderKind::Volume, step);
-                        }
-                        PanelHit::SdrSlider(monitor_id) => {
-                            s.step_slider_by(&monitor_id, SliderKind::Sdr, step);
-                        }
-                        _ => {
-                            let max_scroll = s.panel_layout_cached().0.max_scroll;
-                            if max_scroll > 0.0 {
-                                let scroll_step = if delta > 0 { -36.0 } else { 36.0 };
-                                let next = (s.panel_scroll_y + scroll_step).clamp(0.0, max_scroll);
-                                if (next - s.panel_scroll_y).abs() > 0.5 {
-                                    s.panel_scroll_y = next;
-                                    s.render_panel();
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        let step =
+                            if delta > 0 { 1 } else { -1 } * s.settings.scroll_amount.max(1) as i32;
+                        let hover = s.panel_hover.clone();
+                        match hover {
+                            PanelHit::BrightnessSlider(monitor_id) => {
+                                s.step_slider_by(&monitor_id, SliderKind::Brightness, step);
+                            }
+                            PanelHit::ContrastSlider(monitor_id) => {
+                                s.step_slider_by(&monitor_id, SliderKind::Contrast, step);
+                            }
+                            PanelHit::VolumeSlider(monitor_id) => {
+                                s.step_slider_by(&monitor_id, SliderKind::Volume, step);
+                            }
+                            PanelHit::SdrSlider(monitor_id) => {
+                                s.step_slider_by(&monitor_id, SliderKind::Sdr, step);
+                            }
+                            _ => {
+                                let max_scroll = s.panel_layout_cached().0.max_scroll;
+                                if max_scroll > 0.0 {
+                                    let scroll_step = if delta > 0 { -36.0 } else { 36.0 };
+                                    let next =
+                                        (s.panel_scroll_y + scroll_step).clamp(0.0, max_scroll);
+                                    if (next - s.panel_scroll_y).abs() > 0.5 {
+                                        s.panel_scroll_y = next;
+                                        s.render_panel();
+                                    }
                                 }
                             }
                         }
                     }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_APP_TRAY => {
-                let event = (lparam.0 & 0xFFFF) as u32;
-                match event {
-                    WM_LBUTTONUP_MSG => {
-                        let acts = toggle_panel_action(state);
-                        execute_actions(state, acts);
-                    }
-                    WM_RBUTTONUP_MSG => {
-                        let visible = IsWindowVisible(hwnd).as_bool();
-                        execute_actions(
-                            state,
-                            vec![DeferredAction::ShowTrayMenu {
-                                panel_visible: visible,
-                            }],
-                        );
-                    }
-                    WM_MBUTTONUP_MSG => {
-                        let action = state
-                            .try_borrow()
-                            .ok()
-                            .map(|s| s.settings.tray_middle_click_action)
-                            .unwrap_or(TrayMiddleClickAction::None);
-                        match action {
-                            TrayMiddleClickAction::None => {}
-                            TrayMiddleClickAction::TogglePanel => {
-                                let acts = toggle_panel_action(state);
-                                execute_actions(state, acts);
-                            }
-                            TrayMiddleClickAction::SleepDisplays => {
-                                if let Ok(mut s) = state.try_borrow_mut() {
-                                    s.sleep_all_displays();
+                WM_APP_TRAY => {
+                    let event = (lparam.0 & 0xFFFF) as u32;
+                    match event {
+                        WM_LBUTTONUP_MSG => {
+                            let acts = toggle_panel_action(state);
+                            execute_actions(state, acts);
+                        }
+                        WM_RBUTTONUP_MSG => {
+                            let visible = IsWindowVisible(hwnd).as_bool();
+                            execute_actions(
+                                state,
+                                vec![DeferredAction::ShowTrayMenu {
+                                    panel_visible: visible,
+                                }],
+                            );
+                        }
+                        WM_MBUTTONUP_MSG => {
+                            let action = state
+                                .try_borrow()
+                                .ok()
+                                .map(|s| s.settings.tray_middle_click_action)
+                                .unwrap_or(TrayMiddleClickAction::None);
+                            match action {
+                                TrayMiddleClickAction::None => {}
+                                TrayMiddleClickAction::TogglePanel => {
+                                    let acts = toggle_panel_action(state);
+                                    execute_actions(state, acts);
+                                }
+                                TrayMiddleClickAction::SleepDisplays => {
+                                    if let Ok(mut s) = state.try_borrow_mut() {
+                                        s.sleep_all_displays();
+                                    }
+                                }
+                                TrayMiddleClickAction::RefreshMonitors => {
+                                    if let Ok(s) = state.try_borrow() {
+                                        s.refresh_or_reconnect(true);
+                                    }
                                 }
                             }
-                            TrayMiddleClickAction::RefreshMonitors => {
-                                if let Ok(s) = state.try_borrow() {
-                                    s.refresh_or_reconnect(true);
-                                }
+                        }
+                        _ => {}
+                    }
+                    LRESULT(0)
+                }
+                WM_COMMAND => {
+                    let cmd = wparam.0 & 0xFFFF;
+                    match cmd {
+                        MENU_TOGGLE_PANEL => {
+                            let acts = toggle_panel_action(state);
+                            execute_actions(state, acts);
+                        }
+                        MENU_REFRESH => {
+                            if let Ok(s) = state.try_borrow() {
+                                s.refresh_or_reconnect(true);
                             }
                         }
-                    }
-                    _ => {}
-                }
-                LRESULT(0)
-            }
-            WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
-                match cmd {
-                    MENU_TOGGLE_PANEL => {
-                        let acts = toggle_panel_action(state);
-                        execute_actions(state, acts);
-                    }
-                    MENU_REFRESH => {
-                        if let Ok(s) = state.try_borrow() {
-                            s.refresh_or_reconnect(true);
+                        MENU_SLEEP_MONITORS => {
+                            if let Ok(mut s) = state.try_borrow_mut() {
+                                s.sleep_all_displays();
+                            }
                         }
-                    }
-                    MENU_SLEEP_MONITORS => {
-                        if let Ok(mut s) = state.try_borrow_mut() {
-                            s.sleep_all_displays();
+                        MENU_SETTINGS => {
+                            execute_actions(state, vec![DeferredAction::ShowSettings]);
                         }
+                        MENU_QUIT => {
+                            PostQuitMessage(0);
+                        }
+                        _ => {}
                     }
-                    MENU_SETTINGS => {
-                        execute_actions(state, vec![DeferredAction::ShowSettings]);
-                    }
-                    MENU_QUIT => {
-                        PostQuitMessage(0);
-                    }
-                    _ => {}
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_APP_IPC => {
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.drain_ipc())
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_APP_UPDATE => {
-                let quit = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.drain_update_events())
-                    .unwrap_or(false);
-                if quit {
-                    PostQuitMessage(0);
-                } else {
-                    execute_actions(state, vec![DeferredAction::RenderSettings]);
-                }
-                LRESULT(0)
-            }
-            WM_APP_REPORT => {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.drain_report_events();
-                }
-                execute_actions(state, vec![DeferredAction::RenderSettings]);
-                LRESULT(0)
-            }
-            WM_APP_SETTINGS_SAVED => {
-                let changed = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.drain_settings_save_results())
-                    .unwrap_or(false);
-                if changed {
-                    execute_actions(state, vec![DeferredAction::RenderSettings]);
-                }
-                LRESULT(0)
-            }
-            WM_APP_LIGHT_SENSOR => {
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.drain_light_sensor_readings())
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_APP_AUTOLAUNCH => {
-                let changed = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.drain_autolaunch_results())
-                    .unwrap_or(false);
-                if changed {
-                    execute_actions(state, vec![DeferredAction::RenderSettings]);
-                }
-                LRESULT(0)
-            }
-            WM_TIMER => {
-                if wparam.0 == TIMER_AUTOMATION {
+                WM_APP_IPC => {
                     let acts = state
                         .try_borrow_mut()
                         .ok()
-                        .map(|mut s| s.run_automation_tick())
+                        .map(|mut s| s.drain_ipc())
                         .unwrap_or_default();
                     execute_actions(state, acts);
-                } else if wparam.0 == TIMER_LIGHT_SENSOR {
-                    if let Ok(s) = state.try_borrow() {
-                        if s.has_active_light_sensor() {
+                    LRESULT(0)
+                }
+                WM_APP_UPDATE => {
+                    let quit = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.drain_update_events())
+                        .unwrap_or(false);
+                    if quit {
+                        PostQuitMessage(0);
+                    } else {
+                        execute_actions(state, vec![DeferredAction::RenderSettings]);
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_REPORT => {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.drain_report_events();
+                    }
+                    execute_actions(state, vec![DeferredAction::RenderSettings]);
+                    LRESULT(0)
+                }
+                WM_APP_SETTINGS_SAVED => {
+                    let changed = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.drain_settings_save_results())
+                        .unwrap_or(false);
+                    if changed {
+                        execute_actions(state, vec![DeferredAction::RenderSettings]);
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_LIGHT_SENSOR => {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.drain_light_sensor_readings())
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    LRESULT(0)
+                }
+                WM_APP_AUTOLAUNCH => {
+                    let changed = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.drain_autolaunch_results())
+                        .unwrap_or(false);
+                    if changed {
+                        execute_actions(state, vec![DeferredAction::RenderSettings]);
+                    }
+                    LRESULT(0)
+                }
+                WM_TIMER => {
+                    if wparam.0 == TIMER_AUTOMATION {
+                        let acts = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.run_automation_tick())
+                            .unwrap_or_default();
+                        execute_actions(state, acts);
+                    } else if wparam.0 == TIMER_LIGHT_SENSOR {
+                        if let Ok(s) = state.try_borrow()
+                            && s.has_active_light_sensor()
+                        {
                             s.request_light_sensor_poll();
                         }
-                    }
-                } else if wparam.0 == TIMER_TRANSITION {
-                    let acts = state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.step_active_transitions())
-                        .unwrap_or_default();
-                    execute_actions(state, acts);
-                } else if wparam.0 == TIMER_TRAY_FLUSH {
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        s.flush_tray_update_on_timer();
-                    }
-                } else if wparam.0 == TIMER_SLEEP_DISPLAYS {
-                    let _ = KillTimer(hwnd, TIMER_SLEEP_DISPLAYS);
-                    let _ = SendNotifyMessageW(
-                        HWND_BROADCAST,
-                        WM_SYSCOMMAND,
-                        WPARAM(SC_MONITORPOWER as usize),
-                        LPARAM(2),
-                    );
-                } else if wparam.0 == TIMER_WAKE_RETRY {
-                    let acts = state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.handle_wake_retry_timer())
-                        .unwrap_or_default();
-                    execute_actions(state, acts);
-                } else if wparam.0 == TIMER_IDLE {
-                    let acts = state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.poll_idle_dimming())
-                        .unwrap_or_default();
-                    execute_actions(state, acts);
-                }
-                LRESULT(0)
-            }
-            WM_HOTKEY => {
-                let id = wparam.0 as i32;
-                let suppressed = state.try_borrow().ok().is_some_and(|s| {
-                    s.lifecycle
-                        .is_hotkey_suppressed(s.settings.disable_on_lock_screen)
-                });
-                if suppressed {
-                    return LRESULT(0);
-                }
-                let matched = state
-                    .try_borrow()
-                    .ok()
-                    .and_then(|s| s.registered_hotkeys.iter().find(|h| h.id == id).cloned());
-                let acts = match matched {
-                    Some(ref hk) if hk.action == "toggle_panel" => toggle_panel_action(state),
-                    Some(ref hk) => state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.handle_hotkey_action(hk))
-                        .unwrap_or_default(),
-                    None => {
-                        if id == HOTKEY_UP_ID {
-                            state
-                                .try_borrow_mut()
-                                .ok()
-                                .map(|mut s| s.handle_hotkey_delta(1))
-                                .unwrap_or_default()
-                        } else if id == HOTKEY_DOWN_ID {
-                            state
-                                .try_borrow_mut()
-                                .ok()
-                                .map(|mut s| s.handle_hotkey_delta(-1))
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
+                    } else if wparam.0 == TIMER_TRANSITION {
+                        let acts = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.step_active_transitions())
+                            .unwrap_or_default();
+                        execute_actions(state, acts);
+                    } else if wparam.0 == TIMER_TRAY_FLUSH {
+                        if let Ok(mut s) = state.try_borrow_mut() {
+                            s.flush_tray_update_on_timer();
                         }
-                    }
-                };
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_APP_PIPE => {
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.drain_pipe())
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_APP_UDP => {
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.drain_udp())
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_APP_TASKBAR_WHEEL => {
-                let delta = wparam.0 as isize as i32;
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| {
-                        let step = compute_taskbar_wheel_step(
-                            delta,
-                            s.settings.scroll_amount,
-                            s.settings.invert_scroll,
+                    } else if wparam.0 == TIMER_SLEEP_DISPLAYS {
+                        let _ = KillTimer(hwnd, TIMER_SLEEP_DISPLAYS);
+                        let _ = SendNotifyMessageW(
+                            HWND_BROADCAST,
+                            WM_SYSCOMMAND,
+                            WPARAM(SC_MONITORPOWER as usize),
+                            LPARAM(2),
                         );
-                        s.handle_delta_with_step(step)
-                    })
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_DISPLAYCHANGE => {
-                TASKBAR_RECT_CACHE.refresh();
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| {
-                        s.refresh_tray_icon_rect();
-                        s.handle_lifecycle_event(LifecycleEvent::DisplayChange)
-                    })
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_DEVICECHANGE => {
-                if let Some(dev_ev) = decode_device_change(wparam.0, lparam.0) {
-                    let acts = state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::Device(dev_ev)))
-                        .unwrap_or_default();
-                    execute_actions(state, acts);
-                }
-                LRESULT(1)
-            }
-            WM_WTSSESSION_CHANGE => {
-                if let Some(sess_ev) = decode_session_change(wparam.0) {
-                    let acts = state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::Session(sess_ev)))
-                        .unwrap_or_default();
-                    execute_actions(state, acts);
-                }
-                LRESULT(0)
-            }
-            WM_POWERBROADCAST => {
-                if let Some(ev) = decode_power_broadcast(wparam.0, lparam.0) {
-                    match ev {
-                        PowerEvent::LidStateChanged(lid_state) => {
-                            let acts = state
-                                .try_borrow_mut()
-                                .ok()
-                                .map(|mut s| {
-                                    let closed = lid_state == LidState::Closed;
-                                    if s.lid_closed != closed {
-                                        s.lid_closed = closed;
-                                        s.sync_worker_config();
-                                        s.update_tray_tooltip();
-                                        if s.settings.hide_closed_lid {
-                                            s.refresh_or_reconnect(false);
-                                        }
-                                        vec![DeferredAction::ResizePanelIfVisible]
-                                    } else {
-                                        Vec::new()
-                                    }
-                                })
-                                .unwrap_or_default();
-                            execute_actions(state, acts);
-                        }
-                        other => {
-                            let acts = state
-                                .try_borrow_mut()
-                                .ok()
-                                .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::Power(other)))
-                                .unwrap_or_default();
-                            execute_actions(state, acts);
-                        }
+                    } else if wparam.0 == TIMER_WAKE_RETRY {
+                        let acts = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.handle_wake_retry_timer())
+                            .unwrap_or_default();
+                        execute_actions(state, acts);
+                    } else if wparam.0 == TIMER_IDLE {
+                        let acts = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.poll_idle_dimming())
+                            .unwrap_or_default();
+                        execute_actions(state, acts);
                     }
+                    LRESULT(0)
                 }
-                LRESULT(1)
-            }
-            WM_APP_A11Y_ACTION => {
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.drain_a11y_actions())
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_APP_A11Y_REFRESH => {
-                let a11y_ev = state.try_borrow_mut().ok().and_then(|mut s| {
-                    let kind = A11yWindowKind::from_wparam(wparam)?;
-                    s.a11y_dirty.take_dirty(kind);
-                    match kind {
-                        A11yWindowKind::Panel => s.sync_panel_a11y(),
-                        A11yWindowKind::Overlay => s.sync_overlay_a11y(),
-                        A11yWindowKind::Settings => s.sync_settings_a11y(),
-                        A11yWindowKind::Intro => s.sync_intro_a11y(),
-                    }
-                });
-                if let Some(ev) = a11y_ev {
-                    ev.raise();
-                }
-                LRESULT(0)
-            }
-            _ => {
-                let is_taskbar_created = msg != 0
-                    && state.try_borrow().ok().is_some_and(|s| {
-                        s.taskbar_created_msg != 0 && msg == s.taskbar_created_msg
+                WM_HOTKEY => {
+                    let id = wparam.0 as i32;
+                    let suppressed = state.try_borrow().ok().is_some_and(|s| {
+                        s.lifecycle
+                            .is_hotkey_suppressed(s.settings.disable_on_lock_screen)
                     });
-                if is_taskbar_created {
-                    TASKBAR_RECT_CACHE.refresh();
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        if let Some(tray) = s.tray.as_mut() {
-                            tray.readd();
-                            tray.update_theme(taskbar_uses_dark_theme());
-                        }
-                        s.refresh_tray_icon_rect();
-                        s.update_tray_tooltip();
+                    if suppressed {
+                        return LRESULT(0);
                     }
-                    return LRESULT(0);
+                    let matched = state
+                        .try_borrow()
+                        .ok()
+                        .and_then(|s| s.registered_hotkeys.iter().find(|h| h.id == id).cloned());
+                    let acts = match matched {
+                        Some(ref hk) if hk.action == "toggle_panel" => toggle_panel_action(state),
+                        Some(ref hk) => state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.handle_hotkey_action(hk))
+                            .unwrap_or_default(),
+                        None => {
+                            if id == HOTKEY_UP_ID {
+                                state
+                                    .try_borrow_mut()
+                                    .ok()
+                                    .map(|mut s| s.handle_hotkey_delta(1))
+                                    .unwrap_or_default()
+                            } else if id == HOTKEY_DOWN_ID {
+                                state
+                                    .try_borrow_mut()
+                                    .ok()
+                                    .map(|mut s| s.handle_hotkey_delta(-1))
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                    };
+                    execute_actions(state, acts);
+                    LRESULT(0)
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-        },
-    )
+                WM_APP_PIPE => {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.drain_pipe())
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    LRESULT(0)
+                }
+                WM_APP_UDP => {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.drain_udp())
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    LRESULT(0)
+                }
+                WM_APP_TASKBAR_WHEEL => {
+                    let delta = wparam.0 as isize as i32;
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            let step = compute_taskbar_wheel_step(
+                                delta,
+                                s.settings.scroll_amount,
+                                s.settings.invert_scroll,
+                            );
+                            s.handle_delta_with_step(step)
+                        })
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    LRESULT(0)
+                }
+                WM_DISPLAYCHANGE => {
+                    TASKBAR_RECT_CACHE.refresh();
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            s.refresh_tray_icon_rect();
+                            s.handle_lifecycle_event(LifecycleEvent::DisplayChange)
+                        })
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    LRESULT(0)
+                }
+                WM_DEVICECHANGE => {
+                    if let Some(dev_ev) = decode_device_change(wparam.0, lparam.0) {
+                        let acts = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::Device(dev_ev)))
+                            .unwrap_or_default();
+                        execute_actions(state, acts);
+                    }
+                    LRESULT(1)
+                }
+                WM_WTSSESSION_CHANGE => {
+                    if let Some(sess_ev) = decode_session_change(wparam.0) {
+                        let acts = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| s.handle_lifecycle_event(LifecycleEvent::Session(sess_ev)))
+                            .unwrap_or_default();
+                        execute_actions(state, acts);
+                    }
+                    LRESULT(0)
+                }
+                WM_POWERBROADCAST => {
+                    if let Some(ev) = decode_power_broadcast(wparam.0, lparam.0) {
+                        match ev {
+                            PowerEvent::LidStateChanged(lid_state) => {
+                                let acts = state
+                                    .try_borrow_mut()
+                                    .ok()
+                                    .map(|mut s| {
+                                        let closed = lid_state == LidState::Closed;
+                                        if s.lid_closed != closed {
+                                            s.lid_closed = closed;
+                                            s.sync_worker_config();
+                                            s.update_tray_tooltip();
+                                            if s.settings.hide_closed_lid {
+                                                s.refresh_or_reconnect(false);
+                                            }
+                                            vec![DeferredAction::ResizePanelIfVisible]
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    })
+                                    .unwrap_or_default();
+                                execute_actions(state, acts);
+                            }
+                            other => {
+                                let acts = state
+                                    .try_borrow_mut()
+                                    .ok()
+                                    .map(|mut s| {
+                                        s.handle_lifecycle_event(LifecycleEvent::Power(other))
+                                    })
+                                    .unwrap_or_default();
+                                execute_actions(state, acts);
+                            }
+                        }
+                    }
+                    LRESULT(1)
+                }
+                WM_APP_A11Y_ACTION => {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.drain_a11y_actions())
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    LRESULT(0)
+                }
+                WM_APP_A11Y_REFRESH => {
+                    let a11y_ev = state.try_borrow_mut().ok().and_then(|mut s| {
+                        let kind = A11yWindowKind::from_wparam(wparam)?;
+                        s.a11y_dirty.take_dirty(kind);
+                        match kind {
+                            A11yWindowKind::Panel => s.sync_panel_a11y(),
+                            A11yWindowKind::Overlay => s.sync_overlay_a11y(),
+                            A11yWindowKind::Settings => s.sync_settings_a11y(),
+                            A11yWindowKind::Intro => s.sync_intro_a11y(),
+                        }
+                    });
+                    if let Some(ev) = a11y_ev {
+                        ev.raise();
+                    }
+                    LRESULT(0)
+                }
+                _ => {
+                    let is_taskbar_created = msg != 0
+                        && state.try_borrow().ok().is_some_and(|s| {
+                            s.taskbar_created_msg != 0 && msg == s.taskbar_created_msg
+                        });
+                    if is_taskbar_created {
+                        TASKBAR_RECT_CACHE.refresh();
+                        if let Ok(mut s) = state.try_borrow_mut() {
+                            if let Some(tray) = s.tray.as_mut() {
+                                tray.readd();
+                                tray.update_theme(taskbar_uses_dark_theme());
+                            }
+                            s.refresh_tray_icon_rect();
+                            s.update_tray_tooltip();
+                        }
+                        return LRESULT(0);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            },
+        )
+    }
 }
 
 unsafe extern "system" fn overlay_wnd_proc(
@@ -7451,49 +7454,51 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    dispatch_app_wnd_proc(
-        DesktopWindow::Overlay,
-        hwnd,
-        msg,
-        wparam,
-        lparam,
-        |hwnd, msg, wparam, lparam, state| match msg {
-            WM_DPICHANGED => {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.overlay_rt.clear();
-                }
-                if IsWindowVisible(hwnd).as_bool() {
-                    let params = state
-                        .try_borrow()
-                        .ok()
-                        .and_then(|s| s.compute_overlay_rect());
-                    if let Some((ov_hwnd, x, y, w, h, _timeout)) = params {
-                        let _ = SetWindowPos(ov_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-                        let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
-                            resize_rt(&mut s.overlay_rt, ov_hwnd);
-                            s.render_overlay();
-                            s.sync_overlay_a11y()
+    unsafe {
+        dispatch_app_wnd_proc(
+            DesktopWindow::Overlay,
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            |hwnd, msg, wparam, lparam, state| match msg {
+                WM_DPICHANGED => {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.overlay_rt.clear();
+                    }
+                    if IsWindowVisible(hwnd).as_bool() {
+                        let params = state
+                            .try_borrow()
+                            .ok()
+                            .and_then(|s| s.compute_overlay_rect());
+                        if let Some((ov_hwnd, x, y, w, h, _timeout)) = params {
+                            let _ = SetWindowPos(ov_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                            let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
+                                resize_rt(&mut s.overlay_rt, ov_hwnd);
+                                s.render_overlay();
+                                s.sync_overlay_a11y()
+                            } else {
+                                None
+                            };
+                            if let Some(ev) = a11y_ev {
+                                ev.raise();
+                            }
                         } else {
-                            None
-                        };
-                        if let Some(ev) = a11y_ev {
-                            ev.raise();
+                            execute_actions(state, vec![DeferredAction::HideOverlay]);
                         }
-                    } else {
+                    }
+                    LRESULT(0)
+                }
+                WM_TIMER => {
+                    if wparam.0 == TIMER_OVERLAY_HIDE {
                         execute_actions(state, vec![DeferredAction::HideOverlay]);
                     }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_TIMER => {
-                if wparam.0 == TIMER_OVERLAY_HIDE {
-                    execute_actions(state, vec![DeferredAction::HideOverlay]);
-                }
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        },
-    )
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
+        )
+    }
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -7502,273 +7507,280 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    dispatch_app_wnd_proc(
-        DesktopWindow::Settings,
-        hwnd,
-        msg,
-        wparam,
-        lparam,
-        |hwnd, msg, wparam, lparam, state| match msg {
-            WM_GETMINMAXINFO => {
-                if lparam.0 != 0 {
-                    let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-                    let dpi = window_dpi(hwnd);
-                    let scale = dpi / 96.0;
-                    let style = WS_OVERLAPPED
-                        | WS_CAPTION
-                        | WS_SYSMENU
-                        | WS_MINIMIZEBOX
-                        | WS_THICKFRAME
-                        | WS_MAXIMIZEBOX;
-                    let mut rc = RECT {
-                        left: 0,
-                        top: 0,
-                        right: (MIN_SETTINGS_WIDTH_DIP * scale).round() as i32,
-                        bottom: (MIN_SETTINGS_HEIGHT_DIP * scale).round() as i32,
-                    };
-                    let _ = AdjustWindowRectExForDpi(
-                        &mut rc,
-                        style,
-                        false,
-                        Default::default(),
-                        dpi as u32,
-                    );
-                    mmi.ptMinTrackSize.x = rc.right - rc.left;
-                    mmi.ptMinTrackSize.y = rc.bottom - rc.top;
+    unsafe {
+        dispatch_app_wnd_proc(
+            DesktopWindow::Settings,
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            |hwnd, msg, wparam, lparam, state| match msg {
+                WM_GETMINMAXINFO => {
+                    if lparam.0 != 0 {
+                        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                        let dpi = window_dpi(hwnd);
+                        let scale = dpi / 96.0;
+                        let style = WS_OVERLAPPED
+                            | WS_CAPTION
+                            | WS_SYSMENU
+                            | WS_MINIMIZEBOX
+                            | WS_THICKFRAME
+                            | WS_MAXIMIZEBOX;
+                        let mut rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: (MIN_SETTINGS_WIDTH_DIP * scale).round() as i32,
+                            bottom: (MIN_SETTINGS_HEIGHT_DIP * scale).round() as i32,
+                        };
+                        let _ = AdjustWindowRectExForDpi(
+                            &mut rc,
+                            style,
+                            false,
+                            Default::default(),
+                            dpi as u32,
+                        );
+                        mmi.ptMinTrackSize.x = rc.right - rc.left;
+                        mmi.ptMinTrackSize.y = rc.bottom - rc.top;
+                    }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                let mut acts = Vec::new();
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    if s.cancel_hotkey_capture() {
+                WM_CLOSE => {
+                    let mut acts = Vec::new();
+                    if let Ok(mut s) = state.try_borrow_mut()
+                        && s.cancel_hotkey_capture()
+                    {
                         acts.push(DeferredAction::ReregisterHotkeys);
                     }
-                }
-                acts.push(DeferredAction::HideSettings);
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_ACTIVATE => {
-                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    let acts = state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| {
-                            if s.cancel_hotkey_capture() {
-                                vec![
-                                    DeferredAction::ReregisterHotkeys,
-                                    DeferredAction::RenderSettings,
-                                ]
-                            } else {
-                                Vec::new()
-                            }
-                        })
-                        .unwrap_or_default();
+                    acts.push(DeferredAction::HideSettings);
                     execute_actions(state, acts);
+                    LRESULT(0)
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let is_capturing = state
-                    .try_borrow()
-                    .ok()
-                    .is_some_and(|s| s.hotkey_capture.is_some());
-                if !is_capturing {
-                    if msg != WM_KEYDOWN {
-                        return DefWindowProcW(hwnd, msg, wparam, lparam);
-                    }
-                    let vk = wparam.0 as u32;
-                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    if vk == VK_TAB.0 as u32 {
-                        let handled = state.try_borrow_mut().ok().is_some_and(|mut s| {
-                            let order = {
-                                let settings = s.settings.clone();
-                                s.settings_layout_cached().focus_order(&settings)
-                            };
-                            if order.is_empty() {
-                                return false;
-                            }
-                            let cur_idx = order.iter().position(|(h, _)| *h == s.settings_focus);
-                            if let Some(next_idx) = step_focus_index(order.len(), cur_idx, shift) {
-                                s.settings_focus = order[next_idx].0;
-                                s.keyboard_focus_visible = true;
-                                s.scroll_settings_focus_into_view();
-                                return true;
-                            }
-                            false
-                        });
-                        if handled {
-                            execute_actions(state, vec![DeferredAction::RenderSettings]);
-                            return LRESULT(0);
-                        }
-                        return DefWindowProcW(hwnd, msg, wparam, lparam);
-                    }
-                    if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
-                        let delta = if vk == VK_UP.0 as u32 { -1 } else { 1 };
+                WM_ACTIVATE => {
+                    if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                         let acts = state
                             .try_borrow_mut()
                             .ok()
                             .map(|mut s| {
-                                if let SettingsHit::Tab(cur_tab) = s.settings_focus {
-                                    let cur_idx =
-                                        SettingsTab::ALL.iter().position(|t| *t == cur_tab);
-                                    if let Some(next_idx) =
-                                        step_focus_index(SettingsTab::ALL.len(), cur_idx, delta < 0)
-                                    {
-                                        let next_tab = SettingsTab::ALL[next_idx];
-                                        s.settings_focus = SettingsHit::Tab(next_tab);
-                                        s.keyboard_focus_visible = true;
-                                        return activate_settings_hit(
-                                            &mut s,
-                                            SettingsHit::Tab(next_tab),
-                                        );
-                                    }
-                                } else {
-                                    let max_scroll = s.settings_layout_cached().max_scroll;
-                                    if max_scroll > 0.0 {
-                                        let step = if delta < 0 { -36.0 } else { 36.0 };
-                                        let next =
-                                            (s.settings_scroll_y + step).clamp(0.0, max_scroll);
-                                        if (next - s.settings_scroll_y).abs() > 0.5 {
-                                            s.settings_scroll_y = next;
-                                            return vec![DeferredAction::RenderSettings];
-                                        }
-                                    }
-                                }
-                                Vec::new()
-                            })
-                            .unwrap_or_default();
-                        if !acts.is_empty() {
-                            execute_actions(state, acts);
-                            return LRESULT(0);
-                        }
-                        return DefWindowProcW(hwnd, msg, wparam, lparam);
-                    }
-                    if vk == VK_PRIOR.0 as u32 || vk == VK_NEXT.0 as u32 {
-                        let step = if vk == VK_PRIOR.0 as u32 {
-                            -180.0
-                        } else {
-                            180.0
-                        };
-                        let scrolled = state.try_borrow_mut().ok().is_some_and(|mut s| {
-                            let max_scroll = s.settings_layout_cached().max_scroll;
-                            if max_scroll > 0.0 {
-                                let next = (s.settings_scroll_y + step).clamp(0.0, max_scroll);
-                                if (next - s.settings_scroll_y).abs() > 0.5 {
-                                    s.settings_scroll_y = next;
-                                    return true;
-                                }
-                            }
-                            false
-                        });
-                        if scrolled {
-                            execute_actions(state, vec![DeferredAction::RenderSettings]);
-                        }
-                        return LRESULT(0);
-                    }
-                    if vk == VK_RETURN.0 as u32 || vk == VK_SPACE.0 as u32 {
-                        let acts = state
-                            .try_borrow_mut()
-                            .ok()
-                            .map(|mut s| {
-                                let hit = s.settings_focus;
-                                if hit != SettingsHit::None {
-                                    s.keyboard_focus_visible = true;
-                                    activate_settings_hit(&mut s, hit)
+                                if s.cancel_hotkey_capture() {
+                                    vec![
+                                        DeferredAction::ReregisterHotkeys,
+                                        DeferredAction::RenderSettings,
+                                    ]
                                 } else {
                                     Vec::new()
                                 }
                             })
                             .unwrap_or_default();
-                        if !acts.is_empty() {
+                        execute_actions(state, acts);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    let is_capturing = state
+                        .try_borrow()
+                        .ok()
+                        .is_some_and(|s| s.hotkey_capture.is_some());
+                    if !is_capturing {
+                        if msg != WM_KEYDOWN {
+                            return DefWindowProcW(hwnd, msg, wparam, lparam);
+                        }
+                        let vk = wparam.0 as u32;
+                        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        if vk == VK_TAB.0 as u32 {
+                            let handled = state.try_borrow_mut().ok().is_some_and(|mut s| {
+                                let order = {
+                                    let settings = s.settings.clone();
+                                    s.settings_layout_cached().focus_order(&settings)
+                                };
+                                if order.is_empty() {
+                                    return false;
+                                }
+                                let cur_idx =
+                                    order.iter().position(|(h, _)| *h == s.settings_focus);
+                                if let Some(next_idx) =
+                                    step_focus_index(order.len(), cur_idx, shift)
+                                {
+                                    s.settings_focus = order[next_idx].0;
+                                    s.keyboard_focus_visible = true;
+                                    s.scroll_settings_focus_into_view();
+                                    return true;
+                                }
+                                false
+                            });
+                            if handled {
+                                execute_actions(state, vec![DeferredAction::RenderSettings]);
+                                return LRESULT(0);
+                            }
+                            return DefWindowProcW(hwnd, msg, wparam, lparam);
+                        }
+                        if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                            let delta = if vk == VK_UP.0 as u32 { -1 } else { 1 };
+                            let acts = state
+                                .try_borrow_mut()
+                                .ok()
+                                .map(|mut s| {
+                                    if let SettingsHit::Tab(cur_tab) = s.settings_focus {
+                                        let cur_idx =
+                                            SettingsTab::ALL.iter().position(|t| *t == cur_tab);
+                                        if let Some(next_idx) = step_focus_index(
+                                            SettingsTab::ALL.len(),
+                                            cur_idx,
+                                            delta < 0,
+                                        ) {
+                                            let next_tab = SettingsTab::ALL[next_idx];
+                                            s.settings_focus = SettingsHit::Tab(next_tab);
+                                            s.keyboard_focus_visible = true;
+                                            return activate_settings_hit(
+                                                &mut s,
+                                                SettingsHit::Tab(next_tab),
+                                            );
+                                        }
+                                    } else {
+                                        let max_scroll = s.settings_layout_cached().max_scroll;
+                                        if max_scroll > 0.0 {
+                                            let step = if delta < 0 { -36.0 } else { 36.0 };
+                                            let next =
+                                                (s.settings_scroll_y + step).clamp(0.0, max_scroll);
+                                            if (next - s.settings_scroll_y).abs() > 0.5 {
+                                                s.settings_scroll_y = next;
+                                                return vec![DeferredAction::RenderSettings];
+                                            }
+                                        }
+                                    }
+                                    Vec::new()
+                                })
+                                .unwrap_or_default();
+                            if !acts.is_empty() {
+                                execute_actions(state, acts);
+                                return LRESULT(0);
+                            }
+                            return DefWindowProcW(hwnd, msg, wparam, lparam);
+                        }
+                        if vk == VK_PRIOR.0 as u32 || vk == VK_NEXT.0 as u32 {
+                            let step = if vk == VK_PRIOR.0 as u32 {
+                                -180.0
+                            } else {
+                                180.0
+                            };
+                            let scrolled = state.try_borrow_mut().ok().is_some_and(|mut s| {
+                                let max_scroll = s.settings_layout_cached().max_scroll;
+                                if max_scroll > 0.0 {
+                                    let next = (s.settings_scroll_y + step).clamp(0.0, max_scroll);
+                                    if (next - s.settings_scroll_y).abs() > 0.5 {
+                                        s.settings_scroll_y = next;
+                                        return true;
+                                    }
+                                }
+                                false
+                            });
+                            if scrolled {
+                                execute_actions(state, vec![DeferredAction::RenderSettings]);
+                            }
+                            return LRESULT(0);
+                        }
+                        if vk == VK_RETURN.0 as u32 || vk == VK_SPACE.0 as u32 {
+                            let acts = state
+                                .try_borrow_mut()
+                                .ok()
+                                .map(|mut s| {
+                                    let hit = s.settings_focus;
+                                    if hit != SettingsHit::None {
+                                        s.keyboard_focus_visible = true;
+                                        activate_settings_hit(&mut s, hit)
+                                    } else {
+                                        Vec::new()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            if !acts.is_empty() {
+                                execute_actions(state, acts);
+                                return LRESULT(0);
+                            }
+                            return LRESULT(0);
+                        }
+                        if vk == VK_ESCAPE.0 as u32 {
+                            let acts = state
+                                .try_borrow_mut()
+                                .ok()
+                                .map(|mut s| {
+                                    if s.monitor_drag_source.take().is_some() {
+                                        s.monitor_drag_target = None;
+                                        let _ = ReleaseCapture();
+                                        vec![DeferredAction::RenderSettings]
+                                    } else if s.reset_confirm_pending {
+                                        s.reset_confirm_pending = false;
+                                        s.clamp_settings_focus_state();
+                                        vec![DeferredAction::RenderSettings]
+                                    } else {
+                                        vec![DeferredAction::HideSettings]
+                                    }
+                                })
+                                .unwrap_or_default();
                             execute_actions(state, acts);
                             return LRESULT(0);
                         }
-                        return LRESULT(0);
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
                     }
+                    let vk = wparam.0 as u32;
                     if vk == VK_ESCAPE.0 as u32 {
                         let acts = state
                             .try_borrow_mut()
                             .ok()
                             .map(|mut s| {
-                                if s.monitor_drag_source.take().is_some() {
-                                    s.monitor_drag_target = None;
-                                    let _ = ReleaseCapture();
-                                    vec![DeferredAction::RenderSettings]
-                                } else if s.reset_confirm_pending {
-                                    s.reset_confirm_pending = false;
-                                    s.clamp_settings_focus_state();
-                                    vec![DeferredAction::RenderSettings]
+                                if s.cancel_hotkey_capture() {
+                                    vec![
+                                        DeferredAction::ReregisterHotkeys,
+                                        DeferredAction::RenderSettings,
+                                    ]
                                 } else {
-                                    vec![DeferredAction::HideSettings]
+                                    Vec::new()
                                 }
                             })
                             .unwrap_or_default();
                         execute_actions(state, acts);
                         return LRESULT(0);
                     }
-                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    if is_modifier_vk(vk) {
+                        return LRESULT(0);
+                    }
+                    let mut modifiers = 0u32;
+                    if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                        modifiers |= HK_MOD_CONTROL;
+                    }
+                    if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+                        modifiers |= HK_MOD_ALT;
+                    }
+                    if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+                        modifiers |= HK_MOD_SHIFT;
+                    }
+                    if (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                        || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+                    {
+                        modifiers |= HK_MOD_WIN;
+                    }
+                    if let Some(accel) = format_accelerator(HotkeyCombo { modifiers, vk }) {
+                        let acts = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut s| {
+                                if s.commit_hotkey_capture(accel) {
+                                    vec![
+                                        DeferredAction::ReregisterHotkeys,
+                                        DeferredAction::RenderSettings,
+                                    ]
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                            .unwrap_or_default();
+                        execute_actions(state, acts);
+                    }
+                    LRESULT(0)
                 }
-                let vk = wparam.0 as u32;
-                if vk == VK_ESCAPE.0 as u32 {
-                    let acts = state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| {
-                            if s.cancel_hotkey_capture() {
-                                vec![
-                                    DeferredAction::ReregisterHotkeys,
-                                    DeferredAction::RenderSettings,
-                                ]
-                            } else {
-                                Vec::new()
-                            }
-                        })
-                        .unwrap_or_default();
-                    execute_actions(state, acts);
-                    return LRESULT(0);
-                }
-                if is_modifier_vk(vk) {
-                    return LRESULT(0);
-                }
-                let mut modifiers = 0u32;
-                if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
-                    modifiers |= HK_MOD_CONTROL;
-                }
-                if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
-                    modifiers |= HK_MOD_ALT;
-                }
-                if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-                    modifiers |= HK_MOD_SHIFT;
-                }
-                if (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-                    || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
-                {
-                    modifiers |= HK_MOD_WIN;
-                }
-                if let Some(accel) = format_accelerator(HotkeyCombo { modifiers, vk }) {
-                    let acts = state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| {
-                            if s.commit_hotkey_capture(accel) {
-                                vec![
-                                    DeferredAction::ReregisterHotkeys,
-                                    DeferredAction::RenderSettings,
-                                ]
-                            } else {
-                                Vec::new()
-                            }
-                        })
-                        .unwrap_or_default();
-                    execute_actions(state, acts);
-                }
-                LRESULT(0)
-            }
-            WM_TIMER => {
-                if wparam.0 == TIMER_MEMORY_REFRESH {
-                    if let Ok(mut s) = state.try_borrow_mut() {
+                WM_TIMER => {
+                    if wparam.0 == TIMER_MEMORY_REFRESH
+                        && let Ok(mut s) = state.try_borrow_mut()
+                    {
                         let visible = IsWindowVisible(hwnd).as_bool();
                         if !should_arm_memory_timer(visible, s.settings_tab) {
                             let _ = KillTimer(hwnd, TIMER_MEMORY_REFRESH);
@@ -7776,156 +7788,159 @@ unsafe extern "system" fn settings_wnd_proc(
                             s.render_settings();
                         }
                     }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_MOUSEMOVE => {
-                let (x, y) = mouse_dip(hwnd, lparam);
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    arm_mouse_leave_tracking(hwnd, &mut s.settings_tracking_mouse);
-                    if s.monitor_drag_source.is_some() {
-                        let slot = s.settings_layout_cached().monitor_drag_insert_slot(y);
-                        if s.monitor_drag_target != Some(slot) {
-                            s.monitor_drag_target = Some(slot);
+                WM_MOUSEMOVE => {
+                    let (x, y) = mouse_dip(hwnd, lparam);
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        arm_mouse_leave_tracking(hwnd, &mut s.settings_tracking_mouse);
+                        if s.monitor_drag_source.is_some() {
+                            let slot = s.settings_layout_cached().monitor_drag_insert_slot(y);
+                            if s.monitor_drag_target != Some(slot) {
+                                s.monitor_drag_target = Some(slot);
+                                s.render_settings();
+                            }
+                        } else {
+                            let hit = s.settings_layout_cached().hit_test(x, y);
+                            if hit != s.settings_hover {
+                                s.settings_hover = hit;
+                                s.render_settings();
+                            }
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSELEAVE => {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.settings_tracking_mouse = false;
+                        if s.settings_hover != SettingsHit::None {
+                            s.settings_hover = SettingsHit::None;
                             s.render_settings();
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    let mut pt = POINT::default();
+                    let in_client =
+                        GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool();
+                    let scale = (window_dpi(hwnd) / 96.0).max(0.5);
+                    let cx = pt.x as f32 / scale;
+                    let cy = pt.y as f32 / scale;
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        let (in_sidebar, sb_max, max_scroll) = {
+                            let layout = s.settings_layout_cached();
+                            let over_sb = in_client
+                                && cx >= layout.sidebar_rect.left
+                                && cx <= layout.sidebar_rect.right
+                                && cy >= layout.sidebar_rect.top
+                                && cy <= layout.sidebar_rect.bottom;
+                            (over_sb, layout.sidebar_max_scroll, layout.max_scroll)
+                        };
+                        let step = if delta > 0 { -36.0 } else { 36.0 };
+                        if in_sidebar && sb_max > 0.0 {
+                            let next = (s.settings_sidebar_scroll_y + step).clamp(0.0, sb_max);
+                            if (next - s.settings_sidebar_scroll_y).abs() > 0.5 {
+                                s.settings_sidebar_scroll_y = next;
+                                s.render_settings();
+                            }
+                        } else if max_scroll > 0.0 {
+                            let next = (s.settings_scroll_y + step).clamp(0.0, max_scroll);
+                            if (next - s.settings_scroll_y).abs() > 0.5 {
+                                s.settings_scroll_y = next;
+                                s.render_settings();
+                            }
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = mouse_dip(hwnd, lparam);
+                    let acts = if let Ok(mut s) = state.try_borrow_mut() {
+                        let (hit, card_idx) = {
+                            let layout = s.settings_layout_cached();
+                            (layout.hit_test(x, y), layout.monitor_card_index_at(x, y))
+                        };
+                        s.keyboard_focus_visible = false;
+                        let drag_start = match hit {
+                            SettingsHit::MonitorDragHandle(i) => Some(i),
+                            SettingsHit::None if s.settings_tab == SettingsTab::Monitors => {
+                                card_idx
+                            }
+                            _ => None,
+                        };
+                        if let Some(idx) = drag_start {
+                            if idx < s.monitors.len() && s.monitors.len() > 1 {
+                                s.monitor_drag_source = Some(idx);
+                                s.monitor_drag_target = Some(idx);
+                                SetCapture(hwnd);
+                                vec![DeferredAction::RenderSettings]
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            if hit != SettingsHit::None {
+                                s.settings_focus = hit;
+                            }
+                            activate_settings_hit(&mut s, hit)
                         }
                     } else {
-                        let hit = s.settings_layout_cached().hit_test(x, y);
-                        if hit != s.settings_hover {
-                            s.settings_hover = hit;
-                            s.render_settings();
-                        }
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_MOUSELEAVE => {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.settings_tracking_mouse = false;
-                    if s.settings_hover != SettingsHit::None {
-                        s.settings_hover = SettingsHit::None;
-                        s.render_settings();
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) as i16) as i32;
-                let mut pt = POINT::default();
-                let in_client =
-                    GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool();
-                let scale = (window_dpi(hwnd) / 96.0).max(0.5);
-                let cx = pt.x as f32 / scale;
-                let cy = pt.y as f32 / scale;
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    let (in_sidebar, sb_max, max_scroll) = {
-                        let layout = s.settings_layout_cached();
-                        let over_sb = in_client
-                            && cx >= layout.sidebar_rect.left
-                            && cx <= layout.sidebar_rect.right
-                            && cy >= layout.sidebar_rect.top
-                            && cy <= layout.sidebar_rect.bottom;
-                        (over_sb, layout.sidebar_max_scroll, layout.max_scroll)
+                        Vec::new()
                     };
-                    let step = if delta > 0 { -36.0 } else { 36.0 };
-                    if in_sidebar && sb_max > 0.0 {
-                        let next = (s.settings_sidebar_scroll_y + step).clamp(0.0, sb_max);
-                        if (next - s.settings_sidebar_scroll_y).abs() > 0.5 {
-                            s.settings_sidebar_scroll_y = next;
-                            s.render_settings();
-                        }
-                    } else if max_scroll > 0.0 {
-                        let next = (s.settings_scroll_y + step).clamp(0.0, max_scroll);
-                        if (next - s.settings_scroll_y).abs() > 0.5 {
-                            s.settings_scroll_y = next;
-                            s.render_settings();
-                        }
-                    }
+                    execute_actions(state, acts);
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = mouse_dip(hwnd, lparam);
-                let acts = if let Ok(mut s) = state.try_borrow_mut() {
-                    let (hit, card_idx) = {
-                        let layout = s.settings_layout_cached();
-                        (layout.hit_test(x, y), layout.monitor_card_index_at(x, y))
-                    };
-                    s.keyboard_focus_visible = false;
-                    let drag_start = match hit {
-                        SettingsHit::MonitorDragHandle(i) => Some(i),
-                        SettingsHit::None if s.settings_tab == SettingsTab::Monitors => card_idx,
-                        _ => None,
-                    };
-                    if let Some(idx) = drag_start {
-                        if idx < s.monitors.len() && s.monitors.len() > 1 {
-                            s.monitor_drag_source = Some(idx);
-                            s.monitor_drag_target = Some(idx);
-                            SetCapture(hwnd);
-                            vec![DeferredAction::RenderSettings]
+                WM_LBUTTONUP => {
+                    let acts = if let Ok(mut s) = state.try_borrow_mut() {
+                        if let Some(from) = s.monitor_drag_source.take() {
+                            let _ = ReleaseCapture();
+                            let slot = s.monitor_drag_target.take().unwrap_or(from);
+                            let moved = drag_slot_to_target_index(s.monitors.len(), from, slot)
+                                .is_some_and(|target| {
+                                    move_monitor_to_index(&mut s.monitors, from, target)
+                                });
+                            if moved {
+                                s.settings.sort_by_windows_layout = false;
+                                s.settings.display_order =
+                                    update_display_order_preserving_disconnected(
+                                        &s.settings.display_order,
+                                        &s.monitors,
+                                    );
+                                s.save_settings();
+                                s.panel_layout_cache.invalidate();
+                                s.settings_layout_cache.invalidate();
+                                vec![
+                                    DeferredAction::ResizePanelIfVisible,
+                                    DeferredAction::RenderSettings,
+                                ]
+                            } else {
+                                vec![DeferredAction::RenderSettings]
+                            }
                         } else {
                             Vec::new()
                         }
                     } else {
-                        if hit != SettingsHit::None {
-                            s.settings_focus = hit;
-                        }
-                        activate_settings_hit(&mut s, hit)
-                    }
-                } else {
-                    Vec::new()
-                };
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let acts = if let Ok(mut s) = state.try_borrow_mut() {
-                    if let Some(from) = s.monitor_drag_source.take() {
-                        let _ = ReleaseCapture();
-                        let slot = s.monitor_drag_target.take().unwrap_or(from);
-                        let moved = drag_slot_to_target_index(s.monitors.len(), from, slot)
-                            .is_some_and(|target| {
-                                move_monitor_to_index(&mut s.monitors, from, target)
-                            });
-                        if moved {
-                            s.settings.sort_by_windows_layout = false;
-                            s.settings.display_order = update_display_order_preserving_disconnected(
-                                &s.settings.display_order,
-                                &s.monitors,
-                            );
-                            s.save_settings();
-                            s.panel_layout_cache.invalidate();
-                            s.settings_layout_cache.invalidate();
-                            vec![
-                                DeferredAction::ResizePanelIfVisible,
-                                DeferredAction::RenderSettings,
-                            ]
-                        } else {
-                            vec![DeferredAction::RenderSettings]
-                        }
-                    } else {
                         Vec::new()
+                    };
+                    if !acts.is_empty() {
+                        execute_actions(state, acts);
                     }
-                } else {
-                    Vec::new()
-                };
-                if !acts.is_empty() {
-                    execute_actions(state, acts);
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_CAPTURECHANGED => {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    if s.monitor_drag_source.take().is_some() {
+                WM_CAPTURECHANGED => {
+                    if let Ok(mut s) = state.try_borrow_mut()
+                        && s.monitor_drag_source.take().is_some()
+                    {
                         s.monitor_drag_target = None;
                         s.render_settings();
                     }
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        },
-    )
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
+        )
+    }
 }
 
 unsafe extern "system" fn intro_wnd_proc(
@@ -7934,115 +7949,116 @@ unsafe extern "system" fn intro_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    dispatch_app_wnd_proc(
-        DesktopWindow::Intro,
-        hwnd,
-        msg,
-        wparam,
-        lparam,
-        |hwnd, msg, wparam, lparam, state| match msg {
-            WM_CLOSE => {
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| s.dismiss_intro())
-                    .unwrap_or_else(|| vec![DeferredAction::HideIntro]);
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_MOUSEMOVE => {
-                let (x, y) = mouse_dip(hwnd, lparam);
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    arm_mouse_leave_tracking(hwnd, &mut s.intro_tracking_mouse);
-                    let hit = s.intro_layout().hit_test(x, y);
-                    if hit != s.intro_hover {
-                        s.intro_hover = hit;
-                        s.render_intro();
-                    }
+    unsafe {
+        dispatch_app_wnd_proc(
+            DesktopWindow::Intro,
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            |hwnd, msg, wparam, lparam, state| match msg {
+                WM_CLOSE => {
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.dismiss_intro())
+                        .unwrap_or_else(|| vec![DeferredAction::HideIntro]);
+                    execute_actions(state, acts);
+                    LRESULT(0)
                 }
-                LRESULT(0)
-            }
-            WM_MOUSELEAVE => {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.intro_tracking_mouse = false;
-                    if s.intro_hover != IntroHit::None {
-                        s.intro_hover = IntroHit::None;
-                        s.render_intro();
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let (x, y) = mouse_dip(hwnd, lparam);
-                let acts = state
-                    .try_borrow_mut()
-                    .ok()
-                    .map(|mut s| {
+                WM_MOUSEMOVE => {
+                    let (x, y) = mouse_dip(hwnd, lparam);
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        arm_mouse_leave_tracking(hwnd, &mut s.intro_tracking_mouse);
                         let hit = s.intro_layout().hit_test(x, y);
-                        s.keyboard_focus_visible = false;
-                        if hit != IntroHit::None {
-                            s.intro_focus = hit;
-                            s.activate_intro_hit(hit)
-                        } else {
-                            Vec::new()
+                        if hit != s.intro_hover {
+                            s.intro_hover = hit;
+                            s.render_intro();
                         }
-                    })
-                    .unwrap_or_default();
-                execute_actions(state, acts);
-                LRESULT(0)
-            }
-            WM_KEYDOWN => {
-                let vk = wparam.0 as u16;
-                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                let (handled, acts) = if let Ok(mut s) = state.try_borrow_mut() {
-                    if vk == VK_ESCAPE.0 {
-                        (true, s.dismiss_intro())
-                    } else if vk == VK_TAB.0 {
-                        let order = s.intro_layout().focus_order();
-                        let cur_idx = order.iter().position(|(h, _)| *h == s.intro_focus);
-                        if let Some(next_idx) = step_focus_index(order.len(), cur_idx, shift) {
-                            s.intro_focus = order[next_idx].0;
+                    }
+                    LRESULT(0)
+                }
+                WM_MOUSELEAVE => {
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        s.intro_tracking_mouse = false;
+                        if s.intro_hover != IntroHit::None {
+                            s.intro_hover = IntroHit::None;
+                            s.render_intro();
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let (x, y) = mouse_dip(hwnd, lparam);
+                    let acts = state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| {
+                            let hit = s.intro_layout().hit_test(x, y);
+                            s.keyboard_focus_visible = false;
+                            if hit != IntroHit::None {
+                                s.intro_focus = hit;
+                                s.activate_intro_hit(hit)
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .unwrap_or_default();
+                    execute_actions(state, acts);
+                    LRESULT(0)
+                }
+                WM_KEYDOWN => {
+                    let vk = wparam.0 as u16;
+                    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let (handled, acts) = if let Ok(mut s) = state.try_borrow_mut() {
+                        if vk == VK_ESCAPE.0 {
+                            (true, s.dismiss_intro())
+                        } else if vk == VK_TAB.0 {
+                            let order = s.intro_layout().focus_order();
+                            let cur_idx = order.iter().position(|(h, _)| *h == s.intro_focus);
+                            if let Some(next_idx) = step_focus_index(order.len(), cur_idx, shift) {
+                                s.intro_focus = order[next_idx].0;
+                                s.keyboard_focus_visible = true;
+                            }
+                            (true, vec![DeferredAction::RenderIntro])
+                        } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                             s.keyboard_focus_visible = true;
-                        }
-                        (true, vec![DeferredAction::RenderIntro])
-                    } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
-                        s.keyboard_focus_visible = true;
-                        let hit = if s.intro_focus != IntroHit::None {
-                            s.intro_focus
+                            let hit = if s.intro_focus != IntroHit::None {
+                                s.intro_focus
+                            } else {
+                                IntroHit::Dismiss
+                            };
+                            (true, s.activate_intro_hit(hit))
                         } else {
-                            IntroHit::Dismiss
-                        };
-                        (true, s.activate_intro_hit(hit))
+                            (false, Vec::new())
+                        }
                     } else {
                         (false, Vec::new())
+                    };
+                    if !acts.is_empty() {
+                        execute_actions(state, acts);
                     }
-                } else {
-                    (false, Vec::new())
-                };
-                if !acts.is_empty() {
-                    execute_actions(state, acts);
+                    if handled {
+                        return LRESULT(0);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                if handled {
-                    return LRESULT(0);
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        },
-    )
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
+        )
+    }
 }
 
 fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredAction> {
     let mut acts = Vec::new();
     let mut changed = false;
-    if let Some(cap_idx) = s.hotkey_capture_row_index() {
-        if !matches!(hit, SettingsHit::HotkeyBadge(i) if i == cap_idx)
-            && !matches!(hit, SettingsHit::HotkeyAdd)
-        {
-            s.cancel_hotkey_capture();
-            acts.push(DeferredAction::ReregisterHotkeys);
-            acts.push(DeferredAction::RenderSettings);
-        }
+    if let Some(cap_idx) = s.hotkey_capture_row_index()
+        && !matches!(hit, SettingsHit::HotkeyBadge(i) if i == cap_idx)
+        && !matches!(hit, SettingsHit::HotkeyAdd)
+    {
+        s.cancel_hotkey_capture();
+        acts.push(DeferredAction::ReregisterHotkeys);
+        acts.push(DeferredAction::RenderSettings);
     }
     match hit {
         SettingsHit::Tab(tab) => {
@@ -8349,35 +8365,35 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             }
         }
         SettingsHit::TimeRuleMonitorMinus(i, mi) => {
-            if let Some((key, id)) = s.monitors.get(mi).map(|m| (m.key.clone(), m.id.clone())) {
-                if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                    let cur = r
-                        .individual_monitors
-                        .get(&key)
-                        .or_else(|| r.individual_monitors.get(&id))
-                        .copied()
-                        .unwrap_or(r.brightness);
-                    let next = cur.saturating_sub(5);
-                    r.individual_monitors.insert(key, next);
-                    s.sync_scheduler_config();
-                    changed = true;
-                }
+            if let Some((key, id)) = s.monitors.get(mi).map(|m| (m.key.clone(), m.id.clone()))
+                && let Some(r) = s.settings.adjustment_times.get_mut(i)
+            {
+                let cur = r
+                    .individual_monitors
+                    .get(&key)
+                    .or_else(|| r.individual_monitors.get(&id))
+                    .copied()
+                    .unwrap_or(r.brightness);
+                let next = cur.saturating_sub(5);
+                r.individual_monitors.insert(key, next);
+                s.sync_scheduler_config();
+                changed = true;
             }
         }
         SettingsHit::TimeRuleMonitorPlus(i, mi) => {
-            if let Some((key, id)) = s.monitors.get(mi).map(|m| (m.key.clone(), m.id.clone())) {
-                if let Some(r) = s.settings.adjustment_times.get_mut(i) {
-                    let cur = r
-                        .individual_monitors
-                        .get(&key)
-                        .or_else(|| r.individual_monitors.get(&id))
-                        .copied()
-                        .unwrap_or(r.brightness);
-                    let next = (cur + 5).min(100);
-                    r.individual_monitors.insert(key, next);
-                    s.sync_scheduler_config();
-                    changed = true;
-                }
+            if let Some((key, id)) = s.monitors.get(mi).map(|m| (m.key.clone(), m.id.clone()))
+                && let Some(r) = s.settings.adjustment_times.get_mut(i)
+            {
+                let cur = r
+                    .individual_monitors
+                    .get(&key)
+                    .or_else(|| r.individual_monitors.get(&id))
+                    .copied()
+                    .unwrap_or(r.brightness);
+                let next = (cur + 5).min(100);
+                r.individual_monitors.insert(key, next);
+                s.sync_scheduler_config();
+                changed = true;
             }
         }
         SettingsHit::TimeRuleBrightMinus(i) => {
@@ -8611,46 +8627,46 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         }
         SettingsHit::HotkeyCycleTarget(i) => {
             let monitor_keys: Vec<String> = s.monitors.iter().map(|m| m.key.clone()).collect();
-            if let Some(hk) = s.settings.hotkeys.get_mut(i) {
-                if hotkey_action_has_target(&hk.action) {
-                    hk.target_monitor = match hk.target_monitor.as_deref() {
-                        None => Some(ACTIVE_MONITOR_TARGET.to_string()),
-                        Some(ACTIVE_MONITOR_TARGET) => monitor_keys.first().cloned(),
-                        Some(cur) => {
-                            if let Some(pos) = monitor_keys.iter().position(|k| k == cur) {
-                                monitor_keys.get(pos + 1).cloned()
-                            } else {
-                                None
-                            }
+            if let Some(hk) = s.settings.hotkeys.get_mut(i)
+                && hotkey_action_has_target(&hk.action)
+            {
+                hk.target_monitor = match hk.target_monitor.as_deref() {
+                    None => Some(ACTIVE_MONITOR_TARGET.to_string()),
+                    Some(ACTIVE_MONITOR_TARGET) => monitor_keys.first().cloned(),
+                    Some(cur) => {
+                        if let Some(pos) = monitor_keys.iter().position(|k| k == cur) {
+                            monitor_keys.get(pos + 1).cloned()
+                        } else {
+                            None
                         }
-                    };
-                    acts.push(DeferredAction::ReregisterHotkeys);
-                    changed = true;
-                }
+                    }
+                };
+                acts.push(DeferredAction::ReregisterHotkeys);
+                changed = true;
             }
         }
         SettingsHit::HotkeyPresetMinus(i) => {
-            if let Some(hk) = s.settings.hotkeys.get_mut(i) {
-                if hotkey_action_has_preset(&hk.action) {
-                    match hk.action.as_str() {
-                        "set_brightness" => {
-                            hk.brightness_value = hk.brightness_value.saturating_sub(5);
-                        }
-                        "set_input" => {
-                            let cur = hk.input_code.unwrap_or(0x11);
-                            hk.input_code = Some(step_input_code(cur, -1));
-                        }
-                        "set_vcp" => {
-                            let cur = hk.vcp_value.unwrap_or(50);
-                            hk.vcp_value = Some(cur.saturating_sub(5));
-                        }
-                        _ => {
-                            hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, -1);
-                        }
+            if let Some(hk) = s.settings.hotkeys.get_mut(i)
+                && hotkey_action_has_preset(&hk.action)
+            {
+                match hk.action.as_str() {
+                    "set_brightness" => {
+                        hk.brightness_value = hk.brightness_value.saturating_sub(5);
                     }
-                    acts.push(DeferredAction::ReregisterHotkeys);
-                    changed = true;
+                    "set_input" => {
+                        let cur = hk.input_code.unwrap_or(0x11);
+                        hk.input_code = Some(step_input_code(cur, -1));
+                    }
+                    "set_vcp" => {
+                        let cur = hk.vcp_value.unwrap_or(50);
+                        hk.vcp_value = Some(cur.saturating_sub(5));
+                    }
+                    _ => {
+                        hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, -1);
+                    }
                 }
+                acts.push(DeferredAction::ReregisterHotkeys);
+                changed = true;
             }
         }
         SettingsHit::HotkeyEditVcp(i) => {
@@ -8663,27 +8679,27 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             }
         }
         SettingsHit::HotkeyPresetPlus(i) => {
-            if let Some(hk) = s.settings.hotkeys.get_mut(i) {
-                if hotkey_action_has_preset(&hk.action) {
-                    match hk.action.as_str() {
-                        "set_brightness" => {
-                            hk.brightness_value = (hk.brightness_value + 5).min(100);
-                        }
-                        "set_input" => {
-                            let cur = hk.input_code.unwrap_or(0x11);
-                            hk.input_code = Some(step_input_code(cur, 1));
-                        }
-                        "set_vcp" => {
-                            let cur = hk.vcp_value.unwrap_or(50);
-                            hk.vcp_value = Some(cur.saturating_add(5).min(100));
-                        }
-                        _ => {
-                            hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, 1);
-                        }
+            if let Some(hk) = s.settings.hotkeys.get_mut(i)
+                && hotkey_action_has_preset(&hk.action)
+            {
+                match hk.action.as_str() {
+                    "set_brightness" => {
+                        hk.brightness_value = (hk.brightness_value + 5).min(100);
                     }
-                    acts.push(DeferredAction::ReregisterHotkeys);
-                    changed = true;
+                    "set_input" => {
+                        let cur = hk.input_code.unwrap_or(0x11);
+                        hk.input_code = Some(step_input_code(cur, 1));
+                    }
+                    "set_vcp" => {
+                        let cur = hk.vcp_value.unwrap_or(50);
+                        hk.vcp_value = Some(cur.saturating_add(5).min(100));
+                    }
+                    _ => {
+                        hk.cycle_presets = step_cycle_preset(&hk.cycle_presets, 1);
+                    }
                 }
+                acts.push(DeferredAction::ReregisterHotkeys);
+                changed = true;
             }
         }
         SettingsHit::OverlayTimeoutMinus => {
@@ -9388,20 +9404,22 @@ unsafe fn draw_d2d_frame(
     hardware_rendering: bool,
     draw: impl FnOnce(&ID2D1RenderTarget, &mut BrushCache),
 ) {
-    let Some(rt) = ensure_rt(slot, res, hwnd, dpi, hardware_rendering) else {
-        return;
-    };
-    rt.BeginDraw();
-    if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
-        draw(&base, &mut slot.brushes);
-    }
-    match post_d2d_end_draw_action(rt.EndDraw(None, None).is_ok()) {
-        D2dPostDrawAction::ValidateClientRegion => {
-            let _ = ValidateRect(hwnd, None);
+    unsafe {
+        let Some(rt) = ensure_rt(slot, res, hwnd, dpi, hardware_rendering) else {
+            return;
+        };
+        rt.BeginDraw();
+        if let Ok(base) = windows::core::Interface::cast::<ID2D1RenderTarget>(&rt) {
+            draw(&base, &mut slot.brushes);
         }
-        D2dPostDrawAction::ResetAndInvalidate => {
-            slot.clear();
-            let _ = InvalidateRect(hwnd, None, false);
+        match post_d2d_end_draw_action(rt.EndDraw(None, None).is_ok()) {
+            D2dPostDrawAction::ValidateClientRegion => {
+                let _ = ValidateRect(hwnd, None);
+            }
+            D2dPostDrawAction::ResetAndInvalidate => {
+                slot.clear();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
         }
     }
 }
@@ -9643,51 +9661,53 @@ unsafe extern "system" fn rename_dlg_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return LRESULT(0);
-    }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameDlgState;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let st = &mut *ptr;
-    match msg {
-        WM_COMMAND => {
-            let cmd = wparam.0 & 0xFFFF;
-            match cmd {
-                RENAME_OK_ID => {
-                    let mut buf = [0u16; 256];
-                    let len = GetWindowTextW(st.edit_hwnd, &mut buf);
-                    let text = String::from_utf16_lossy(&buf[..len as usize])
-                        .trim()
-                        .to_string();
-                    st.result = if text.is_empty() {
-                        Some(RenameResult::Reset)
-                    } else {
-                        Some(RenameResult::Set(text))
-                    };
-                    st.done = true;
+    unsafe {
+        if msg == WM_CREATE {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return LRESULT(0);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameDlgState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+        match msg {
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                match cmd {
+                    RENAME_OK_ID => {
+                        let mut buf = [0u16; 256];
+                        let len = GetWindowTextW(st.edit_hwnd, &mut buf);
+                        let text = String::from_utf16_lossy(&buf[..len as usize])
+                            .trim()
+                            .to_string();
+                        st.result = if text.is_empty() {
+                            Some(RenameResult::Reset)
+                        } else {
+                            Some(RenameResult::Set(text))
+                        };
+                        st.done = true;
+                    }
+                    RENAME_RESET_ID => {
+                        st.result = Some(RenameResult::Reset);
+                        st.done = true;
+                    }
+                    RENAME_CANCEL_ID => {
+                        st.result = None;
+                        st.done = true;
+                    }
+                    _ => {}
                 }
-                RENAME_RESET_ID => {
-                    st.result = Some(RenameResult::Reset);
-                    st.done = true;
-                }
-                RENAME_CANCEL_ID => {
-                    st.result = None;
-                    st.done = true;
-                }
-                _ => {}
+                LRESULT(0)
             }
-            LRESULT(0)
+            WM_CLOSE => {
+                st.result = None;
+                st.done = true;
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        WM_CLOSE => {
-            st.result = None;
-            st.done = true;
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -10096,60 +10116,62 @@ unsafe extern "system" fn coords_dlg_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return LRESULT(0);
-    }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CoordsDlgState;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let st = &mut *ptr;
-    match msg {
-        WM_COMMAND => {
-            let cmd = wparam.0 & 0xFFFF;
-            match cmd {
-                MODAL_OK_ID => {
-                    let lat_s = read_hwnd_text(st.lat_edit);
-                    let lon_s = read_hwnd_text(st.lon_edit);
-                    match parse_solar_coordinates(&lat_s, &lon_s) {
-                        Ok(coords) => {
-                            st.result = Some(coords);
-                            st.done = true;
+    unsafe {
+        if msg == WM_CREATE {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return LRESULT(0);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CoordsDlgState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+        match msg {
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                match cmd {
+                    MODAL_OK_ID => {
+                        let lat_s = read_hwnd_text(st.lat_edit);
+                        let lon_s = read_hwnd_text(st.lon_edit);
+                        match parse_solar_coordinates(&lat_s, &lon_s) {
+                            Ok(coords) => {
+                                st.result = Some(coords);
+                                st.done = true;
+                            }
+                            Err(err) => {
+                                set_hwnd_text(st.hint_label, err);
+                            }
                         }
-                        Err(err) => {
-                            set_hwnd_text(st.hint_label, err);
+                    }
+                    MODAL_GET_LOC_ID => match query_windows_location() {
+                        Some((lat, lon)) => {
+                            set_hwnd_text(st.lat_edit, &format!("{lat:.4}"));
+                            set_hwnd_text(st.lon_edit, &format!("{lon:.4}"));
+                            set_hwnd_text(st.hint_label, "Location detected from Windows.");
                         }
+                        None => {
+                            set_hwnd_text(
+                                st.hint_label,
+                                "Windows location unavailable. Enter decimal coordinates.",
+                            );
+                        }
+                    },
+                    MODAL_CANCEL_ID => {
+                        st.result = None;
+                        st.done = true;
                     }
+                    _ => {}
                 }
-                MODAL_GET_LOC_ID => match query_windows_location() {
-                    Some((lat, lon)) => {
-                        set_hwnd_text(st.lat_edit, &format!("{lat:.4}"));
-                        set_hwnd_text(st.lon_edit, &format!("{lon:.4}"));
-                        set_hwnd_text(st.hint_label, "Location detected from Windows.");
-                    }
-                    None => {
-                        set_hwnd_text(
-                            st.hint_label,
-                            "Windows location unavailable. Enter decimal coordinates.",
-                        );
-                    }
-                },
-                MODAL_CANCEL_ID => {
-                    st.result = None;
-                    st.done = true;
-                }
-                _ => {}
+                LRESULT(0)
             }
-            LRESULT(0)
+            WM_CLOSE => {
+                st.result = None;
+                st.done = true;
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        WM_CLOSE => {
-            st.result = None;
-            st.done = true;
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -10370,46 +10392,48 @@ unsafe extern "system" fn time_dlg_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return LRESULT(0);
-    }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TimeDlgState;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let st = &mut *ptr;
-    match msg {
-        WM_COMMAND => {
-            let cmd = wparam.0 & 0xFFFF;
-            match cmd {
-                MODAL_OK_ID => {
-                    let text = read_hwnd_text(st.edit);
-                    match parse_exact_24h_time(&text) {
-                        Ok(valid) => {
-                            st.result = Some(valid);
-                            st.done = true;
-                        }
-                        Err(err) => {
-                            set_hwnd_text(st.hint_label, err);
+    unsafe {
+        if msg == WM_CREATE {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return LRESULT(0);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TimeDlgState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+        match msg {
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                match cmd {
+                    MODAL_OK_ID => {
+                        let text = read_hwnd_text(st.edit);
+                        match parse_exact_24h_time(&text) {
+                            Ok(valid) => {
+                                st.result = Some(valid);
+                                st.done = true;
+                            }
+                            Err(err) => {
+                                set_hwnd_text(st.hint_label, err);
+                            }
                         }
                     }
+                    MODAL_CANCEL_ID => {
+                        st.result = None;
+                        st.done = true;
+                    }
+                    _ => {}
                 }
-                MODAL_CANCEL_ID => {
-                    st.result = None;
-                    st.done = true;
-                }
-                _ => {}
+                LRESULT(0)
             }
-            LRESULT(0)
+            WM_CLOSE => {
+                st.result = None;
+                st.done = true;
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        WM_CLOSE => {
-            st.result = None;
-            st.done = true;
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -10572,47 +10596,49 @@ unsafe extern "system" fn vcp_dlg_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return LRESULT(0);
-    }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VcpDlgState;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let st = &mut *ptr;
-    match msg {
-        WM_COMMAND => {
-            let cmd = wparam.0 & 0xFFFF;
-            match cmd {
-                MODAL_OK_ID => {
-                    let code_s = read_hwnd_text(st.code_edit);
-                    let val_s = read_hwnd_text(st.val_edit);
-                    match parse_vcp_code_value(&code_s, &val_s, st.allow_arbitrary_vcp) {
-                        Ok(pair) => {
-                            st.result = Some(pair);
-                            st.done = true;
-                        }
-                        Err(err) => {
-                            set_hwnd_text(st.hint_label, err);
+    unsafe {
+        if msg == WM_CREATE {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return LRESULT(0);
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VcpDlgState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+        match msg {
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                match cmd {
+                    MODAL_OK_ID => {
+                        let code_s = read_hwnd_text(st.code_edit);
+                        let val_s = read_hwnd_text(st.val_edit);
+                        match parse_vcp_code_value(&code_s, &val_s, st.allow_arbitrary_vcp) {
+                            Ok(pair) => {
+                                st.result = Some(pair);
+                                st.done = true;
+                            }
+                            Err(err) => {
+                                set_hwnd_text(st.hint_label, err);
+                            }
                         }
                     }
+                    MODAL_CANCEL_ID => {
+                        st.result = None;
+                        st.done = true;
+                    }
+                    _ => {}
                 }
-                MODAL_CANCEL_ID => {
-                    st.result = None;
-                    st.done = true;
-                }
-                _ => {}
+                LRESULT(0)
             }
-            LRESULT(0)
+            WM_CLOSE => {
+                st.result = None;
+                st.done = true;
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        WM_CLOSE => {
-            st.result = None;
-            st.done = true;
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 

@@ -113,15 +113,15 @@ impl Catalog {
     /// Look up a translation string by key (supports flat keys and dotted nested keys).
     /// Falls back to `"en"` when the key is missing or empty, matching `src/Translate.js`.
     pub fn t<'a>(&'a self, key: &str) -> &'a str {
-        if let Some(val) = self.active.get(key) {
-            if !val.is_empty() {
-                return val.as_str();
-            }
+        if let Some(val) = self.active.get(key)
+            && !val.is_empty()
+        {
+            return val.as_str();
         }
-        if let Some(val) = self.fallback.get(key) {
-            if !val.is_empty() {
-                return val.as_str();
-            }
+        if let Some(val) = self.fallback.get(key)
+            && !val.is_empty()
+        {
+            return val.as_str();
         }
         ""
     }

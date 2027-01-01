@@ -599,18 +599,18 @@ impl SettingsWriter {
                                 continue;
                             }
 
-                            if !state.shutdown && !debounce.is_zero() {
-                                if let Some(last) = state.last_enqueued {
-                                    let elapsed = last.elapsed();
-                                    if elapsed < debounce {
-                                        let remaining = debounce - elapsed;
-                                        let Ok((guard, _)) = cv.wait_timeout(state, remaining)
-                                        else {
-                                            return;
-                                        };
-                                        state = guard;
-                                        continue;
-                                    }
+                            if !state.shutdown
+                                && !debounce.is_zero()
+                                && let Some(last) = state.last_enqueued
+                            {
+                                let elapsed = last.elapsed();
+                                if elapsed < debounce {
+                                    let remaining = debounce - elapsed;
+                                    let Ok((guard, _)) = cv.wait_timeout(state, remaining) else {
+                                        return;
+                                    };
+                                    state = guard;
+                                    continue;
                                 }
                             }
 
@@ -636,12 +636,12 @@ impl SettingsWriter {
     /// Never blocks on disk I/O.
     pub fn enqueue(&self, settings: AppSettings) {
         let (lock, cv) = &*self.shared;
-        if let Ok(mut state) = lock.lock() {
-            if !state.shutdown {
-                state.pending = Some(settings);
-                state.last_enqueued = Some(Instant::now());
-                cv.notify_one();
-            }
+        if let Ok(mut state) = lock.lock()
+            && !state.shutdown
+        {
+            state.pending = Some(settings);
+            state.last_enqueued = Some(Instant::now());
+            cv.notify_one();
         }
     }
 

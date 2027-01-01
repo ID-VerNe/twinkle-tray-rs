@@ -87,12 +87,12 @@ fn main() {
     }
 
     // Validate CLI action / target flag combinations before forwarding or running.
-    if parsed.is_action_command() || parsed.has_monitor_target() {
-        if let Err(err) = parsed.validate_command() {
-            attach_parent_console();
-            eprintln!("Error: {err}");
-            std::process::exit(1);
-        }
+    if (parsed.is_action_command() || parsed.has_monitor_target())
+        && let Err(err) = parsed.validate_command()
+    {
+        attach_parent_console();
+        eprintln!("Error: {err}");
+        std::process::exit(1);
     }
 
     // --List: query running instance over named pipe first, else clean JSON probe.

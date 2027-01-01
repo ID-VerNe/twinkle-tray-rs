@@ -31,7 +31,7 @@ impl BackendError {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn io(msg: impl Into<String>) -> Self {
         Self {
             code: "io_error",
@@ -543,7 +543,6 @@ impl MonitorBackend for MockBackend {
 /// Static hardware capabilities discovered once per monitor ID.
 /// Kept separate from mutable live control values so routine refreshes never revert user changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct StaticCapabilities {
     pub supports_contrast: bool,
     pub contrast_min: u32,
@@ -574,7 +573,6 @@ impl Default for StaticCapabilities {
 
 /// Mutable live control values tracked per monitor ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct LiveControlState {
     pub contrast: u8,
     pub volume: u8,
@@ -599,13 +597,12 @@ impl Default for LiveControlState {
 
 /// Thread-safe cache separating static monitor capabilities from mutable live control state.
 #[derive(Debug, Default)]
-#[allow(dead_code)]
 pub struct MonitorStateCache {
     static_caps: RwLock<HashMap<String, StaticCapabilities>>,
     live_state: RwLock<HashMap<String, LiveControlState>>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 impl MonitorStateCache {
     pub fn new() -> Self {
         Self::default()
@@ -676,17 +673,6 @@ impl MonitorStateCache {
             .remove(id);
     }
 
-    pub fn clear(&self) {
-        self.static_caps
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
-        self.live_state
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
-    }
-
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.static_caps
@@ -709,19 +695,18 @@ impl MonitorStateCache {
 
 /// Per-monitor cached handle store supporting concurrent access across distinct monitors
 /// without holding a global lock during I/O, plus single-retry eviction on I/O errors.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct HandleCache<H> {
     slots: Mutex<HashMap<String, Arc<Mutex<Option<H>>>>>,
 }
 
-#[allow(dead_code)]
 impl<H> Default for HandleCache<H> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 impl<H> HandleCache<H> {
     pub fn new() -> Self {
         Self {
@@ -772,10 +757,10 @@ impl<H> HandleCache<H> {
         let fresh = open()?;
         *guard = Some(fresh);
         let res = op(guard.as_ref().expect("just inserted"));
-        if let Err(ref err) = res {
-            if err.code == "io_error" {
-                *guard = None;
-            }
+        if let Err(ref err) = res
+            && err.code == "io_error"
+        {
+            *guard = None;
         }
         res
     }
@@ -831,6 +816,7 @@ impl<H> HandleCache<H> {
     }
 
     /// Evicts all cached handles (called when display topology is re-enumerated).
+    #[cfg(test)]
     pub fn clear(&self) {
         let removed_slots: Vec<Arc<Mutex<Option<H>>>> = {
             let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
@@ -946,7 +932,7 @@ pub struct ParsedCapabilities {
     pub input_sources: Vec<InputSource>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 impl ParsedCapabilities {
     /// Returns true if the capabilities string advertised a non-empty `vcp(...)` block
     /// that can safely gate secondary VCP probes.
@@ -962,6 +948,7 @@ impl ParsedCapabilities {
 
 /// Parses all advertised VCP feature codes and `0x60(...)` input sources from a
 /// DDC/CI capabilities string.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_capabilities(caps: &str) -> ParsedCapabilities {
     let lower = caps.to_ascii_lowercase();
     let Some(vcp_start) = lower.find("vcp(") else {
@@ -1019,19 +1006,19 @@ pub fn parse_capabilities(caps: &str) -> ParsedCapabilities {
                 depth += 1;
             } else if ch == b')' {
                 depth -= 1;
-                if depth == 1 {
-                    if let Some(start) = input_list_start.take() {
-                        let inner = &slice[start..i];
-                        let mut seen = Vec::new();
-                        for tok in inner.split_whitespace() {
-                            let tok = tok.trim_start_matches("0x");
-                            if let Ok(code) = u16::from_str_radix(tok, 16) {
-                                if !seen.contains(&code) {
-                                    seen.push(code);
-                                    out.input_sources
-                                        .push(InputSource::new(code, input_code_label(code)));
-                                }
-                            }
+                if depth == 1
+                    && let Some(start) = input_list_start.take()
+                {
+                    let inner = &slice[start..i];
+                    let mut seen = Vec::new();
+                    for tok in inner.split_whitespace() {
+                        let tok = tok.trim_start_matches("0x");
+                        if let Ok(code) = u16::from_str_radix(tok, 16)
+                            && !seen.contains(&code)
+                        {
+                            seen.push(code);
+                            out.input_sources
+                                .push(InputSource::new(code, input_code_label(code)));
                         }
                     }
                 }
@@ -1041,11 +1028,4 @@ pub fn parse_capabilities(caps: &str) -> ParsedCapabilities {
     }
 
     out
-}
-
-/// Parses `vcp(... 60(0F 11 12 ...) ...)` from a DDC/CI capabilities string.
-/// Deduplicates input codes preserving discovery order and ignores invalid tokens.
-#[allow(dead_code)]
-pub fn parse_input_sources_from_capabilities(caps: &str) -> Vec<InputSource> {
-    parse_capabilities(caps).input_sources
 }

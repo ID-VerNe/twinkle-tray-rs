@@ -50,10 +50,10 @@ impl RotatingLogger {
     /// Appends a formatted timestamped entry to the log file, rotating when needed.
     pub fn log(&self, level: &str, component: &str, message: &str) -> io::Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
 
         let clean_msg = message.trim_end_matches(['\r', '\n']);
@@ -65,10 +65,10 @@ impl RotatingLogger {
             clean_msg
         );
 
-        if let Ok(meta) = fs::metadata(&self.path) {
-            if meta.len().saturating_add(line.len() as u64) > self.max_bytes {
-                self.rotate_locked()?;
-            }
+        if let Ok(meta) = fs::metadata(&self.path)
+            && meta.len().saturating_add(line.len() as u64) > self.max_bytes
+        {
+            self.rotate_locked()?;
         }
 
         let mut file = OpenOptions::new()

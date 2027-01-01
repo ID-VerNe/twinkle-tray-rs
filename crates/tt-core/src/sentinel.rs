@@ -44,10 +44,10 @@ impl DdcSentinel {
 
     fn ensure_parent_dir(&self, inner: &mut SentinelInner) -> io::Result<()> {
         if !inner.parent_created {
-            if let Some(parent) = self.path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
             }
             inner.parent_created = true;
         }
