@@ -51,12 +51,12 @@ use tt_updater::{
     check_for_updates, download_and_verify, select_portable_asset, write_apply_script,
     UpdateManifest, UpdateStatus, DEFAULT_FEED_URL,
 };
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BSTR, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_HWND_RENDER_TARGET_PROPERTIES,
@@ -65,16 +65,21 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, MonitorFromWindow, ScreenToClient, ValidateRect, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT,
-    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
+    InvalidateRect, MonitorFromPoint, MonitorFromWindow, ScreenToClient, SetBkColor, SetBkMode,
+    SetTextColor, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+use windows::Win32::UI::Accessibility::{
+    NotificationKind_Other, NotificationProcessing_ImportantMostRecent, NotifyWinEvent,
+    UiaClientsAreListening, UiaHostProviderFromHwnd, UiaRaiseNotificationEvent,
+};
+use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
@@ -93,12 +98,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SendMessageW, SendNotifyMessageW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, BS_DEFPUSHBUTTON,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, HTCLIENT, HWND_BROADCAST,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, LWA_ALPHA, MINMAXINFO, MSG, MSLLHOOKSTRUCT,
+    CHILDID_SELF, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
+    EVENT_OBJECT_LIVEREGIONCHANGED, GWLP_USERDATA, HTCLIENT, HWND_BROADCAST, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, LWA_ALPHA, MINMAXINFO, MSG, MSLLHOOKSTRUCT, OBJID_CLIENT,
     PM_NOREMOVE, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_DESTROY,
-    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_GETOBJECT, WM_HOTKEY,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT, WM_HOTKEY,
     WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
     WM_POWERBROADCAST, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
     WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
@@ -462,20 +469,45 @@ fn should_suppress_overlay(disable_overlay: bool, fullscreen_active: bool) -> bo
     disable_overlay || fullscreen_active
 }
 
-fn parse_solar_coordinates(lat_str: &str, lon_str: &str) -> Result<(f64, f64), &'static str> {
-    let lat = lat_str
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| "Enter valid decimal numbers for latitude and longitude.")?;
-    let lon = lon_str
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| "Enter valid decimal numbers for latitude and longitude.")?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SolarCoordField {
+    Latitude,
+    Longitude,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VcpField {
+    Code,
+    Value,
+}
+
+fn parse_solar_coordinates(
+    lat_str: &str,
+    lon_str: &str,
+) -> Result<(f64, f64), (SolarCoordField, &'static str)> {
+    let lat = lat_str.trim().parse::<f64>().map_err(|_| {
+        (
+            SolarCoordField::Latitude,
+            "Enter valid decimal numbers for latitude and longitude.",
+        )
+    })?;
+    let lon = lon_str.trim().parse::<f64>().map_err(|_| {
+        (
+            SolarCoordField::Longitude,
+            "Enter valid decimal numbers for latitude and longitude.",
+        )
+    })?;
     if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
-        return Err("Latitude must be between -90.0 and 90.0.");
+        return Err((
+            SolarCoordField::Latitude,
+            "Latitude must be between -90.0 and 90.0.",
+        ));
     }
     if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
-        return Err("Longitude must be between -180.0 and 180.0.");
+        return Err((
+            SolarCoordField::Longitude,
+            "Longitude must be between -180.0 and 180.0.",
+        ));
     }
     Ok((lat, lon))
 }
@@ -510,32 +542,37 @@ fn parse_vcp_code_value(
     code_str: &str,
     val_str: &str,
     allow_arbitrary_vcp: bool,
-) -> Result<(u8, u16), &'static str> {
+) -> Result<(u8, u16), (VcpField, &'static str)> {
     let c_trimmed = code_str.trim();
     let code = if let Some(hex) = c_trimmed
         .strip_prefix("0x")
         .or_else(|| c_trimmed.strip_prefix("0X"))
     {
-        u8::from_str_radix(hex, 16).map_err(|_| "VCP code must be hex (e.g. 0x12).")?
+        u8::from_str_radix(hex, 16)
+            .map_err(|_| (VcpField::Code, "VCP code must be hex (e.g. 0x12)."))?
     } else {
         c_trimmed
             .parse::<u8>()
             .or_else(|_| u8::from_str_radix(c_trimmed, 16))
-            .map_err(|_| "VCP code must be hex (e.g. 0x12) or 0–255.")?
+            .map_err(|_| (VcpField::Code, "VCP code must be hex (e.g. 0x12) or 0–255."))?
     };
     if !is_vcp_code_allowed(code, allow_arbitrary_vcp) {
-        return Err("That VCP code is blocked for display safety.");
+        return Err((
+            VcpField::Code,
+            "That VCP code is blocked for display safety.",
+        ));
     }
     let v_trimmed = val_str.trim();
     let val = if let Some(hex) = v_trimmed
         .strip_prefix("0x")
         .or_else(|| v_trimmed.strip_prefix("0X"))
     {
-        u16::from_str_radix(hex, 16).map_err(|_| "Value must be a number (0–65535).")?
+        u16::from_str_radix(hex, 16)
+            .map_err(|_| (VcpField::Value, "Value must be a number (0–65535)."))?
     } else {
         v_trimmed
             .parse::<u16>()
-            .map_err(|_| "Value must be a number (0–65535).")?
+            .map_err(|_| (VcpField::Value, "Value must be a number (0–65535)."))?
     };
     Ok((code, val))
 }
@@ -1419,6 +1456,16 @@ impl AppState {
         if !any_visible {
             self.drop_all_render_targets();
             self.res = None;
+        }
+    }
+
+    fn modal_dialog_context(&self) -> ModalDialogContext {
+        ModalDialogContext {
+            owner: self.settings_hwnd,
+            palette: self.palette,
+            is_win11: self.is_win11,
+            is_rtl: self.is_rtl,
+            text_scale: self.text_scale,
         }
     }
 
@@ -5924,19 +5971,16 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         .cloned()
                         .unwrap_or_else(|| m.name.clone());
                     Some((
-                        s.settings_hwnd,
+                        s.modal_dialog_context(),
                         m.key.clone(),
                         current,
                         s.rename_dialog_strings.clone(),
-                        s.is_rtl,
-                        s.text_scale,
                     ))
                 });
-                let Some((owner, key, current, strings, is_rtl, text_scale)) = info else {
+                let Some((ctx, key, current, strings)) = info else {
                     continue;
                 };
-                if let Some(result) =
-                    prompt_rename_dialog(owner, &current, &strings, is_rtl, text_scale)
+                if let Some(result) = prompt_rename_dialog(ctx, &current, &strings)
                     && let Ok(mut s) = state.try_borrow_mut()
                 {
                     match result {
@@ -5955,48 +5999,24 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
             DeferredAction::PromptSolarCoords => {
                 let info = state.try_borrow().ok().map(|s| {
                     (
-                        s.settings_hwnd,
+                        s.modal_dialog_context(),
                         s.settings.suncalc_lat,
                         s.settings.suncalc_lon,
-                        s.panel_strings.sun_coords_edit_label.to_string(),
-                        s.panel_strings.sun_get_location_label.to_string(),
-                        s.catalog.t("SETTINGS_TIME_LAT").to_string(),
-                        s.catalog.t("SETTINGS_TIME_LONG").to_string(),
-                        s.catalog.t("GENERIC_SAVE").to_string(),
-                        s.panel_strings.cancel_label.to_string(),
-                        s.is_rtl,
-                        s.text_scale,
+                        CoordsDialogStrings {
+                            title: s.panel_strings.sun_coords_edit_label.to_string(),
+                            get_location: s.panel_strings.sun_get_location_label.to_string(),
+                            latitude: s.catalog.t("SETTINGS_TIME_LAT").to_string(),
+                            longitude: s.catalog.t("SETTINGS_TIME_LONG").to_string(),
+                            save: s.catalog.t("GENERIC_SAVE").to_string(),
+                            cancel: s.panel_strings.cancel_label.to_string(),
+                        },
                     )
                 });
-                let Some((
-                    owner,
-                    lat,
-                    lon,
-                    title,
-                    get_loc_lbl,
-                    lat_lbl,
-                    lon_lbl,
-                    save_lbl,
-                    cancel_lbl,
-                    is_rtl,
-                    text_scale,
-                )) = info
-                else {
+                let Some((ctx, lat, lon, strings)) = info else {
                     continue;
                 };
-                if let Some((new_lat, new_lon)) = prompt_coordinates_dialog(
-                    owner,
-                    lat,
-                    lon,
-                    &title,
-                    &get_loc_lbl,
-                    &lat_lbl,
-                    &lon_lbl,
-                    &save_lbl,
-                    &cancel_lbl,
-                    is_rtl,
-                    text_scale,
-                ) && let Ok(mut s) = state.try_borrow_mut()
+                if let Some((new_lat, new_lon)) = prompt_coordinates_dialog(ctx, lat, lon, &strings)
+                    && let Ok(mut s) = state.try_borrow_mut()
                 {
                     s.settings.suncalc_lat = new_lat;
                     s.settings.suncalc_lon = new_lon;
@@ -6012,29 +6032,19 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         return None;
                     }
                     Some((
-                        s.settings_hwnd,
+                        s.modal_dialog_context(),
                         rule.time.clone(),
                         s.panel_strings.time_edit_label.to_string(),
                         s.catalog.t("GENERIC_SAVE").to_string(),
                         s.panel_strings.cancel_label.to_string(),
-                        s.is_rtl,
-                        s.text_scale,
                     ))
                 });
-                let Some((owner, current_time, title, save_lbl, cancel_lbl, is_rtl, text_scale)) =
-                    info
-                else {
+                let Some((ctx, current_time, title, save_lbl, cancel_lbl)) = info else {
                     continue;
                 };
-                if let Some(new_time) = prompt_time_dialog(
-                    owner,
-                    &current_time,
-                    &title,
-                    &save_lbl,
-                    &cancel_lbl,
-                    is_rtl,
-                    text_scale,
-                ) && let Ok(mut s) = state.try_borrow_mut()
+                if let Some(new_time) =
+                    prompt_time_dialog(ctx, &current_time, &title, &save_lbl, &cancel_lbl)
+                    && let Ok(mut s) = state.try_borrow_mut()
                     && let Some(rule) = s.settings.adjustment_times.get_mut(index)
                 {
                     rule.time = new_time;
@@ -6050,42 +6060,23 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                         return None;
                     }
                     Some((
-                        s.settings_hwnd,
+                        s.modal_dialog_context(),
                         hk.vcp_code.unwrap_or(0x12),
                         hk.vcp_value.unwrap_or(50),
                         s.settings.allow_arbitrary_vcp,
-                        s.panel_strings.hotkey_vcp_edit_label.to_string(),
-                        s.catalog.t("GENERIC_SAVE").to_string(),
-                        s.panel_strings.cancel_label.to_string(),
-                        s.is_rtl,
-                        s.text_scale,
+                        VcpDialogStrings {
+                            title: s.panel_strings.hotkey_vcp_edit_label.to_string(),
+                            save: s.catalog.t("GENERIC_SAVE").to_string(),
+                            cancel: s.panel_strings.cancel_label.to_string(),
+                        },
                     ))
                 });
-                let Some((
-                    owner,
-                    code,
-                    val,
-                    allow_arbitrary_vcp,
-                    title,
-                    save_lbl,
-                    cancel_lbl,
-                    is_rtl,
-                    text_scale,
-                )) = info
-                else {
+                let Some((ctx, code, val, allow_arbitrary_vcp, strings)) = info else {
                     continue;
                 };
-                if let Some((new_code, new_val)) = prompt_vcp_dialog(
-                    owner,
-                    code,
-                    val,
-                    allow_arbitrary_vcp,
-                    &title,
-                    &save_lbl,
-                    &cancel_lbl,
-                    is_rtl,
-                    text_scale,
-                ) {
+                if let Some((new_code, new_val)) =
+                    prompt_vcp_dialog(ctx, code, val, allow_arbitrary_vcp, &strings)
+                {
                     let mut rereg = false;
                     if let Ok(mut s) = state.try_borrow_mut()
                         && let Some(hk) = s.settings.hotkeys.get_mut(index)
@@ -9841,172 +9832,229 @@ impl Drop for FontGuard {
     }
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+struct BrushGuard(HBRUSH);
 
-const RENAME_LABEL_ID: usize = 2000;
-const RENAME_EDIT_ID: usize = 2001;
-const RENAME_OK_ID: usize = 1;
-const RENAME_CANCEL_ID: usize = 2;
-const RENAME_RESET_ID: usize = 3;
-
-struct RenameDlgState {
-    edit_hwnd: HWND,
-    result: Option<RenameResult>,
-    done: bool,
-}
-
-unsafe extern "system" fn rename_dlg_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        if msg == WM_CREATE {
-            let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return LRESULT(0);
-        }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameDlgState;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let st = &mut *ptr;
-        match msg {
-            WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
-                match cmd {
-                    RENAME_OK_ID => {
-                        let mut buf = [0u16; 256];
-                        let len = GetWindowTextW(st.edit_hwnd, &mut buf);
-                        let text = String::from_utf16_lossy(&buf[..len as usize])
-                            .trim()
-                            .to_string();
-                        st.result = if text.is_empty() {
-                            Some(RenameResult::Reset)
-                        } else {
-                            Some(RenameResult::Set(text))
-                        };
-                        st.done = true;
-                    }
-                    RENAME_RESET_ID => {
-                        st.result = Some(RenameResult::Reset);
-                        st.done = true;
-                    }
-                    RENAME_CANCEL_ID => {
-                        st.result = None;
-                        st.done = true;
-                    }
-                    _ => {}
-                }
-                LRESULT(0)
+impl Drop for BrushGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = DeleteObject(self.0);
             }
-            WM_CLOSE => {
-                st.result = None;
-                st.done = true;
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
 
-fn prompt_rename_dialog(
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+const MODAL_TEXT_BUF_LEN: usize = 256;
+const MODAL_RENAME_MAX_CHARS: usize = 128;
+const MODAL_COORDS_MAX_CHARS: usize = 32;
+const MODAL_TIME_MAX_CHARS: usize = 32;
+const MODAL_VCP_MAX_CHARS: usize = 32;
+
+const RENAME_LABEL_ID: usize = 2000;
+const RENAME_EDIT_ID: usize = 2001;
+const RENAME_RESET_ID: usize = 3;
+
+const MODAL_OK_ID: usize = 1;
+const MODAL_CANCEL_ID: usize = 2;
+const MODAL_GET_LOC_ID: usize = 3;
+const MODAL_EDIT1_ID: usize = 2101;
+const MODAL_EDIT2_ID: usize = 2102;
+const MODAL_HINT_ID: usize = 2103;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CoordsDialogStrings {
+    title: String,
+    get_location: String,
+    latitude: String,
+    longitude: String,
+    save: String,
+    cancel: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VcpDialogStrings {
+    title: String,
+    save: String,
+    cancel: String,
+}
+
+#[derive(Clone, Copy)]
+struct ModalDialogContext {
     owner: HWND,
-    current: &str,
-    strings: &RenameDialogStrings,
+    palette: Palette,
+    is_win11: bool,
     is_rtl: bool,
     text_scale: f32,
-) -> Option<RenameResult> {
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModalGdiColors {
+    dialog_bg: COLORREF,
+    text_fg: COLORREF,
+    edit_bg: COLORREF,
+    edit_fg: COLORREF,
+    btn_bg: COLORREF,
+    btn_fg: COLORREF,
+}
+
+fn d2d_color_to_colorref(c: D2D1_COLOR_F) -> COLORREF {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    COLORREF(r | (g << 8) | (b << 16))
+}
+
+fn d2d_color_over_to_colorref(fg: D2D1_COLOR_F, bg: D2D1_COLOR_F) -> COLORREF {
+    let a = fg.a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    d2d_color_to_colorref(D2D1_COLOR_F {
+        r: fg.r * a + bg.r * inv,
+        g: fg.g * a + bg.g * inv,
+        b: fg.b * a + bg.b * inv,
+        a: 1.0,
+    })
+}
+
+impl ModalGdiColors {
+    fn from_palette(palette: &Palette) -> Self {
+        let dialog_bg = d2d_color_to_colorref(palette.window_bg_solid);
+        let text_fg = d2d_color_to_colorref(palette.text_primary);
+        if palette.is_high_contrast {
+            Self {
+                dialog_bg,
+                text_fg,
+                edit_bg: dialog_bg,
+                edit_fg: text_fg,
+                btn_bg: d2d_color_to_colorref(palette.button_bg),
+                btn_fg: d2d_color_to_colorref(palette.button_border),
+            }
+        } else {
+            let edit_bg = if palette.is_dark {
+                d2d_color_over_to_colorref(palette.card_bg, palette.window_bg_solid)
+            } else {
+                d2d_color_over_to_colorref(palette.button_bg, palette.window_bg_solid)
+            };
+            let btn_bg = d2d_color_over_to_colorref(palette.button_bg, palette.window_bg_solid);
+            Self {
+                dialog_bg,
+                text_fg,
+                edit_bg,
+                edit_fg: text_fg,
+                btn_bg,
+                btn_fg: text_fg,
+            }
+        }
+    }
+}
+
+struct ModalBrushSet {
+    dialog_bg: BrushGuard,
+    edit_bg: BrushGuard,
+}
+
+impl ModalBrushSet {
+    unsafe fn new(colors: ModalGdiColors) -> Self {
+        unsafe {
+            Self {
+                dialog_bg: BrushGuard(CreateSolidBrush(colors.dialog_bg)),
+                edit_bg: BrushGuard(CreateSolidBrush(colors.edit_bg)),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ModalSizing {
+    Dip { client_w: f32, client_h: f32 },
+    RenameLayout,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RenameControlSlot {
+    Label,
+    Edit,
+    ResetBtn,
+    CancelBtn,
+    OkBtn,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ModalChildPlacement {
+    Dip { x: f32, y: f32, w: f32, h: f32 },
+    Rename(RenameControlSlot),
+}
+
+impl ModalChildPlacement {
+    const fn dip(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self::Dip { x, y, w, h }
+    }
+}
+
+fn compute_modal_dip_scale(dpi: f32, text_scale: f32) -> f32 {
+    (dpi / 96.0).max(0.5) * text_scale.clamp(1.0, 2.0)
+}
+
+fn compute_modal_dip_font_height(dpi: f32, text_scale: f32) -> i32 {
+    let scale = compute_modal_dip_scale(dpi, text_scale);
+    -((13.0 * scale).round() as i32).max(12)
+}
+
+fn scale_modal_dip_rect(x: f32, y: f32, w: f32, h: f32, scale: f32) -> RenameDialogRect {
+    RenameDialogRect {
+        x: (x * scale).round() as i32,
+        y: (y * scale).round() as i32,
+        w: (w * scale).round() as i32,
+        h: (h * scale).round() as i32,
+    }
+}
+
+fn compute_modal_metrics(sizing: ModalSizing, dpi: f32, text_scale: f32) -> (i32, i32, i32) {
+    match sizing {
+        ModalSizing::Dip { client_w, client_h } => {
+            let scale = compute_modal_dip_scale(dpi, text_scale);
+            let cw = (client_w * scale).round() as i32;
+            let ch = (client_h * scale).round() as i32;
+            let font_h = compute_modal_dip_font_height(dpi, text_scale);
+            (cw, ch, font_h)
+        }
+        ModalSizing::RenameLayout => {
+            let layout = compute_rename_dialog_layout(dpi, text_scale);
+            (layout.client_w, layout.client_h, layout.font_height)
+        }
+    }
+}
+
+fn resolve_child_rect(
+    placement: ModalChildPlacement,
+    dpi: f32,
+    text_scale: f32,
+) -> RenameDialogRect {
+    match placement {
+        ModalChildPlacement::Dip { x, y, w, h } => {
+            let scale = compute_modal_dip_scale(dpi, text_scale);
+            scale_modal_dip_rect(x, y, w, h, scale)
+        }
+        ModalChildPlacement::Rename(slot) => {
+            let layout = compute_rename_dialog_layout(dpi, text_scale);
+            match slot {
+                RenameControlSlot::Label => layout.label,
+                RenameControlSlot::Edit => layout.edit,
+                RenameControlSlot::ResetBtn => layout.reset_btn,
+                RenameControlSlot::CancelBtn => layout.cancel_btn,
+                RenameControlSlot::OkBtn => layout.ok_btn,
+            }
+        }
+    }
+}
+
+unsafe fn create_modal_font(font_height: i32) -> HFONT {
     unsafe {
-        let hinstance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
-        let cls = w!("TwinkleTrayRs.RenameDlg");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(rename_dlg_proc),
-            hInstance: hinstance,
-            hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
-            lpszClassName: cls,
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc);
-
-        let dpi = window_dpi(owner);
-        let layout = compute_rename_dialog_layout(dpi, text_scale);
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-        let mut ex_style = WS_EX_TOPMOST;
-        if is_rtl {
-            ex_style |= WS_EX_LAYOUTRTL;
-        }
-        let mut win_rc = RECT {
-            left: 0,
-            top: 0,
-            right: layout.client_w,
-            bottom: layout.client_h,
-        };
-        let _ = AdjustWindowRectExForDpi(&mut win_rc, style, false, ex_style, dpi as u32);
-        let mut w = (win_rc.right - win_rc.left).max(layout.client_w);
-        let mut h = (win_rc.bottom - win_rc.top).max(layout.client_h);
-
-        let mut owner_rect = RECT::default();
-        let _ = GetWindowRect(owner, &mut owner_rect);
-        let mut x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
-        let mut y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
-
-        let hmon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            let work = mi.rcWork;
-            let work_w = (work.right - work.left).max(240);
-            let work_h = (work.bottom - work.top).max(160);
-            w = w.min(work_w);
-            h = h.min(work_h);
-            let max_x = (work.right - w).max(work.left);
-            let max_y = (work.bottom - h).max(work.top);
-            x = x.clamp(work.left, max_x);
-            y = y.clamp(work.top, max_y);
-        }
-
-        if !owner.0.is_null() {
-            let _ = EnableWindow(owner, false);
-        }
-        let owner_guard = OwnerEnableGuard(owner);
-
-        let title_w = to_wide_null(&strings.title);
-        let label_w = to_wide_null(&strings.label);
-        let initial_w = to_wide_null(current);
-        let reset_w = to_wide_null(&strings.reset);
-        let cancel_w = to_wide_null(&strings.cancel);
-        let ok_w = to_wide_null(&strings.ok);
-
-        let mut dlg_state = RenameDlgState {
-            edit_hwnd: HWND::default(),
-            result: None,
-            done: false,
-        };
-        let hwnd = CreateWindowExW(
-            ex_style,
-            cls,
-            PCWSTR(title_w.as_ptr()),
-            style,
-            x,
-            y,
-            w,
-            h,
-            owner,
-            None,
-            hinstance,
-            Some((&mut dlg_state as *mut RenameDlgState).cast()),
-        )
-        .ok()?;
-
-        let font = CreateFontW(
-            layout.font_height,
+        CreateFontW(
+            font_height,
             0,
             0,
             0,
@@ -10020,142 +10068,12 @@ fn prompt_rename_dialog(
             CLEARTYPE_QUALITY.0 as u32,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             w!("Segoe UI"),
-        );
-        let font_guard = FontGuard(font);
-        let apply_font = |child: HWND| {
-            if !font.0.is_null() {
-                let _ = SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-            }
-        };
-
-        let child_ex = WINDOW_EX_STYLE::default();
-        if let Ok(label_hwnd) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(label_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            layout.label.x,
-            layout.label.y,
-            layout.label.w,
-            layout.label.h,
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_LABEL_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(label_hwnd);
-        }
-
-        let edit = CreateWindowExW(
-            child_ex,
-            w!("EDIT"),
-            PCWSTR(initial_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            layout.edit.x,
-            layout.edit.y,
-            layout.edit.w,
-            layout.edit.h,
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_EDIT_ID as *mut _),
-            hinstance,
-            None,
         )
-        .ok()?;
-        apply_font(edit);
-        dlg_state.edit_hwnd = edit;
-
-        if let Ok(reset_hwnd) = CreateWindowExW(
-            child_ex,
-            w!("BUTTON"),
-            PCWSTR(reset_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            layout.reset_btn.x,
-            layout.reset_btn.y,
-            layout.reset_btn.w,
-            layout.reset_btn.h,
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_RESET_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(reset_hwnd);
-        }
-        if let Ok(cancel_hwnd) = CreateWindowExW(
-            child_ex,
-            w!("BUTTON"),
-            PCWSTR(cancel_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            layout.cancel_btn.x,
-            layout.cancel_btn.y,
-            layout.cancel_btn.w,
-            layout.cancel_btn.h,
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_CANCEL_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(cancel_hwnd);
-        }
-        if let Ok(ok_hwnd) = CreateWindowExW(
-            child_ex,
-            w!("BUTTON"),
-            PCWSTR(ok_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            layout.ok_btn.x,
-            layout.ok_btn.y,
-            layout.ok_btn.w,
-            layout.ok_btn.h,
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(RENAME_OK_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(ok_hwnd);
-        }
-
-        let _ = SetFocus(edit);
-        let _ = SetForegroundWindow(hwnd);
-        let mut msg = MSG::default();
-        let mut received_quit: Option<i32> = None;
-        loop {
-            if dlg_state.done {
-                break;
-            }
-            let ret = GetMessageW(&mut msg, None, 0, 0);
-            if ret.0 == 0 {
-                received_quit = Some(msg.wParam.0 as i32);
-                break;
-            }
-            if ret.0 == -1 {
-                break;
-            }
-            if !IsDialogMessageW(hwnd, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        let _ = DestroyWindow(hwnd);
-        drop(font_guard);
-        drop(owner_guard);
-        if !owner.0.is_null() {
-            let _ = SetForegroundWindow(owner);
-        }
-        if let Some(code) = received_quit {
-            PostQuitMessage(code);
-        }
-        dlg_state.result
     }
 }
 
-const MODAL_OK_ID: usize = 1;
-const MODAL_CANCEL_ID: usize = 2;
-const MODAL_GET_LOC_ID: usize = 3;
-const MODAL_EDIT1_ID: usize = 2101;
-const MODAL_EDIT2_ID: usize = 2102;
-const MODAL_HINT_ID: usize = 2103;
-
 fn read_hwnd_text(hwnd: HWND) -> String {
-    let mut buf = [0u16; 256];
+    let mut buf = [0u16; MODAL_TEXT_BUF_LEN];
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..len as usize])
         .trim()
@@ -10171,148 +10089,81 @@ fn set_hwnd_text(hwnd: HWND, text: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_modal_dialog_frame(
-    owner: HWND,
-    cls: PCWSTR,
-    wnd_proc: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
-    title: &str,
-    client_w_dip: f32,
-    client_h_dip: f32,
-    is_rtl: bool,
-    text_scale: f32,
-    create_param: *mut std::ffi::c_void,
-) -> Option<(HWND, HINSTANCE, HFONT, f32)> {
-    unsafe {
-        let hinstance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: wnd_proc,
-            hInstance: hinstance,
-            hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
-            lpszClassName: cls,
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc);
-
-        let dpi = window_dpi(owner);
-        let scale = (dpi / 96.0) * text_scale.clamp(1.0, 2.0);
-        let cw = (client_w_dip * scale).round() as i32;
-        let ch = (client_h_dip * scale).round() as i32;
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-        let mut ex_style = WS_EX_TOPMOST;
-        if is_rtl {
-            ex_style |= WS_EX_LAYOUTRTL;
-        }
-        let mut win_rc = RECT {
-            left: 0,
-            top: 0,
-            right: cw,
-            bottom: ch,
-        };
-        let _ = AdjustWindowRectExForDpi(&mut win_rc, style, false, ex_style, dpi as u32);
-        let mut w = (win_rc.right - win_rc.left).max(cw);
-        let mut h = (win_rc.bottom - win_rc.top).max(ch);
-
-        let mut owner_rect = RECT::default();
-        let _ = GetWindowRect(owner, &mut owner_rect);
-        let mut x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
-        let mut y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
-
-        let hmon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            let work = mi.rcWork;
-            let work_w = (work.right - work.left).max(240);
-            let work_h = (work.bottom - work.top).max(160);
-            w = w.min(work_w);
-            h = h.min(work_h);
-            let max_x = (work.right - w).max(work.left);
-            let max_y = (work.bottom - h).max(work.top);
-            x = x.clamp(work.left, max_x);
-            y = y.clamp(work.top, max_y);
-        }
-
-        let title_w = to_wide_null(title);
-        let hwnd = CreateWindowExW(
-            ex_style,
-            cls,
-            PCWSTR(title_w.as_ptr()),
-            style,
-            x,
-            y,
-            w,
-            h,
-            owner,
-            None,
-            hinstance,
-            Some(create_param),
-        )
-        .ok()?;
-
-        let font_h = -((13.0 * scale).round() as i32).max(12);
-        let font = CreateFontW(
-            font_h,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Segoe UI"),
-        );
-        Some((hwnd, hinstance, font, scale))
+fn announce_modal_status(hint_label: HWND, message: &str) {
+    set_hwnd_text(hint_label, message);
+    if hint_label.0.is_null() {
+        return;
     }
-}
-
-fn run_modal_message_loop(hwnd: HWND, focus_child: HWND, is_done: impl Fn() -> bool) {
     unsafe {
-        let _ = SetFocus(focus_child);
-        let _ = SetForegroundWindow(hwnd);
-        let mut msg = MSG::default();
-        let mut received_quit: Option<i32> = None;
-        loop {
-            if is_done() {
-                break;
-            }
-            let ret = GetMessageW(&mut msg, None, 0, 0);
-            if ret.0 == 0 {
-                received_quit = Some(msg.wParam.0 as i32);
-                break;
-            }
-            if ret.0 == -1 {
-                break;
-            }
-            if !IsDialogMessageW(hwnd, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        let mut notified_uia = false;
+        if UiaClientsAreListening().as_bool()
+            && let Ok(provider) = UiaHostProviderFromHwnd(hint_label)
+        {
+            let msg_bstr = BSTR::from(message);
+            let activity_id = BSTR::from("TwinkleTrayModalStatus");
+            if UiaRaiseNotificationEvent(
+                &provider,
+                NotificationKind_Other,
+                NotificationProcessing_ImportantMostRecent,
+                &msg_bstr,
+                &activity_id,
+            )
+            .is_ok()
+            {
+                notified_uia = true;
             }
         }
-        let _ = DestroyWindow(hwnd);
-        if let Some(code) = received_quit {
-            PostQuitMessage(code);
+        if !notified_uia {
+            NotifyWinEvent(
+                EVENT_OBJECT_LIVEREGIONCHANGED,
+                hint_label,
+                OBJID_CLIENT.0,
+                CHILDID_SELF as i32,
+            );
         }
     }
 }
 
-struct CoordsDlgState {
-    lat_edit: HWND,
-    lon_edit: HWND,
-    hint_label: HWND,
-    result: Option<(f64, f64)>,
+fn report_modal_error(hint_label: HWND, failing_edit: HWND, message: &str) {
+    announce_modal_status(hint_label, message);
+    if !failing_edit.0.is_null() {
+        unsafe {
+            let _ = SetFocus(failing_edit);
+            let _ = SendMessageW(failing_edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        }
+    }
+}
+
+enum ModalAction<T> {
+    Continue,
+    Finish(Option<T>),
+}
+
+trait ModalDialogHandler {
+    type Output;
+    fn on_command(&mut self, cmd_id: usize) -> ModalAction<Self::Output>;
+}
+
+struct ModalFrameSpec<'a> {
+    ctx: ModalDialogContext,
+    class_name: PCWSTR,
+    title: &'a str,
+    sizing: ModalSizing,
+}
+
+struct ModalState<H: ModalDialogHandler> {
+    handler: H,
+    result: Option<H::Output>,
     done: bool,
+    sizing: ModalSizing,
+    text_scale: f32,
+    colors: ModalGdiColors,
+    brushes: ModalBrushSet,
+    font_guard: FontGuard,
+    children: Vec<(HWND, ModalChildPlacement)>,
 }
 
-unsafe extern "system" fn coords_dlg_proc(
+unsafe extern "system" fn modal_dlg_proc<H: ModalDialogHandler>(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -10324,7 +10175,7 @@ unsafe extern "system" fn coords_dlg_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             return LRESULT(0);
         }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CoordsDlgState;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ModalState<H>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -10332,38 +10183,12 @@ unsafe extern "system" fn coords_dlg_proc(
         match msg {
             WM_COMMAND => {
                 let cmd = wparam.0 & 0xFFFF;
-                match cmd {
-                    MODAL_OK_ID => {
-                        let lat_s = read_hwnd_text(st.lat_edit);
-                        let lon_s = read_hwnd_text(st.lon_edit);
-                        match parse_solar_coordinates(&lat_s, &lon_s) {
-                            Ok(coords) => {
-                                st.result = Some(coords);
-                                st.done = true;
-                            }
-                            Err(err) => {
-                                set_hwnd_text(st.hint_label, err);
-                            }
-                        }
-                    }
-                    MODAL_GET_LOC_ID => match query_windows_location() {
-                        Some((lat, lon)) => {
-                            set_hwnd_text(st.lat_edit, &format!("{lat:.4}"));
-                            set_hwnd_text(st.lon_edit, &format!("{lon:.4}"));
-                            set_hwnd_text(st.hint_label, "Location detected from Windows.");
-                        }
-                        None => {
-                            set_hwnd_text(
-                                st.hint_label,
-                                "Windows location unavailable. Enter decimal coordinates.",
-                            );
-                        }
-                    },
-                    MODAL_CANCEL_ID => {
-                        st.result = None;
-                        st.done = true;
-                    }
-                    _ => {}
+                if cmd == MODAL_CANCEL_ID {
+                    st.result = None;
+                    st.done = true;
+                } else if let ModalAction::Finish(res) = st.handler.on_command(cmd) {
+                    st.result = res;
+                    st.done = true;
                 }
                 LRESULT(0)
             }
@@ -10372,661 +10197,757 @@ unsafe extern "system" fn coords_dlg_proc(
                 st.done = true;
                 LRESULT(0)
             }
+            WM_ERASEBKGND => {
+                let hdc = HDC(wparam.0 as *mut _);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let _ = FillRect(hdc, &rc, st.brushes.dialog_bg.0);
+                LRESULT(1)
+            }
+            WM_CTLCOLORDLG => LRESULT(st.brushes.dialog_bg.0 .0 as isize),
+            WM_CTLCOLORSTATIC => {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, st.colors.text_fg);
+                SetBkColor(hdc, st.colors.dialog_bg);
+                SetBkMode(hdc, OPAQUE);
+                LRESULT(st.brushes.dialog_bg.0 .0 as isize)
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, st.colors.edit_fg);
+                SetBkColor(hdc, st.colors.edit_bg);
+                SetBkMode(hdc, OPAQUE);
+                LRESULT(st.brushes.edit_bg.0 .0 as isize)
+            }
+            WM_CTLCOLORBTN => {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, st.colors.btn_fg);
+                SetBkColor(hdc, st.colors.btn_bg);
+                SetBkMode(hdc, OPAQUE);
+                LRESULT(st.brushes.dialog_bg.0 .0 as isize)
+            }
+            WM_DPICHANGED => {
+                apply_dpi_suggested_rect(hwnd, lparam);
+                let new_dpi_u16 = (wparam.0 & 0xFFFF) as u16;
+                let new_dpi = if new_dpi_u16 > 0 {
+                    new_dpi_u16 as f32
+                } else {
+                    window_dpi(hwnd)
+                };
+                let (_, _, new_font_h) = compute_modal_metrics(st.sizing, new_dpi, st.text_scale);
+                let new_font = create_modal_font(new_font_h);
+                let active_font = if !new_font.0.is_null() {
+                    new_font
+                } else {
+                    st.font_guard.0
+                };
+                for &(child, placement) in &st.children {
+                    if !active_font.0.is_null() {
+                        let _ = SendMessageW(
+                            child,
+                            WM_SETFONT,
+                            WPARAM(active_font.0 as usize),
+                            LPARAM(0),
+                        );
+                    }
+                    let rc = resolve_child_rect(placement, new_dpi, st.text_scale);
+                    let _ = SetWindowPos(
+                        child,
+                        None,
+                        rc.x,
+                        rc.y,
+                        rc.w,
+                        rc.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if !new_font.0.is_null() {
+                    st.font_guard = FontGuard(new_font);
+                }
+                let _ = InvalidateRect(hwnd, None, true);
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prompt_coordinates_dialog(
-    owner: HWND,
-    lat: f64,
-    lon: f64,
-    title: &str,
-    get_loc_lbl: &str,
-    lat_lbl: &str,
-    lon_lbl: &str,
-    save_lbl: &str,
-    cancel_lbl: &str,
-    is_rtl: bool,
+struct ModalDialogHost<H: ModalDialogHandler> {
+    hwnd: HWND,
+    hinstance: HINSTANCE,
+    dpi: f32,
     text_scale: f32,
-) -> Option<(f64, f64)> {
-    unsafe {
-        if !owner.0.is_null() {
-            let _ = EnableWindow(owner, false);
-        }
-        let owner_guard = OwnerEnableGuard(owner);
+    state_ptr: *mut ModalState<H>,
+}
 
-        let mut dlg_state = CoordsDlgState {
-            lat_edit: HWND::default(),
-            lon_edit: HWND::default(),
-            hint_label: HWND::default(),
-            result: None,
-            done: false,
+struct LabeledEditSpec<'a> {
+    label_text: &'a str,
+    label_placement: ModalChildPlacement,
+    label_id: Option<usize>,
+    initial_value: &'a str,
+    edit_placement: ModalChildPlacement,
+    edit_id: usize,
+    max_chars: usize,
+}
+
+impl<H: ModalDialogHandler> ModalDialogHost<H> {
+    fn run(
+        spec: ModalFrameSpec<'_>,
+        handler: H,
+        build: impl FnOnce(&mut ModalDialogHost<H>) -> Option<HWND>,
+    ) -> Option<H::Output> {
+        unsafe {
+            let hinstance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(modal_dlg_proc::<H>),
+                hInstance: hinstance,
+                hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+                lpszClassName: spec.class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let owner = spec.ctx.owner;
+            let dpi = window_dpi(owner);
+            let (cw, ch, font_h) = compute_modal_metrics(spec.sizing, dpi, spec.ctx.text_scale);
+            let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+            let mut ex_style = WINDOW_EX_STYLE::default();
+            if spec.ctx.is_rtl {
+                ex_style |= WS_EX_LAYOUTRTL;
+            }
+            let mut win_rc = RECT {
+                left: 0,
+                top: 0,
+                right: cw,
+                bottom: ch,
+            };
+            let _ = AdjustWindowRectExForDpi(&mut win_rc, style, false, ex_style, dpi as u32);
+            let mut w = (win_rc.right - win_rc.left).max(cw);
+            let mut h = (win_rc.bottom - win_rc.top).max(ch);
+
+            let mut owner_rect = RECT::default();
+            let _ = GetWindowRect(owner, &mut owner_rect);
+            let mut x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
+            let mut y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
+
+            let hmon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let work = mi.rcWork;
+                let work_w = (work.right - work.left).max(240);
+                let work_h = (work.bottom - work.top).max(160);
+                w = w.min(work_w);
+                h = h.min(work_h);
+                let max_x = (work.right - w).max(work.left);
+                let max_y = (work.bottom - h).max(work.top);
+                x = x.clamp(work.left, max_x);
+                y = y.clamp(work.top, max_y);
+            }
+
+            if !owner.0.is_null() {
+                let _ = EnableWindow(owner, false);
+            }
+            let owner_guard = OwnerEnableGuard(owner);
+
+            let colors = ModalGdiColors::from_palette(&spec.ctx.palette);
+            let brushes = ModalBrushSet::new(colors);
+            let font_guard = FontGuard(create_modal_font(font_h));
+            let mut modal_state = ModalState {
+                handler,
+                result: None,
+                done: false,
+                sizing: spec.sizing,
+                text_scale: spec.ctx.text_scale,
+                colors,
+                brushes,
+                font_guard,
+                children: Vec::with_capacity(8),
+            };
+            let state_ptr: *mut ModalState<H> = &mut modal_state;
+
+            let title_w = to_wide_null(spec.title);
+            let hwnd = CreateWindowExW(
+                ex_style,
+                spec.class_name,
+                PCWSTR(title_w.as_ptr()),
+                style,
+                x,
+                y,
+                w,
+                h,
+                owner,
+                None,
+                hinstance,
+                Some(state_ptr.cast()),
+            )
+            .ok()?;
+
+            apply_dwm_styling(
+                hwnd,
+                spec.ctx.palette.is_dark,
+                BackdropMode::Solid,
+                spec.ctx.is_win11,
+            );
+
+            let mut host = ModalDialogHost {
+                hwnd,
+                hinstance,
+                dpi,
+                text_scale: spec.ctx.text_scale,
+                state_ptr,
+            };
+            let focus_child = match build(&mut host) {
+                Some(child) => child,
+                None => {
+                    let _ = DestroyWindow(hwnd);
+                    drop(modal_state);
+                    drop(owner_guard);
+                    if !owner.0.is_null() {
+                        let _ = SetForegroundWindow(owner);
+                    }
+                    return None;
+                }
+            };
+
+            let _ = InvalidateRect(hwnd, None, true);
+            let _ = SetFocus(focus_child);
+            let _ = SendMessageW(focus_child, EM_SETSEL, WPARAM(0), LPARAM(-1));
+            let _ = SetForegroundWindow(hwnd);
+
+            let mut msg = MSG::default();
+            let mut received_quit: Option<i32> = None;
+            loop {
+                if (*state_ptr).done {
+                    break;
+                }
+                let ret = GetMessageW(&mut msg, None, 0, 0);
+                if ret.0 == 0 {
+                    received_quit = Some(msg.wParam.0 as i32);
+                    break;
+                }
+                if ret.0 == -1 {
+                    break;
+                }
+                if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            let _ = DestroyWindow(hwnd);
+            let result = modal_state.result.take();
+            drop(modal_state);
+            drop(owner_guard);
+            if !owner.0.is_null() {
+                let _ = SetForegroundWindow(owner);
+            }
+            if let Some(code) = received_quit {
+                PostQuitMessage(code);
+            }
+            result
+        }
+    }
+
+    fn handler_mut(&mut self) -> &mut H {
+        unsafe { &mut (*self.state_ptr).handler }
+    }
+
+    fn add_child(
+        &mut self,
+        class_name: PCWSTR,
+        text: &str,
+        style: WINDOW_STYLE,
+        placement: ModalChildPlacement,
+        control_id: Option<usize>,
+    ) -> Option<HWND> {
+        let rc = resolve_child_rect(placement, self.dpi, self.text_scale);
+        let text_w = to_wide_null(text);
+        let hmenu = match control_id {
+            Some(id) => windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut std::ffi::c_void),
+            None => windows::Win32::UI::WindowsAndMessaging::HMENU::default(),
         };
-        let (hwnd, hinstance, font, sc) = create_modal_dialog_frame(
-            owner,
-            w!("TwinkleTrayRs.CoordsDlg"),
-            Some(coords_dlg_proc),
-            title,
-            340.0,
-            190.0,
-            is_rtl,
-            text_scale,
-            (&mut dlg_state as *mut CoordsDlgState).cast(),
-        )?;
-        let font_guard = FontGuard(font);
-        let apply_font = |child: HWND| {
+        unsafe {
+            let child = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class_name,
+                PCWSTR(text_w.as_ptr()),
+                style,
+                rc.x,
+                rc.y,
+                rc.w,
+                rc.h,
+                self.hwnd,
+                hmenu,
+                self.hinstance,
+                None,
+            )
+            .ok()?;
+            let font = (*self.state_ptr).font_guard.0;
             if !font.0.is_null() {
                 let _ = SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             }
-        };
-        let px = |v: f32| (v * sc).round() as i32;
-        let child_ex = WINDOW_EX_STYLE::default();
-
-        let lat_lbl_w = to_wide_null(lat_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(lat_lbl_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(14.0),
-            px(14.0),
-            px(148.0),
-            px(18.0),
-            hwnd,
-            None,
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
+            (*self.state_ptr).children.push((child, placement));
+            Some(child)
         }
-        let lon_lbl_w = to_wide_null(lon_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(lon_lbl_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(178.0),
-            px(14.0),
-            px(148.0),
-            px(18.0),
-            hwnd,
-            None,
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
+    }
 
-        let lat_init = to_wide_null(&format!("{lat:.4}"));
-        let lat_edit = CreateWindowExW(
-            child_ex,
-            w!("EDIT"),
-            PCWSTR(lat_init.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            px(14.0),
-            px(36.0),
-            px(148.0),
-            px(26.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT1_ID as *mut _),
-            hinstance,
-            None,
+    fn add_label(
+        &mut self,
+        text: &str,
+        placement: ModalChildPlacement,
+        control_id: Option<usize>,
+    ) -> Option<HWND> {
+        self.add_child(
+            w!("STATIC"),
+            text,
+            WS_CHILD | WS_VISIBLE,
+            placement,
+            control_id,
         )
-        .ok()?;
-        apply_font(lat_edit);
-        dlg_state.lat_edit = lat_edit;
+    }
 
-        let lon_init = to_wide_null(&format!("{lon:.4}"));
-        let lon_edit = CreateWindowExW(
-            child_ex,
+    fn add_edit(
+        &mut self,
+        initial: &str,
+        placement: ModalChildPlacement,
+        control_id: usize,
+        max_chars: usize,
+    ) -> Option<HWND> {
+        let edit = self.add_child(
             w!("EDIT"),
-            PCWSTR(lon_init.as_ptr()),
+            initial,
             WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            px(178.0),
-            px(36.0),
-            px(148.0),
-            px(26.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT2_ID as *mut _),
-            hinstance,
-            None,
+            placement,
+            Some(control_id),
+        )?;
+        unsafe {
+            let _ = SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(max_chars), LPARAM(0));
+        }
+        Some(edit)
+    }
+
+    fn add_labeled_edit_pair(&mut self, spec: LabeledEditSpec<'_>) -> Option<HWND> {
+        let _ = self.add_label(spec.label_text, spec.label_placement, spec.label_id);
+        self.add_edit(
+            spec.initial_value,
+            spec.edit_placement,
+            spec.edit_id,
+            spec.max_chars,
         )
-        .ok()?;
-        apply_font(lon_edit);
-        dlg_state.lon_edit = lon_edit;
+    }
 
-        let hint_init = to_wide_null("Range: Lat -90..90, Lon -180..180");
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(hint_init.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(14.0),
-            px(72.0),
-            px(312.0),
-            px(34.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_HINT_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-            dlg_state.hint_label = h;
-        }
-
-        let get_w = to_wide_null(get_loc_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
+    fn add_button(
+        &mut self,
+        text: &str,
+        placement: ModalChildPlacement,
+        control_id: usize,
+    ) -> Option<HWND> {
+        self.add_child(
             w!("BUTTON"),
-            PCWSTR(get_w.as_ptr()),
+            text,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            px(14.0),
-            px(114.0),
-            px(150.0),
-            px(26.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_GET_LOC_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
+            placement,
+            Some(control_id),
+        )
+    }
 
-        let cancel_w = to_wide_null(cancel_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
+    fn add_default_button(
+        &mut self,
+        text: &str,
+        placement: ModalChildPlacement,
+        control_id: usize,
+    ) -> Option<HWND> {
+        self.add_child(
             w!("BUTTON"),
-            PCWSTR(cancel_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            px(164.0),
-            px(150.0),
-            px(76.0),
-            px(28.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_CANCEL_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-
-        let save_w = to_wide_null(save_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("BUTTON"),
-            PCWSTR(save_w.as_ptr()),
+            text,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            px(250.0),
-            px(150.0),
-            px(76.0),
-            px(28.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_OK_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-
-        let state_ptr = &dlg_state as *const CoordsDlgState;
-        run_modal_message_loop(hwnd, lat_edit, || (*state_ptr).done);
-        drop(font_guard);
-        drop(owner_guard);
-        if !owner.0.is_null() {
-            let _ = SetForegroundWindow(owner);
-        }
-        dlg_state.result
+            placement,
+            Some(control_id),
+        )
     }
 }
 
-struct TimeDlgState {
-    edit: HWND,
-    hint_label: HWND,
-    result: Option<String>,
-    done: bool,
+struct RenameDialogHandler {
+    edit_hwnd: HWND,
 }
 
-unsafe extern "system" fn time_dlg_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        if msg == WM_CREATE {
-            let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return LRESULT(0);
+impl ModalDialogHandler for RenameDialogHandler {
+    type Output = RenameResult;
+
+    fn on_command(&mut self, cmd_id: usize) -> ModalAction<Self::Output> {
+        match cmd_id {
+            MODAL_OK_ID => {
+                let text = read_hwnd_text(self.edit_hwnd);
+                let res = if text.is_empty() {
+                    RenameResult::Reset
+                } else {
+                    RenameResult::Set(text)
+                };
+                ModalAction::Finish(Some(res))
+            }
+            RENAME_RESET_ID => ModalAction::Finish(Some(RenameResult::Reset)),
+            _ => ModalAction::Continue,
         }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TimeDlgState;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let st = &mut *ptr;
-        match msg {
-            WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
-                match cmd {
-                    MODAL_OK_ID => {
-                        let text = read_hwnd_text(st.edit);
-                        match parse_exact_24h_time(&text) {
-                            Ok(valid) => {
-                                st.result = Some(valid);
-                                st.done = true;
-                            }
-                            Err(err) => {
-                                set_hwnd_text(st.hint_label, err);
-                            }
-                        }
+    }
+}
+
+fn prompt_rename_dialog(
+    ctx: ModalDialogContext,
+    current: &str,
+    strings: &RenameDialogStrings,
+) -> Option<RenameResult> {
+    ModalDialogHost::run(
+        ModalFrameSpec {
+            ctx,
+            class_name: w!("TwinkleTrayRs.RenameDlg"),
+            title: &strings.title,
+            sizing: ModalSizing::RenameLayout,
+        },
+        RenameDialogHandler {
+            edit_hwnd: HWND::default(),
+        },
+        |host| {
+            let edit = host.add_labeled_edit_pair(LabeledEditSpec {
+                label_text: &strings.label,
+                label_placement: ModalChildPlacement::Rename(RenameControlSlot::Label),
+                label_id: Some(RENAME_LABEL_ID),
+                initial_value: current,
+                edit_placement: ModalChildPlacement::Rename(RenameControlSlot::Edit),
+                edit_id: RENAME_EDIT_ID,
+                max_chars: MODAL_RENAME_MAX_CHARS,
+            })?;
+            host.handler_mut().edit_hwnd = edit;
+            let _ = host.add_button(
+                &strings.reset,
+                ModalChildPlacement::Rename(RenameControlSlot::ResetBtn),
+                RENAME_RESET_ID,
+            );
+            let _ = host.add_button(
+                &strings.cancel,
+                ModalChildPlacement::Rename(RenameControlSlot::CancelBtn),
+                MODAL_CANCEL_ID,
+            );
+            let _ = host.add_default_button(
+                &strings.ok,
+                ModalChildPlacement::Rename(RenameControlSlot::OkBtn),
+                MODAL_OK_ID,
+            );
+            Some(edit)
+        },
+    )
+}
+
+struct CoordsDialogHandler {
+    lat_edit: HWND,
+    lon_edit: HWND,
+    hint_label: HWND,
+}
+
+impl ModalDialogHandler for CoordsDialogHandler {
+    type Output = (f64, f64);
+
+    fn on_command(&mut self, cmd_id: usize) -> ModalAction<Self::Output> {
+        match cmd_id {
+            MODAL_OK_ID => {
+                let lat_s = read_hwnd_text(self.lat_edit);
+                let lon_s = read_hwnd_text(self.lon_edit);
+                match parse_solar_coordinates(&lat_s, &lon_s) {
+                    Ok(coords) => ModalAction::Finish(Some(coords)),
+                    Err((field, err)) => {
+                        let failing = match field {
+                            SolarCoordField::Latitude => self.lat_edit,
+                            SolarCoordField::Longitude => self.lon_edit,
+                        };
+                        report_modal_error(self.hint_label, failing, err);
+                        ModalAction::Continue
                     }
-                    MODAL_CANCEL_ID => {
-                        st.result = None;
-                        st.done = true;
-                    }
-                    _ => {}
                 }
-                LRESULT(0)
             }
-            WM_CLOSE => {
-                st.result = None;
-                st.done = true;
-                LRESULT(0)
+            MODAL_GET_LOC_ID => {
+                match query_windows_location() {
+                    Some((lat, lon)) => {
+                        set_hwnd_text(self.lat_edit, &format!("{lat:.4}"));
+                        set_hwnd_text(self.lon_edit, &format!("{lon:.4}"));
+                        announce_modal_status(self.hint_label, "Location detected from Windows.");
+                    }
+                    None => {
+                        announce_modal_status(
+                            self.hint_label,
+                            "Windows location unavailable. Enter decimal coordinates.",
+                        );
+                    }
+                }
+                ModalAction::Continue
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => ModalAction::Continue,
+        }
+    }
+}
+
+fn prompt_coordinates_dialog(
+    ctx: ModalDialogContext,
+    lat: f64,
+    lon: f64,
+    strings: &CoordsDialogStrings,
+) -> Option<(f64, f64)> {
+    ModalDialogHost::run(
+        ModalFrameSpec {
+            ctx,
+            class_name: w!("TwinkleTrayRs.CoordsDlg"),
+            title: &strings.title,
+            sizing: ModalSizing::Dip {
+                client_w: 340.0,
+                client_h: 190.0,
+            },
+        },
+        CoordsDialogHandler {
+            lat_edit: HWND::default(),
+            lon_edit: HWND::default(),
+            hint_label: HWND::default(),
+        },
+        |host| {
+            let lat_init = format!("{lat:.4}");
+            let lat_edit = host.add_labeled_edit_pair(LabeledEditSpec {
+                label_text: &strings.latitude,
+                label_placement: ModalChildPlacement::dip(14.0, 14.0, 148.0, 18.0),
+                label_id: None,
+                initial_value: &lat_init,
+                edit_placement: ModalChildPlacement::dip(14.0, 36.0, 148.0, 26.0),
+                edit_id: MODAL_EDIT1_ID,
+                max_chars: MODAL_COORDS_MAX_CHARS,
+            })?;
+            let lon_init = format!("{lon:.4}");
+            let lon_edit = host.add_labeled_edit_pair(LabeledEditSpec {
+                label_text: &strings.longitude,
+                label_placement: ModalChildPlacement::dip(178.0, 14.0, 148.0, 18.0),
+                label_id: None,
+                initial_value: &lon_init,
+                edit_placement: ModalChildPlacement::dip(178.0, 36.0, 148.0, 26.0),
+                edit_id: MODAL_EDIT2_ID,
+                max_chars: MODAL_COORDS_MAX_CHARS,
+            })?;
+            let hint_label = host
+                .add_label(
+                    "Range: Lat -90..90, Lon -180..180",
+                    ModalChildPlacement::dip(14.0, 72.0, 312.0, 34.0),
+                    Some(MODAL_HINT_ID),
+                )
+                .unwrap_or_default();
+            {
+                let h = host.handler_mut();
+                h.lat_edit = lat_edit;
+                h.lon_edit = lon_edit;
+                h.hint_label = hint_label;
+            }
+            let _ = host.add_button(
+                &strings.get_location,
+                ModalChildPlacement::dip(14.0, 114.0, 150.0, 26.0),
+                MODAL_GET_LOC_ID,
+            );
+            let _ = host.add_button(
+                &strings.cancel,
+                ModalChildPlacement::dip(164.0, 150.0, 76.0, 28.0),
+                MODAL_CANCEL_ID,
+            );
+            let _ = host.add_default_button(
+                &strings.save,
+                ModalChildPlacement::dip(250.0, 150.0, 76.0, 28.0),
+                MODAL_OK_ID,
+            );
+            Some(lat_edit)
+        },
+    )
+}
+
+struct TimeDialogHandler {
+    edit: HWND,
+    hint_label: HWND,
+}
+
+impl ModalDialogHandler for TimeDialogHandler {
+    type Output = String;
+
+    fn on_command(&mut self, cmd_id: usize) -> ModalAction<Self::Output> {
+        match cmd_id {
+            MODAL_OK_ID => {
+                let text = read_hwnd_text(self.edit);
+                match parse_exact_24h_time(&text) {
+                    Ok(valid) => ModalAction::Finish(Some(valid)),
+                    Err(err) => {
+                        report_modal_error(self.hint_label, self.edit, err);
+                        ModalAction::Continue
+                    }
+                }
+            }
+            _ => ModalAction::Continue,
         }
     }
 }
 
 fn prompt_time_dialog(
-    owner: HWND,
+    ctx: ModalDialogContext,
     current_time: &str,
     title: &str,
     save_lbl: &str,
     cancel_lbl: &str,
-    is_rtl: bool,
-    text_scale: f32,
 ) -> Option<String> {
-    unsafe {
-        if !owner.0.is_null() {
-            let _ = EnableWindow(owner, false);
-        }
-        let owner_guard = OwnerEnableGuard(owner);
-
-        let mut dlg_state = TimeDlgState {
+    ModalDialogHost::run(
+        ModalFrameSpec {
+            ctx,
+            class_name: w!("TwinkleTrayRs.TimeDlg"),
+            title,
+            sizing: ModalSizing::Dip {
+                client_w: 300.0,
+                client_h: 148.0,
+            },
+        },
+        TimeDialogHandler {
             edit: HWND::default(),
             hint_label: HWND::default(),
-            result: None,
-            done: false,
-        };
-        let (hwnd, hinstance, font, sc) = create_modal_dialog_frame(
-            owner,
-            w!("TwinkleTrayRs.TimeDlg"),
-            Some(time_dlg_proc),
-            title,
-            300.0,
-            148.0,
-            is_rtl,
-            text_scale,
-            (&mut dlg_state as *mut TimeDlgState).cast(),
-        )?;
-        let font_guard = FontGuard(font);
-        let apply_font = |child: HWND| {
-            if !font.0.is_null() {
-                let _ = SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        },
+        |host| {
+            let edit = host.add_labeled_edit_pair(LabeledEditSpec {
+                label_text: "24-hour time (HH:MM):",
+                label_placement: ModalChildPlacement::dip(14.0, 14.0, 272.0, 18.0),
+                label_id: None,
+                initial_value: current_time,
+                edit_placement: ModalChildPlacement::dip(14.0, 36.0, 272.0, 26.0),
+                edit_id: MODAL_EDIT1_ID,
+                max_chars: MODAL_TIME_MAX_CHARS,
+            })?;
+            let hint_label = host
+                .add_label(
+                    "Example: 07:30 or 21:45",
+                    ModalChildPlacement::dip(14.0, 68.0, 272.0, 30.0),
+                    Some(MODAL_HINT_ID),
+                )
+                .unwrap_or_default();
+            {
+                let h = host.handler_mut();
+                h.edit = edit;
+                h.hint_label = hint_label;
             }
-        };
-        let px = |v: f32| (v * sc).round() as i32;
-        let child_ex = WINDOW_EX_STYLE::default();
-
-        let lbl_w = to_wide_null("24-hour time (HH:MM):");
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(lbl_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(14.0),
-            px(14.0),
-            px(272.0),
-            px(18.0),
-            hwnd,
-            None,
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-
-        let init_w = to_wide_null(current_time);
-        let edit = CreateWindowExW(
-            child_ex,
-            w!("EDIT"),
-            PCWSTR(init_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            px(14.0),
-            px(36.0),
-            px(272.0),
-            px(26.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT1_ID as *mut _),
-            hinstance,
-            None,
-        )
-        .ok()?;
-        apply_font(edit);
-        dlg_state.edit = edit;
-
-        let hint_w = to_wide_null("Example: 07:30 or 21:45");
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(hint_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(14.0),
-            px(68.0),
-            px(272.0),
-            px(30.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_HINT_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-            dlg_state.hint_label = h;
-        }
-
-        let cancel_w = to_wide_null(cancel_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("BUTTON"),
-            PCWSTR(cancel_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            px(124.0),
-            px(108.0),
-            px(76.0),
-            px(28.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_CANCEL_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-
-        let save_w = to_wide_null(save_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("BUTTON"),
-            PCWSTR(save_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            px(210.0),
-            px(108.0),
-            px(76.0),
-            px(28.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_OK_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-
-        let state_ptr = &dlg_state as *const TimeDlgState;
-        run_modal_message_loop(hwnd, edit, || (*state_ptr).done);
-        drop(font_guard);
-        drop(owner_guard);
-        if !owner.0.is_null() {
-            let _ = SetForegroundWindow(owner);
-        }
-        dlg_state.result
-    }
+            let _ = host.add_button(
+                cancel_lbl,
+                ModalChildPlacement::dip(124.0, 108.0, 76.0, 28.0),
+                MODAL_CANCEL_ID,
+            );
+            let _ = host.add_default_button(
+                save_lbl,
+                ModalChildPlacement::dip(210.0, 108.0, 76.0, 28.0),
+                MODAL_OK_ID,
+            );
+            Some(edit)
+        },
+    )
 }
 
-struct VcpDlgState {
+struct VcpDialogHandler {
     code_edit: HWND,
     val_edit: HWND,
     hint_label: HWND,
     allow_arbitrary_vcp: bool,
-    result: Option<(u8, u16)>,
-    done: bool,
 }
 
-unsafe extern "system" fn vcp_dlg_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        if msg == WM_CREATE {
-            let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return LRESULT(0);
-        }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VcpDlgState;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let st = &mut *ptr;
-        match msg {
-            WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
-                match cmd {
-                    MODAL_OK_ID => {
-                        let code_s = read_hwnd_text(st.code_edit);
-                        let val_s = read_hwnd_text(st.val_edit);
-                        match parse_vcp_code_value(&code_s, &val_s, st.allow_arbitrary_vcp) {
-                            Ok(pair) => {
-                                st.result = Some(pair);
-                                st.done = true;
-                            }
-                            Err(err) => {
-                                set_hwnd_text(st.hint_label, err);
-                            }
-                        }
+impl ModalDialogHandler for VcpDialogHandler {
+    type Output = (u8, u16);
+
+    fn on_command(&mut self, cmd_id: usize) -> ModalAction<Self::Output> {
+        match cmd_id {
+            MODAL_OK_ID => {
+                let code_s = read_hwnd_text(self.code_edit);
+                let val_s = read_hwnd_text(self.val_edit);
+                match parse_vcp_code_value(&code_s, &val_s, self.allow_arbitrary_vcp) {
+                    Ok(pair) => ModalAction::Finish(Some(pair)),
+                    Err((field, err)) => {
+                        let failing = match field {
+                            VcpField::Code => self.code_edit,
+                            VcpField::Value => self.val_edit,
+                        };
+                        report_modal_error(self.hint_label, failing, err);
+                        ModalAction::Continue
                     }
-                    MODAL_CANCEL_ID => {
-                        st.result = None;
-                        st.done = true;
-                    }
-                    _ => {}
                 }
-                LRESULT(0)
             }
-            WM_CLOSE => {
-                st.result = None;
-                st.done = true;
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => ModalAction::Continue,
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prompt_vcp_dialog(
-    owner: HWND,
+    ctx: ModalDialogContext,
     current_code: u8,
     current_value: u16,
     allow_arbitrary_vcp: bool,
-    title: &str,
-    save_lbl: &str,
-    cancel_lbl: &str,
-    is_rtl: bool,
-    text_scale: f32,
+    strings: &VcpDialogStrings,
 ) -> Option<(u8, u16)> {
-    unsafe {
-        if !owner.0.is_null() {
-            let _ = EnableWindow(owner, false);
-        }
-        let owner_guard = OwnerEnableGuard(owner);
-
-        let mut dlg_state = VcpDlgState {
+    ModalDialogHost::run(
+        ModalFrameSpec {
+            ctx,
+            class_name: w!("TwinkleTrayRs.VcpDlg"),
+            title: &strings.title,
+            sizing: ModalSizing::Dip {
+                client_w: 320.0,
+                client_h: 154.0,
+            },
+        },
+        VcpDialogHandler {
             code_edit: HWND::default(),
             val_edit: HWND::default(),
             hint_label: HWND::default(),
             allow_arbitrary_vcp,
-            result: None,
-            done: false,
-        };
-        let (hwnd, hinstance, font, sc) = create_modal_dialog_frame(
-            owner,
-            w!("TwinkleTrayRs.VcpDlg"),
-            Some(vcp_dlg_proc),
-            title,
-            320.0,
-            154.0,
-            is_rtl,
-            text_scale,
-            (&mut dlg_state as *mut VcpDlgState).cast(),
-        )?;
-        let font_guard = FontGuard(font);
-        let apply_font = |child: HWND| {
-            if !font.0.is_null() {
-                let _ = SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        },
+        |host| {
+            let code_init = format!("0x{current_code:02X}");
+            let code_edit = host.add_labeled_edit_pair(LabeledEditSpec {
+                label_text: "VCP Code (hex):",
+                label_placement: ModalChildPlacement::dip(14.0, 14.0, 138.0, 18.0),
+                label_id: None,
+                initial_value: &code_init,
+                edit_placement: ModalChildPlacement::dip(14.0, 36.0, 138.0, 26.0),
+                edit_id: MODAL_EDIT1_ID,
+                max_chars: MODAL_VCP_MAX_CHARS,
+            })?;
+            let val_init = current_value.to_string();
+            let val_edit = host.add_labeled_edit_pair(LabeledEditSpec {
+                label_text: "Value:",
+                label_placement: ModalChildPlacement::dip(168.0, 14.0, 138.0, 18.0),
+                label_id: None,
+                initial_value: &val_init,
+                edit_placement: ModalChildPlacement::dip(168.0, 36.0, 138.0, 26.0),
+                edit_id: MODAL_EDIT2_ID,
+                max_chars: MODAL_VCP_MAX_CHARS,
+            })?;
+            let hint_label = host
+                .add_label(
+                    "Example: Code 0x12 (Contrast), Value 50",
+                    ModalChildPlacement::dip(14.0, 70.0, 292.0, 32.0),
+                    Some(MODAL_HINT_ID),
+                )
+                .unwrap_or_default();
+            {
+                let h = host.handler_mut();
+                h.code_edit = code_edit;
+                h.val_edit = val_edit;
+                h.hint_label = hint_label;
             }
-        };
-        let px = |v: f32| (v * sc).round() as i32;
-        let child_ex = WINDOW_EX_STYLE::default();
-
-        let code_lbl_w = to_wide_null("VCP Code (hex):");
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(code_lbl_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(14.0),
-            px(14.0),
-            px(138.0),
-            px(18.0),
-            hwnd,
-            None,
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-        let val_lbl_w = to_wide_null("Value:");
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(val_lbl_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(168.0),
-            px(14.0),
-            px(138.0),
-            px(18.0),
-            hwnd,
-            None,
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-
-        let code_init = to_wide_null(&format!("0x{current_code:02X}"));
-        let code_edit = CreateWindowExW(
-            child_ex,
-            w!("EDIT"),
-            PCWSTR(code_init.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            px(14.0),
-            px(36.0),
-            px(138.0),
-            px(26.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT1_ID as *mut _),
-            hinstance,
-            None,
-        )
-        .ok()?;
-        apply_font(code_edit);
-        dlg_state.code_edit = code_edit;
-
-        let val_init = to_wide_null(&current_value.to_string());
-        let val_edit = CreateWindowExW(
-            child_ex,
-            w!("EDIT"),
-            PCWSTR(val_init.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            px(168.0),
-            px(36.0),
-            px(138.0),
-            px(26.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_EDIT2_ID as *mut _),
-            hinstance,
-            None,
-        )
-        .ok()?;
-        apply_font(val_edit);
-        dlg_state.val_edit = val_edit;
-
-        let hint_w = to_wide_null("Example: Code 0x12 (Contrast), Value 50");
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("STATIC"),
-            PCWSTR(hint_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(14.0),
-            px(70.0),
-            px(292.0),
-            px(32.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_HINT_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-            dlg_state.hint_label = h;
-        }
-
-        let cancel_w = to_wide_null(cancel_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("BUTTON"),
-            PCWSTR(cancel_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            px(144.0),
-            px(112.0),
-            px(76.0),
-            px(28.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_CANCEL_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-
-        let save_w = to_wide_null(save_lbl);
-        if let Ok(h) = CreateWindowExW(
-            child_ex,
-            w!("BUTTON"),
-            PCWSTR(save_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            px(230.0),
-            px(112.0),
-            px(76.0),
-            px(28.0),
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(MODAL_OK_ID as *mut _),
-            hinstance,
-            None,
-        ) {
-            apply_font(h);
-        }
-
-        let state_ptr = &dlg_state as *const VcpDlgState;
-        run_modal_message_loop(hwnd, code_edit, || (*state_ptr).done);
-        drop(font_guard);
-        drop(owner_guard);
-        if !owner.0.is_null() {
-            let _ = SetForegroundWindow(owner);
-        }
-        dlg_state.result
-    }
+            let _ = host.add_button(
+                &strings.cancel,
+                ModalChildPlacement::dip(144.0, 112.0, 76.0, 28.0),
+                MODAL_CANCEL_ID,
+            );
+            let _ = host.add_default_button(
+                &strings.save,
+                ModalChildPlacement::dip(230.0, 112.0, 76.0, 28.0),
+                MODAL_OK_ID,
+            );
+            Some(code_edit)
+        },
+    )
 }
 
 fn window_dpi(hwnd: HWND) -> f32 {
@@ -11789,10 +11710,26 @@ mod tests {
 
         assert!(parse_solar_coordinates("-90", "180").is_ok());
         assert!(parse_solar_coordinates("90", "-180").is_ok());
-        assert!(parse_solar_coordinates("90.1", "0").is_err());
-        assert!(parse_solar_coordinates("0", "-180.5").is_err());
-        assert!(parse_solar_coordinates("NaN", "0").is_err());
-        assert!(parse_solar_coordinates("abc", "12").is_err());
+
+        let (field, msg) = parse_solar_coordinates("90.1", "0").unwrap_err();
+        assert_eq!(field, SolarCoordField::Latitude);
+        assert!(msg.contains("Latitude"));
+
+        let (field, msg) = parse_solar_coordinates("0", "-180.5").unwrap_err();
+        assert_eq!(field, SolarCoordField::Longitude);
+        assert!(msg.contains("Longitude"));
+
+        let (field, _) = parse_solar_coordinates("NaN", "0").unwrap_err();
+        assert_eq!(field, SolarCoordField::Latitude);
+
+        let (field, _) = parse_solar_coordinates("0", "NaN").unwrap_err();
+        assert_eq!(field, SolarCoordField::Longitude);
+
+        let (field, _) = parse_solar_coordinates("abc", "12").unwrap_err();
+        assert_eq!(field, SolarCoordField::Latitude);
+
+        let (field, _) = parse_solar_coordinates("12", "xyz").unwrap_err();
+        assert_eq!(field, SolarCoordField::Longitude);
     }
 
     #[test]
@@ -11800,10 +11737,10 @@ mod tests {
         assert_eq!(parse_exact_24h_time("00:00").unwrap(), "00:00");
         assert_eq!(parse_exact_24h_time("7:5").unwrap(), "07:05");
         assert_eq!(parse_exact_24h_time("23:59").unwrap(), "23:59");
-        assert!(parse_exact_24h_time("24:00").is_err());
-        assert!(parse_exact_24h_time("12:60").is_err());
-        assert!(parse_exact_24h_time("12").is_err());
-        assert!(parse_exact_24h_time("ab:cd").is_err());
+        assert!(parse_exact_24h_time("24:00").unwrap_err().contains("00:00"));
+        assert!(parse_exact_24h_time("12:60").unwrap_err().contains("00:00"));
+        assert!(parse_exact_24h_time("12").unwrap_err().contains("HH:MM"));
+        assert!(parse_exact_24h_time("ab:cd").unwrap_err().contains("HH:MM"));
     }
 
     #[test]
@@ -11814,10 +11751,155 @@ mod tests {
         );
         assert_eq!(parse_vcp_code_value("16", "0x32", false).unwrap(), (16, 50));
         // Factory reset VCP 0x04 is blocked when allow_arbitrary_vcp is false
-        assert!(parse_vcp_code_value("0x04", "1", false).is_err());
+        let (field, msg) = parse_vcp_code_value("0x04", "1", false).unwrap_err();
+        assert_eq!(field, VcpField::Code);
+        assert!(msg.contains("blocked"));
+
         assert_eq!(parse_vcp_code_value("0x04", "1", true).unwrap(), (0x04, 1));
-        assert!(parse_vcp_code_value("nothex", "10", false).is_err());
-        assert!(parse_vcp_code_value("0x12", "-5", false).is_err());
+
+        let (field, _) = parse_vcp_code_value("nothex", "10", false).unwrap_err();
+        assert_eq!(field, VcpField::Code);
+
+        let (field, _) = parse_vcp_code_value("0xZZ", "10", false).unwrap_err();
+        assert_eq!(field, VcpField::Code);
+
+        let (field, msg) = parse_vcp_code_value("0x12", "-5", false).unwrap_err();
+        assert_eq!(field, VcpField::Value);
+        assert!(msg.contains("0–65535"));
+
+        let (field, _) = parse_vcp_code_value("0x12", "0xZZZZ", false).unwrap_err();
+        assert_eq!(field, VcpField::Value);
+    }
+
+    #[test]
+    fn modal_text_limit_constants_fit_within_read_buffer() {
+        assert_eq!(MODAL_RENAME_MAX_CHARS, 128);
+        assert_eq!(MODAL_COORDS_MAX_CHARS, 32);
+        assert_eq!(MODAL_TIME_MAX_CHARS, 32);
+        assert_eq!(MODAL_VCP_MAX_CHARS, 32);
+        const {
+            assert!(MODAL_RENAME_MAX_CHARS < MODAL_TEXT_BUF_LEN);
+            assert!(MODAL_COORDS_MAX_CHARS < MODAL_TEXT_BUF_LEN);
+            assert!(MODAL_TIME_MAX_CHARS < MODAL_TEXT_BUF_LEN);
+            assert!(MODAL_VCP_MAX_CHARS < MODAL_TEXT_BUF_LEN);
+        }
+    }
+
+    #[test]
+    fn modal_dip_layout_scales_without_overlap_across_dpis() {
+        for dpi in [96.0_f32, 144.0, 192.0] {
+            let (cw, ch, font_h) = compute_modal_metrics(
+                ModalSizing::Dip {
+                    client_w: 340.0,
+                    client_h: 190.0,
+                },
+                dpi,
+                1.0,
+            );
+            assert!(font_h < 0, "font_h must be negative at {dpi} DPI");
+            let lat_lbl =
+                resolve_child_rect(ModalChildPlacement::dip(14.0, 14.0, 148.0, 18.0), dpi, 1.0);
+            let lon_lbl =
+                resolve_child_rect(ModalChildPlacement::dip(178.0, 14.0, 148.0, 18.0), dpi, 1.0);
+            let lat_edit =
+                resolve_child_rect(ModalChildPlacement::dip(14.0, 36.0, 148.0, 26.0), dpi, 1.0);
+            let lon_edit =
+                resolve_child_rect(ModalChildPlacement::dip(178.0, 36.0, 148.0, 26.0), dpi, 1.0);
+            let save_btn =
+                resolve_child_rect(ModalChildPlacement::dip(250.0, 150.0, 76.0, 28.0), dpi, 1.0);
+            for rc in [lat_lbl, lon_lbl, lat_edit, lon_edit, save_btn] {
+                assert!(rc.x >= 0 && rc.y >= 0);
+                assert!(rc.x + rc.w <= cw && rc.y + rc.h <= ch);
+            }
+            assert!(lat_lbl.x + lat_lbl.w < lon_lbl.x);
+            assert!(lat_lbl.y + lat_lbl.h < lat_edit.y);
+            assert!(lat_edit.x + lat_edit.w < lon_edit.x);
+            assert!(lon_edit.y + lon_edit.h < save_btn.y);
+        }
+
+        let (cw_100, ch_100, fh_100) = compute_modal_metrics(
+            ModalSizing::Dip {
+                client_w: 340.0,
+                client_h: 190.0,
+            },
+            96.0,
+            1.0,
+        );
+        let (cw_150, ch_150, fh_150) = compute_modal_metrics(
+            ModalSizing::Dip {
+                client_w: 340.0,
+                client_h: 190.0,
+            },
+            144.0,
+            1.0,
+        );
+        let (cw_200, ch_200, fh_200) = compute_modal_metrics(
+            ModalSizing::Dip {
+                client_w: 340.0,
+                client_h: 190.0,
+            },
+            192.0,
+            1.0,
+        );
+        assert!(cw_150 > cw_100 && cw_200 > cw_150);
+        assert!(ch_150 > ch_100 && ch_200 > ch_150);
+        assert!(fh_150 < fh_100 && fh_200 < fh_150);
+    }
+
+    #[test]
+    fn palette_to_gdi_colorref_maps_dark_light_and_high_contrast() {
+        // Verify BGR packing in GDI COLORREF (0x00BBGGRR).
+        let c = d2d_color_to_colorref(D2D1_COLOR_F {
+            r: 0x12 as f32 / 255.0,
+            g: 0x34 as f32 / 255.0,
+            b: 0x56 as f32 / 255.0,
+            a: 1.0,
+        });
+        assert_eq!(c, COLORREF(0x0056_3412));
+
+        let dark = build_palette(true, (0x00, 0x78, 0xD4));
+        let dark_gdi = ModalGdiColors::from_palette(&dark);
+        assert_eq!(dark_gdi.dialog_bg, COLORREF(0x0024_2424));
+        assert_eq!(dark_gdi.text_fg, COLORREF(0x00FF_FFFF));
+        assert_ne!(dark_gdi.dialog_bg, dark_gdi.text_fg);
+
+        let light = build_palette(false, (0x00, 0x78, 0xD4));
+        let light_gdi = ModalGdiColors::from_palette(&light);
+        assert_eq!(light_gdi.dialog_bg, COLORREF(0x00F2_F2F2));
+        assert_eq!(light_gdi.text_fg, COLORREF(0x001A_1A1A));
+        assert_ne!(light_gdi.dialog_bg, light_gdi.text_fg);
+
+        let mut hc = build_palette(true, (0x00, 0x78, 0xD4));
+        hc.is_high_contrast = true;
+        hc.window_bg_solid = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        hc.text_primary = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        hc.button_bg = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        hc.button_border = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let hc_gdi = ModalGdiColors::from_palette(&hc);
+        assert_eq!(hc_gdi.dialog_bg, COLORREF(0x0000_0000));
+        assert_eq!(hc_gdi.edit_bg, COLORREF(0x0000_0000));
+        assert_eq!(hc_gdi.text_fg, COLORREF(0x0000_FFFF));
+        assert_eq!(hc_gdi.btn_fg, COLORREF(0x00FF_FFFF));
     }
 
     #[test]
