@@ -1273,3 +1273,102 @@ fn drag_reorder_index_transitions_and_move_monitor() {
     assert!(!tt_core::move_monitor_to_index(&mut monitors, 1, 1));
     assert!(!tt_core::move_monitor_to_index(&mut monitors, 9, 0));
 }
+
+#[test]
+fn sentinel_reuses_persistent_slot_file_and_supports_diagnostic_reads() {
+    let path = temp_file("ddc-unstable-reuse.json");
+    let sentinel = DdcSentinel::new(&path);
+    let monitor_id = r"\\?\DISPLAY#DELA1C2#4&1a2b3c4d&0&UID12345";
+
+    {
+        let _g = sentinel.guard(monitor_id, "set_brightness").unwrap();
+        // A second DdcSentinel instance must be able to read active state while the handle is open.
+        let reader = DdcSentinel::new(&path);
+        let active = reader
+            .was_previous_run_unstable()
+            .expect("reader sees active guard");
+        assert_eq!(active.monitor_id, monitor_id);
+        assert_eq!(active.operation, "set_brightness");
+    }
+
+    // Slot file remains on disk marked inactive (no delete/recreate churn).
+    let slot_files_after_first: Vec<_> = std::fs::read_dir(sentinel.slot_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(slot_files_after_first.len(), 1);
+    let inactive_raw = std::fs::read_to_string(&slot_files_after_first[0]).unwrap();
+    let inactive_state: tt_core::SentinelState = serde_json::from_str(&inactive_raw).unwrap();
+    assert!(!inactive_state.active);
+    assert!(sentinel.was_previous_run_unstable().is_none());
+
+    // Repeated guards reuse the exact same slot file without creating extra files.
+    for _ in 0..5 {
+        let g = sentinel.guard(monitor_id, "set_vcp").unwrap();
+        g.finish().unwrap();
+    }
+    let slot_files_after_repeat: Vec<_> = std::fs::read_dir(sentinel.slot_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(slot_files_after_repeat, slot_files_after_first);
+}
+
+#[test]
+fn sentinel_tracks_multiple_active_monitors_and_reads_legacy_files() {
+    let path = temp_file("ddc-unstable-multi.json");
+    let sentinel = DdcSentinel::new(&path);
+
+    // Leak a guard on MON1 (simulating crash) while MON2 finishes cleanly.
+    let leaked = sentinel.guard("DISPLAY\\MON1", "probe_ddc").unwrap();
+    {
+        let clean = sentinel.guard("DISPLAY\\MON2", "set_brightness").unwrap();
+        let active_both = sentinel.active_previous_run_states();
+        assert_eq!(active_both.len(), 2);
+        clean.finish().unwrap();
+    }
+    std::mem::forget(leaked);
+
+    let fresh_reader = DdcSentinel::new(&path);
+    let active = fresh_reader.active_previous_run_states();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].monitor_id, "DISPLAY\\MON1");
+    assert_eq!(
+        fresh_reader.was_previous_run_unstable().unwrap().monitor_id,
+        "DISPLAY\\MON1"
+    );
+
+    fresh_reader.clear().unwrap();
+    assert!(fresh_reader.active_previous_run_states().is_empty());
+
+    // Legacy single-object sentinel file remains readable.
+    let legacy = tt_core::SentinelState {
+        active: true,
+        monitor_id: "DISPLAY\\LEGACY".to_string(),
+        operation: "GetMonitorBrightness".to_string(),
+        timestamp_epoch_ms: 12345,
+    };
+    std::fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+    let from_legacy = fresh_reader.active_previous_run_states();
+    assert_eq!(from_legacy.len(), 1);
+    assert_eq!(from_legacy[0].monitor_id, "DISPLAY\\LEGACY");
+    fresh_reader.clear().unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn monitor_info_ddc_quarantined_defaults_false_and_roundtrips() {
+    let legacy_json = r#"{"id":"M1","name":"Test"}"#;
+    let parsed: MonitorInfo = serde_json::from_str(legacy_json).unwrap();
+    assert!(!parsed.ddc_quarantined);
+
+    let q = MonitorInfo {
+        id: "M2".to_string(),
+        ddc_quarantined: true,
+        ..MonitorInfo::default()
+    };
+    let rt: MonitorInfo = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+    assert!(rt.ddc_quarantined);
+}

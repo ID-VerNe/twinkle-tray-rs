@@ -1970,6 +1970,12 @@ fn describe_settings_hit(
                 None,
             )
         }
+        SettingsHit::MonitorClearQuarantine(i) => (
+            Role::Button,
+            format!("{} {}", mon_name(i), s.reenable_ddc_label),
+            None,
+            None,
+        ),
         SettingsHit::ToggleFeatureContrast => (
             Role::Switch,
             s.feat_contrast_title.to_string(),
@@ -3271,6 +3277,62 @@ mod tests {
             )
             .role(),
             Role::Button
+        );
+    }
+
+    #[test]
+    fn settings_monitors_quarantine_recovery_button_exposes_button_role_and_display_name() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        monitors[0].ddc_quarantined = true;
+        monitors[1].ddc_quarantined = false;
+        let settings = AppSettings::default();
+        let strings = PanelStrings::default();
+        let quarantined_flags: Vec<bool> = monitors.iter().map(|m| m.ddc_quarantined).collect();
+
+        let layout = SettingsLayout::compute_with_monitor_flags(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Monitors,
+            monitors.len(),
+            None,
+            &quarantined_flags,
+            0,
+            &[],
+            0,
+            &[],
+            0.0,
+            0.0,
+            false,
+            false,
+            1.0,
+            false,
+            false,
+        );
+        assert!(layout.monitor_cards[0].clear_quarantine_btn.is_some());
+        assert!(layout.monitor_cards[1].clear_quarantine_btn.is_none());
+
+        let (update, _) = build_settings_tree_update(
+            &layout,
+            &settings,
+            &monitors,
+            SettingsHit::MonitorClearQuarantine(0),
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        let btn = find_node(
+            &update,
+            settings_hit_node_id(SettingsHit::MonitorClearQuarantine(0)),
+        );
+        assert_eq!(btn.role(), Role::Button);
+        let label = btn.label().unwrap_or("");
+        assert!(
+            label.contains(&monitors[0].name),
+            "expected monitor name in a11y label, got: {label:?}"
+        );
+        assert!(
+            label.contains(strings.reenable_ddc_label.as_ref()),
+            "expected Re-enable DDC/CI label, got: {label:?}"
         );
     }
 

@@ -3,7 +3,7 @@ mod backend;
 mod win_display;
 mod wmi;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -47,26 +47,57 @@ fn parse_args() -> CliOptions {
     }
 }
 
-/// Inspects `sentinel` on startup; if a previous run crashed during DDC/CI I/O,
-/// quarantines the recorded `monitor_id`, clears the sentinel file, logs the event,
-/// and returns an `Event::WorkerWarning` for stdout IPC.
+/// Inspects `sentinel` on startup; if a previous run crashed during DDC/CI I/O:
+/// - When 1 unique monitor was active, quarantines that `monitor_id`, clears the sentinel,
+///   logs the event, and returns `Some(Event::WorkerWarning)`.
+/// - When 2+ distinct monitors were active concurrently, avoids quarantining an innocent
+///   display and records those candidate IDs on `backend` so the startup enumeration pass
+///   probes them sequentially to isolate any repeat crash.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn process_startup_sentinel(
     sentinel: &DdcSentinel,
     quarantine: &DdcQuarantine,
     backend: &dyn MonitorBackend,
 ) -> Option<Event> {
-    let prev = sentinel.was_previous_run_unstable()?;
-    let _ = quarantine.add(&prev.monitor_id, &prev.operation);
-    backend.quarantine_monitor(&prev.monitor_id);
-    let _ = sentinel.clear();
-    let msg = format!(
-        "Display '{}' was quarantined after an unexpected DDC/CI exit during '{}'. You can re-enable DDC/CI from the tray panel.",
-        prev.monitor_id, prev.operation
-    );
-    default_logger().warn("tt-monitor", &msg);
-    eprintln!("tt-monitor: {msg}");
-    Some(Event::WorkerWarning { message: msg })
+    let active_states = sentinel.active_previous_run_states();
+    if active_states.is_empty() {
+        return None;
+    }
+
+    let mut by_monitor: BTreeMap<String, tt_core::SentinelState> = BTreeMap::new();
+    for state in active_states {
+        let replace = by_monitor
+            .get(&state.monitor_id)
+            .is_none_or(|prev| state.timestamp_epoch_ms >= prev.timestamp_epoch_ms);
+        if replace {
+            by_monitor.insert(state.monitor_id.clone(), state);
+        }
+    }
+
+    if by_monitor.len() == 1 {
+        let prev = by_monitor.into_values().next()?;
+        let _ = quarantine.add(&prev.monitor_id, &prev.operation);
+        backend.quarantine_monitor(&prev.monitor_id);
+        let _ = sentinel.clear();
+        let msg = format!(
+            "Display '{}' was quarantined after an unexpected DDC/CI exit during '{}'. You can re-enable DDC/CI from the tray panel.",
+            prev.monitor_id, prev.operation
+        );
+        default_logger().warn("tt-monitor", &msg);
+        eprintln!("tt-monitor: {msg}");
+        Some(Event::WorkerWarning { message: msg })
+    } else {
+        let candidates: BTreeSet<String> = by_monitor.keys().cloned().collect();
+        let candidate_summary = candidates.iter().cloned().collect::<Vec<_>>().join(", ");
+        backend.set_sequential_probe_candidates(candidates);
+        let _ = sentinel.clear();
+        let msg = format!(
+            "Multiple displays ({candidate_summary}) were active concurrently during a previous unexpected DDC/CI exit; skipping quarantine and probing them sequentially on startup to isolate any failing display."
+        );
+        default_logger().warn("tt-monitor", &msg);
+        eprintln!("tt-monitor: {msg}");
+        None
+    }
 }
 
 fn build_backend(mock: bool) -> (Arc<dyn MonitorBackend>, Vec<Event>) {
@@ -317,15 +348,95 @@ enum ShutdownMode {
     Immediate,
 }
 
+trait CoalescingMailbox: Default + Send + 'static {
+    type Item: Send + 'static;
+
+    fn push(&mut self, item: Self::Item);
+    fn pop(&mut self) -> Option<Self::Item>;
+}
+
+#[derive(Default)]
+struct MailboxState<M> {
+    queue: M,
+    shutdown: Option<ShutdownMode>,
+}
+
+struct MailboxWorker<M: CoalescingMailbox> {
+    mailbox: Arc<(Mutex<MailboxState<M>>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl<M: CoalescingMailbox> MailboxWorker<M> {
+    fn spawn<F>(thread_name: String, panic_msg: &'static str, mut handler: F) -> Self
+    where
+        F: FnMut(M::Item) -> bool + Send + 'static,
+    {
+        let mailbox = Arc::new((Mutex::new(MailboxState::<M>::default()), Condvar::new()));
+        let mailbox_thread = mailbox.clone();
+        let handle = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let (lock, cv) = &*mailbox_thread;
+                loop {
+                    let item = {
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if guard.shutdown == Some(ShutdownMode::Immediate) {
+                                return;
+                            }
+                            if let Some(item) = guard.queue.pop() {
+                                break item;
+                            }
+                            if guard.shutdown == Some(ShutdownMode::Drain) {
+                                return;
+                            }
+                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                    };
+                    if !handler(item) {
+                        return;
+                    }
+                }
+            })
+            .expect(panic_msg);
+
+        Self {
+            mailbox,
+            handle: Some(handle),
+        }
+    }
+
+    fn push(&self, item: M::Item) {
+        let (lock, cv) = &*self.mailbox;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.queue.push(item);
+        cv.notify_one();
+    }
+
+    fn signal_stop(&self, mode: ShutdownMode) {
+        let (lock, cv) = &*self.mailbox;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.shutdown = Some(mode);
+        cv.notify_all();
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Default)]
 struct MonitorMailbox {
     discrete: VecDeque<Request>,
     latest_continuous: BTreeMap<ContinuousKind, Request>,
     continuous_order: VecDeque<ContinuousKind>,
-    shutdown: Option<ShutdownMode>,
 }
 
-impl MonitorMailbox {
+impl CoalescingMailbox for MonitorMailbox {
+    type Item = Request;
+
     fn push(&mut self, req: Request) {
         let kind = match &req {
             Request::SetBrightness { .. } => Some(ContinuousKind::Brightness),
@@ -355,75 +466,6 @@ impl MonitorMailbox {
             }
         }
         None
-    }
-}
-
-struct MonitorWorker {
-    mailbox: Arc<(Mutex<MonitorMailbox>, Condvar)>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl MonitorWorker {
-    fn spawn<W: Write + Send + 'static>(
-        monitor_id: String,
-        backend: Arc<dyn MonitorBackend>,
-        out: Arc<Mutex<W>>,
-    ) -> Self {
-        let mailbox = Arc::new((Mutex::new(MonitorMailbox::default()), Condvar::new()));
-        let mailbox_thread = mailbox.clone();
-        let thread_name = format!("tt-mon-{}", monitor_id.chars().take(24).collect::<String>());
-        let handle = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                let (lock, cv) = &*mailbox_thread;
-                loop {
-                    let req = {
-                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        loop {
-                            if guard.shutdown == Some(ShutdownMode::Immediate) {
-                                return;
-                            }
-                            if let Some(req) = guard.pop() {
-                                break req;
-                            }
-                            if guard.shutdown == Some(ShutdownMode::Drain) {
-                                return;
-                            }
-                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
-                        }
-                    };
-                    let (resp, _) = handle_request(backend.as_ref(), req);
-                    if write_response_locked(&out, &resp).is_err() {
-                        return;
-                    }
-                }
-            })
-            .expect("failed to spawn per-monitor worker thread");
-
-        Self {
-            mailbox,
-            handle: Some(handle),
-        }
-    }
-
-    fn push(&self, req: Request) {
-        let (lock, cv) = &*self.mailbox;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.push(req);
-        cv.notify_one();
-    }
-
-    fn signal_stop(&self, mode: ShutdownMode) {
-        let (lock, cv) = &*self.mailbox;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.shutdown = Some(mode);
-        cv.notify_all();
-    }
-
-    fn join(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -457,88 +499,17 @@ impl EnumJob {
 #[derive(Default)]
 struct EnumMailbox {
     pending: Option<EnumJob>,
-    shutdown: Option<ShutdownMode>,
 }
 
-impl EnumMailbox {
+impl CoalescingMailbox for EnumMailbox {
+    type Item = EnumJob;
+
     fn push(&mut self, job: EnumJob) {
         self.pending = Some(EnumJob::merge(self.pending, job));
     }
 
     fn pop(&mut self) -> Option<EnumJob> {
         self.pending.take()
-    }
-}
-
-struct EnumWorker {
-    mailbox: Arc<(Mutex<EnumMailbox>, Condvar)>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl EnumWorker {
-    fn spawn<W: Write + Send + 'static>(
-        backend: Arc<dyn MonitorBackend>,
-        out: Arc<Mutex<W>>,
-    ) -> Self {
-        let mailbox = Arc::new((Mutex::new(EnumMailbox::default()), Condvar::new()));
-        let mailbox_thread = mailbox.clone();
-        let handle = thread::Builder::new()
-            .name("tt-enum-worker".into())
-            .spawn(move || {
-                let (lock, cv) = &*mailbox_thread;
-                loop {
-                    let job = {
-                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        loop {
-                            if guard.shutdown == Some(ShutdownMode::Immediate) {
-                                return;
-                            }
-                            if let Some(job) = guard.pop() {
-                                break job;
-                            }
-                            if guard.shutdown == Some(ShutdownMode::Drain) {
-                                return;
-                            }
-                            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
-                        }
-                    };
-                    let monitors = match job {
-                        EnumJob::Enumerate {
-                            include_capabilities,
-                        } => backend.enumerate(include_capabilities),
-                        EnumJob::RefreshAll => backend.refresh_all(),
-                    };
-                    if write_response_locked(&out, &Response::Monitors(monitors)).is_err() {
-                        return;
-                    }
-                }
-            })
-            .expect("failed to spawn enumeration worker thread");
-
-        Self {
-            mailbox,
-            handle: Some(handle),
-        }
-    }
-
-    fn push(&self, job: EnumJob) {
-        let (lock, cv) = &*self.mailbox;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.push(job);
-        cv.notify_one();
-    }
-
-    fn signal_stop(&self, mode: ShutdownMode) {
-        let (lock, cv) = &*self.mailbox;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.shutdown = Some(mode);
-        cv.notify_all();
-    }
-
-    fn join(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -584,9 +555,23 @@ fn run_worker_with_io_and_events<R: BufRead, W: Write + Send + 'static>(
         write_event_locked(&out, ev)?;
     }
 
-    let mut enum_worker = EnumWorker::spawn(backend.clone(), out.clone());
+    let enum_backend = backend.clone();
+    let enum_out = out.clone();
+    let mut enum_worker: MailboxWorker<EnumMailbox> = MailboxWorker::spawn(
+        "tt-enum-worker".into(),
+        "failed to spawn enumeration worker thread",
+        move |job| {
+            let monitors = match job {
+                EnumJob::Enumerate {
+                    include_capabilities,
+                } => enum_backend.enumerate(include_capabilities),
+                EnumJob::RefreshAll => enum_backend.refresh_all(),
+            };
+            write_response_locked(&enum_out, &Response::Monitors(monitors)).is_ok()
+        },
+    );
 
-    let mut monitor_workers: HashMap<String, MonitorWorker> = HashMap::new();
+    let mut monitor_workers: HashMap<String, MailboxWorker<MonitorMailbox>> = HashMap::new();
     let mut shutdown_requested = false;
 
     for line_res in reader.lines() {
@@ -642,7 +627,18 @@ fn run_worker_with_io_and_events<R: BufRead, W: Write + Send + 'static>(
             other => {
                 if let Some(mon_id) = request_monitor_id(&other).map(ToOwned::to_owned) {
                     let worker = monitor_workers.entry(mon_id.clone()).or_insert_with(|| {
-                        MonitorWorker::spawn(mon_id, backend.clone(), out.clone())
+                        let thread_name =
+                            format!("tt-mon-{}", mon_id.chars().take(24).collect::<String>());
+                        let mon_backend = backend.clone();
+                        let mon_out = out.clone();
+                        MailboxWorker::spawn(
+                            thread_name,
+                            "failed to spawn per-monitor worker thread",
+                            move |req| {
+                                let (resp, _) = handle_request(mon_backend.as_ref(), req);
+                                write_response_locked(&mon_out, &resp).is_ok()
+                            },
+                        )
                     });
                     worker.push(other);
                 }
@@ -1076,6 +1072,7 @@ mod tests {
             supports_power: true,
             supports_input: true,
             inputs: vec![InputSource::new(0x0F, "DisplayPort-1")],
+            discovery_complete: true,
         };
         let live = LiveControlState {
             contrast: 50,
@@ -1782,5 +1779,250 @@ mod tests {
         assert!(sentinel.was_previous_run_unstable().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_sentinel_does_not_quarantine_when_multiple_monitors_were_active_concurrently() {
+        let dir = std::env::temp_dir().join(format!(
+            "tt_monitor_multi_crash_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel = DdcSentinel::new(dir.join("ddc-unstable.json"));
+        let quarantine = DdcQuarantine::new(dir.join("ddc-quarantine.json"));
+        let backend = MockBackend::new();
+
+        // Simulate two displays actively probing concurrently when the process crashed.
+        let g1 = sentinel.guard("DISPLAY\\MON_A", "probe_ddc").unwrap();
+        let g2 = sentinel.guard("DISPLAY\\MON_B", "probe_ddc").unwrap();
+        std::mem::forget(g1);
+        std::mem::forget(g2);
+
+        let startup_event = process_startup_sentinel(&sentinel, &quarantine, &backend);
+        assert!(
+            startup_event.is_none(),
+            "concurrent crash must not emit a quarantine warning"
+        );
+        assert!(quarantine.monitor_ids().is_empty());
+        assert!(!backend.is_quarantined("DISPLAY\\MON_A", ""));
+        assert!(!backend.is_quarantined("DISPLAY\\MON_B", ""));
+        assert!(sentinel.active_previous_run_states().is_empty());
+
+        let candidates = backend.sequential_probe_candidates();
+        assert!(candidates.contains("DISPLAY\\MON_A"));
+        assert!(candidates.contains("DISPLAY\\MON_B"));
+        assert_eq!(candidates.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_backend_sets_ddc_quarantined_flag_on_monitor_info() {
+        let backend = MockBackend::new();
+        let ext = backend
+            .enumerate(false)
+            .into_iter()
+            .find(|m| !m.is_internal)
+            .unwrap();
+        assert!(!ext.ddc_quarantined);
+
+        backend.quarantine_monitor(&ext.id);
+        let after_q = backend
+            .enumerate(false)
+            .into_iter()
+            .find(|m| m.id == ext.id)
+            .unwrap();
+        assert!(after_q.ddc_quarantined);
+        assert!(after_q.disabled);
+
+        assert!(backend.clear_quarantine(&ext.id));
+        let after_clear = backend
+            .enumerate(false)
+            .into_iter()
+            .find(|m| m.id == ext.id)
+            .unwrap();
+        assert!(!after_clear.ddc_quarantined);
+        assert!(!after_clear.disabled);
+    }
+
+    #[test]
+    fn monitor_state_cache_tracks_brightness_probe_state_and_clear_static_caps() {
+        use backend::BrightnessProbeState;
+
+        let cache = MonitorStateCache::new();
+        cache.set_brightness_probe("mon1".to_string(), BrightnessProbeState::Vcp(0x13));
+        cache.set_brightness_probe("mon2".to_string(), BrightnessProbeState::Unsupported);
+        cache.upsert(
+            "mon1".to_string(),
+            StaticCapabilities {
+                supports_contrast: true,
+                discovery_complete: true,
+                ..Default::default()
+            },
+            LiveControlState {
+                contrast: 77,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            cache.brightness_probe("mon1"),
+            Some(BrightnessProbeState::Vcp(0x13))
+        );
+        assert_eq!(
+            cache.brightness_probe("mon2"),
+            Some(BrightnessProbeState::Unsupported)
+        );
+
+        // clear_static_caps drops static capabilities while preserving live_state and brightness_probe.
+        cache.clear_static_caps();
+        let (caps, live) = cache.snapshot("mon1");
+        assert!(caps.is_none());
+        assert_eq!(live.unwrap().contrast, 77);
+        assert_eq!(
+            cache.brightness_probe("mon1"),
+            Some(BrightnessProbeState::Vcp(0x13))
+        );
+
+        // prune_inactive removes disconnected monitors from brightness_probe too.
+        let mut active = BTreeSet::new();
+        active.insert("mon1".to_string());
+        cache.prune_inactive(&active);
+        assert_eq!(
+            cache.brightness_probe("mon1"),
+            Some(BrightnessProbeState::Vcp(0x13))
+        );
+        assert_eq!(cache.brightness_probe("mon2"), None);
+
+        // invalidate and clear drop brightness_probe entries.
+        cache.invalidate("mon1");
+        assert_eq!(cache.brightness_probe("mon1"), None);
+
+        cache.set_brightness_probe("mon3".to_string(), BrightnessProbeState::HighLevel);
+        cache.clear();
+        assert_eq!(cache.brightness_probe("mon3"), None);
+    }
+
+    #[test]
+    fn handle_cache_retries_transient_io_errors_on_fresh_and_cached_handles_and_stops_on_non_transient(
+    ) {
+        let cache: HandleCache<usize> = HandleCache::new();
+        let opens = AtomicUsize::new(0);
+
+        // Fresh handle: fails twice with transient_io, succeeds on 3rd attempt.
+        let mut fresh_attempts = 0usize;
+        let val = cache
+            .with_handle_backoff(
+                "mon_fresh",
+                Duration::ZERO,
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |h| {
+                    fresh_attempts += 1;
+                    if fresh_attempts < 3 {
+                        Err(BackendError::transient_io("transient I2C error"))
+                    } else {
+                        Ok(*h)
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(fresh_attempts, 3);
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+        assert_eq!(val, 3);
+
+        // Cached handle: fails twice with transient_io, recovers on 3rd attempt.
+        let mut cached_attempts = 0usize;
+        let val2 = cache
+            .with_handle_backoff(
+                "mon_fresh",
+                Duration::ZERO,
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |h| {
+                    cached_attempts += 1;
+                    if cached_attempts < 3 {
+                        Err(BackendError::transient_io("transient DDC framing"))
+                    } else {
+                        Ok(*h)
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(cached_attempts, 3);
+        assert_eq!(opens.load(Ordering::SeqCst), 5);
+        assert_eq!(val2, 5);
+
+        // Non-transient unsupported error stops immediately with zero retries.
+        let mut non_transient_attempts = 0usize;
+        let err = cache
+            .with_handle_backoff(
+                "mon_fresh",
+                Duration::ZERO,
+                || Ok(opens.fetch_add(1, Ordering::SeqCst) + 1),
+                |_| {
+                    non_transient_attempts += 1;
+                    Err::<usize, BackendError>(BackendError::unsupported("not supported"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "unsupported");
+        assert_eq!(non_transient_attempts, 1);
+        assert_eq!(opens.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn mailbox_worker_respects_drain_and_immediate_shutdown_modes() {
+        #[derive(Default)]
+        struct VecMailbox(VecDeque<usize>);
+        impl CoalescingMailbox for VecMailbox {
+            type Item = usize;
+            fn push(&mut self, item: usize) {
+                self.0.push_back(item);
+            }
+            fn pop(&mut self) -> Option<usize> {
+                self.0.pop_front()
+            }
+        }
+
+        // Drain mode processes all queued items before exiting.
+        let processed = Arc::new(Mutex::new(Vec::new()));
+        let proc_clone = processed.clone();
+        let mut worker: MailboxWorker<VecMailbox> =
+            MailboxWorker::spawn("test-drain".into(), "spawn test-drain", move |item| {
+                proc_clone.lock().unwrap().push(item);
+                true
+            });
+        for i in 1..=5 {
+            worker.push(i);
+        }
+        worker.signal_stop(ShutdownMode::Drain);
+        worker.join();
+        assert_eq!(*processed.lock().unwrap(), vec![1, 2, 3, 4, 5]);
+
+        // Immediate mode exits without draining remaining queued items.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let processed_imm = Arc::new(Mutex::new(Vec::new()));
+        let proc_imm_clone = processed_imm.clone();
+        let mut imm_worker: MailboxWorker<VecMailbox> =
+            MailboxWorker::spawn("test-imm".into(), "spawn test-imm", move |item| {
+                proc_imm_clone.lock().unwrap().push(item);
+                if item == 1 {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                true
+            });
+        imm_worker.push(1);
+        started_rx.recv().unwrap();
+        imm_worker.push(2);
+        imm_worker.push(3);
+        imm_worker.signal_stop(ShutdownMode::Immediate);
+        let _ = release_tx.send(());
+        imm_worker.join();
+        assert_eq!(*processed_imm.lock().unwrap(), vec![1]);
     }
 }
