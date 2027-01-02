@@ -6044,6 +6044,21 @@ const UI_I18N_KEYS: &[&str] = &[
     "SETTINGS_TIME_LAT",
     "SETTINGS_TIME_LONG",
     "GENERIC_SAVE",
+    "SETTINGS_GENERAL_BRIGHTNESS_STARTUP_TITLE",
+    "SETTINGS_GENERAL_AUTOBRIGHT_TITLE",
+    "SETTINGS_GENERAL_SKIP_APPLY_TITLE",
+    "TT_AC_PROFILE_LABEL",
+    "TT_AC_LEVEL_LABEL",
+    "TT_BATTERY_PROFILE_LABEL",
+    "TT_BATTERY_LEVEL_LABEL",
+    "TT_EXTEND_MIN_BP_LABEL",
+    "TT_CALIBRATION_LABEL",
+    "TT_CAL_ADD_LABEL",
+    "TT_CAL_IN_LABEL",
+    "TT_CAL_OUT_LABEL",
+    "TT_CAL_RESET_LABEL",
+    "SETTINGS_FEATURES_CUR_BRIGHTNESS_TITLE",
+    "SETTINGS_FEATURES_CUR_BRIGHTNESS_DESC",
 ];
 
 fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
@@ -12675,6 +12690,14 @@ mod tests {
         );
 
         settings.sdr_as_main_slider.push(m.key.clone());
+        // SDR main slider is gated on active HDR; non-HDR falls back to Gamma.
+        m.is_hdr = false;
+        assert_eq!(
+            resolve_brightness_route(&m, &settings, 60),
+            BrightnessRoute::Gamma(60)
+        );
+
+        m.is_hdr = true;
         assert_eq!(
             resolve_brightness_route(&m, &settings, 60),
             BrightnessRoute::Sdr(60)
@@ -14323,18 +14346,21 @@ mod tests {
         let mon_key = monitors[0].key.clone();
         settings.extend_minimum_displays.push(mon_key.clone());
         settings.extend_minimum_breakpoints.insert(mon_key, 25);
+        let (expected_hw, expected_gamma) = tt_core::split_extended_minimum(15, 25);
+        assert_eq!(expected_hw, 0);
+        assert_eq!(expected_gamma, 68);
         monitors[0].brightness = 15;
-        monitors[0].gamma_brightness = Some(60);
+        monitors[0].gamma_brightness = Some(expected_gamma);
 
         let mut confirmed = HashMap::new();
         let mut targets = HashMap::new();
         let now = Instant::now();
 
-        // Hardware echo 0 + Gamma echo 60 should keep UI brightness at 15.
+        // Hardware echo 0 + Gamma echo matching split_extended_minimum(15, 25) keeps UI brightness at 15.
         assert!(apply_brightness_echo(
             &mon_id,
-            0,
-            0,
+            expected_hw,
+            expected_hw as u32,
             BrightnessChannel::Hardware,
             false,
             &settings,
@@ -14346,8 +14372,8 @@ mod tests {
 
         assert!(apply_brightness_echo(
             &mon_id,
-            60,
-            60,
+            expected_gamma,
+            expected_gamma as u32,
             BrightnessChannel::Gamma,
             false,
             &settings,
@@ -14355,7 +14381,7 @@ mod tests {
             &mut confirmed,
             &mut targets,
         ));
-        assert_eq!(monitors[0].gamma_brightness, Some(60));
+        assert_eq!(monitors[0].gamma_brightness, Some(expected_gamma));
         assert_eq!(monitors[0].brightness, 15);
 
         // Expanded SDR echo must update sdr_white_level_nits without overwriting m.brightness.
@@ -14403,9 +14429,12 @@ mod tests {
     #[test]
     fn merge_refreshed_monitors_preserves_gamma_and_queues_non_hdr_restore() {
         let mut settings = AppSettings::default();
+        let (expected_hw, expected_gamma) = tt_core::split_extended_minimum(15, 25);
+        assert_eq!(expected_hw, 0);
+        assert_eq!(expected_gamma, 68);
         let mut prev = MonitorInfo::mock_monitors();
         prev[0].is_hdr = false;
-        prev[0].gamma_brightness = Some(60);
+        prev[0].gamma_brightness = Some(expected_gamma);
         prev[1].is_hdr = true;
         prev[1].gamma_brightness = Some(50);
         settings.extend_minimum_displays.push(prev[0].key.clone());
@@ -14415,18 +14444,18 @@ mod tests {
 
         let mut refreshed = MonitorInfo::mock_monitors();
         refreshed[0].is_hdr = false;
-        refreshed[0].brightness = 0;
+        refreshed[0].brightness = expected_hw;
         refreshed[0].gamma_brightness = None;
         refreshed[1].is_hdr = true;
         refreshed[1].brightness = 70;
         refreshed[1].gamma_brightness = None;
 
         let restores = merge_refreshed_monitors(&prev, &mut refreshed, &settings);
-        assert_eq!(refreshed[0].gamma_brightness, Some(60));
+        assert_eq!(refreshed[0].gamma_brightness, Some(expected_gamma));
         assert_eq!(refreshed[0].brightness, 15);
         assert_eq!(refreshed[1].gamma_brightness, Some(50));
         // Only the non-HDR display with gamma < 100 should be queued for gamma restore.
-        assert_eq!(restores, vec![(refreshed[0].id.clone(), 60)]);
+        assert_eq!(restores, vec![(refreshed[0].id.clone(), expected_gamma)]);
     }
 
     #[test]

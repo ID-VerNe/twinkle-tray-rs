@@ -456,5 +456,15 @@
     "TT_TRAY_MIDDLE_TOGGLE_LABEL": "Toggle panel",
     "TT_TRAY_MIDDLE_SLEEP_LABEL": "Turn off displays",
     "TT_TRAY_MIDDLE_REFRESH_LABEL": "Refresh monitors",
-    "TT_SORT_BY_LAYOUT_LABEL": "Sort by Windows display layout"
+    "TT_SORT_BY_LAYOUT_LABEL": "Sort by Windows display layout",
+    "TT_AC_PROFILE_LABEL": "Plugged in (AC) brightness profile",
+    "TT_AC_LEVEL_LABEL": "AC brightness (%)",
+    "TT_BATTERY_PROFILE_LABEL": "On battery brightness profile",
+    "TT_BATTERY_LEVEL_LABEL": "Battery brightness (%)",
+    "TT_EXTEND_MIN_BP_LABEL": "Ext. min %",
+    "TT_CALIBRATION_LABEL": "Calibration",
+    "TT_CAL_ADD_LABEL": "+ Point",
+    "TT_CAL_IN_LABEL": "In",
+    "TT_CAL_OUT_LABEL": "Out",
+    "TT_CAL_RESET_LABEL": "Reset"
 }
