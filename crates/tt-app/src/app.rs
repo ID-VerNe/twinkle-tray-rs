@@ -993,6 +993,12 @@ fn effective_light_sensor_polling_ms(polling_ms: u64) -> u32 {
         .min(u32::MAX as u64) as u32
 }
 
+fn effective_light_sensor_backoff_ms(base_ms: u32, error_level: u32) -> u32 {
+    let shift = error_level.min(16);
+    let factor = 1u32 << shift;
+    base_ms.saturating_mul(factor).min(60_000)
+}
+
 fn should_apply_sensor_target(
     monitor_id: &str,
     target: u8,
@@ -1099,6 +1105,7 @@ struct AppState {
     settings_writer: Option<SettingsWriter>,
     settings_save_rx: Option<Receiver<Result<(), String>>>,
     light_sensor_worker: Option<LightSensorWorker>,
+    light_sensor_error_backoff_level: u32,
     autolaunch_tx: Option<Sender<Result<bool, String>>>,
     autolaunch_rx: Option<Receiver<Result<bool, String>>>,
     worker_status: WorkerStatus,
@@ -1510,12 +1517,26 @@ impl AppState {
     }
 
     fn sync_media_monitor(&mut self) {
-        if self.settings.idle_detection_enabled && self.settings.idle_block_media {
+        if self.has_active_idle() && self.settings.idle_block_media {
             if self.media_monitor.is_none() {
                 self.media_monitor = Some(MediaPlaybackMonitor::start());
             }
         } else {
             self.media_monitor = None;
+        }
+    }
+
+    fn sync_light_sensor_worker(&mut self) {
+        if self.settings.light_sensor.enabled {
+            if self.light_sensor_worker.is_none() && !self.panel_hwnd.is_invalid() {
+                let panel_hwnd_raw = self.panel_hwnd.0 as isize;
+                self.light_sensor_worker =
+                    Some(LightSensorWorker::start(Some(Box::new(move || {
+                        post_app_message(panel_hwnd_raw, WM_APP_LIGHT_SENSOR);
+                    }))));
+            }
+        } else if let Some(mut worker) = self.light_sensor_worker.take() {
+            worker.shutdown();
         }
     }
 
@@ -1581,14 +1602,15 @@ impl AppState {
             self.settings.idle_brightness,
         ) {
             IdleDimmingAction::None => Vec::new(),
-            IdleDimmingAction::DimTo(level) => {
+            IdleDimmingAction::DimMonitors(targets) => {
                 let mut acts = Vec::new();
                 if self.cancel_all_transitions() {
                     acts.push(DeferredAction::SyncTransitionTimer);
                 }
                 let mut changed = false;
-                for idx in 0..self.monitors.len() {
-                    if !self.monitors[idx].disabled
+                for (id, level) in targets {
+                    if let Some(idx) = self.monitors.iter().position(|m| m.id == id)
+                        && !self.monitors[idx].disabled
                         && self.dispatch_brightness_route(idx, level, true)
                     {
                         changed = true;
@@ -1693,6 +1715,7 @@ impl AppState {
         self.lux_smoother.reset();
         self.last_sensor_target.clear();
         self.current_sensor_error = None;
+        self.light_sensor_error_backoff_level = 0;
     }
 
     fn record_manual_brightness_override(&mut self, monitor_id: &str) {
@@ -1710,11 +1733,23 @@ impl AppState {
     }
 
     fn handle_lifecycle_event(&mut self, event: LifecycleEvent) -> Vec<DeferredAction> {
+        let was_paused = self
+            .lifecycle
+            .is_automation_paused(self.settings.disable_on_lock_screen);
         let directives = self.lifecycle.handle_event(
             event,
             self.settings.disable_on_lock_screen,
             self.settings.check_time_at_startup_after_sleep,
         );
+        if directives.reset_idle_dimming {
+            self.idle_controller.reset();
+        }
+        let is_paused = self
+            .lifecycle
+            .is_automation_paused(self.settings.disable_on_lock_screen);
+        if was_paused && !is_paused {
+            self.light_sensor_error_backoff_level = 0;
+        }
         let mut acts = Vec::new();
         if directives.cancel_transitions && self.cancel_all_transitions() {
             acts.push(DeferredAction::SyncTransitionTimer);
@@ -2194,26 +2229,37 @@ impl AppState {
         let expanded_rules: Vec<bool> = (0..self.settings.adjustment_times.len())
             .map(|i| self.expanded_time_rules.contains(&i))
             .collect();
-        self.settings_layout_cache
-            .get_or_compute_with_monitor_flags(
-                w,
-                h,
-                self.settings_tab,
-                self.monitors.len(),
-                monitors_empty_reason,
-                &monitors_quarantined,
-                self.settings.adjustment_times.len(),
-                &expanded_rules,
-                hotkey_count,
-                &conflicts,
-                self.settings_scroll_y,
-                self.settings_sidebar_scroll_y,
-                self.reset_confirm_pending,
-                has_warning,
-                self.text_scale,
-                self.is_rtl,
-                self.language_dropdown_open,
-            )
+        let mut time_rule_monitor_overrides =
+            Vec::with_capacity(self.settings.adjustment_times.len() * self.monitors.len());
+        for rule in &self.settings.adjustment_times {
+            for mon in &self.monitors {
+                let has_override = rule.individual_monitors.contains_key(&mon.key)
+                    || rule.individual_monitors.contains_key(&mon.id);
+                time_rule_monitor_overrides.push(has_override);
+            }
+        }
+        self.settings_layout_cache.get_or_compute_with_time_flags(
+            w,
+            h,
+            self.settings_tab,
+            self.monitors.len(),
+            monitors_empty_reason,
+            &monitors_quarantined,
+            self.settings.adjustment_times.len(),
+            &expanded_rules,
+            &time_rule_monitor_overrides,
+            self.settings.check_time_at_startup_after_sleep,
+            self.settings.idle_detection_enabled,
+            hotkey_count,
+            &conflicts,
+            self.settings_scroll_y,
+            self.settings_sidebar_scroll_y,
+            self.reset_confirm_pending,
+            has_warning,
+            self.text_scale,
+            self.is_rtl,
+            self.language_dropdown_open,
+        )
     }
 
     fn save_settings(&mut self) {
@@ -4565,8 +4611,8 @@ impl AppState {
     }
 
     fn resolve_action_target_for_monitor(action: &ScheduledAction, m: &MonitorInfo) -> Option<u8> {
-        if let Some(LerpResult::Individual(map)) = action.lerp.as_ref()
-            && let Some(&v) = map.get(&m.key).or_else(|| map.get(&m.id))
+        if let Some(LerpResult::Individual { monitors, .. }) = action.lerp.as_ref()
+            && let Some(&v) = monitors.get(&m.key).or_else(|| monitors.get(&m.id))
         {
             return Some(v.min(100));
         }
@@ -4583,8 +4629,10 @@ impl AppState {
                 Some(v.clamp(0, 100) as u8)
             };
         }
-        if let Some(LerpResult::Linked(v)) = action.lerp {
-            return Some(v.min(100));
+        if let Some(LerpResult::Linked(v) | LerpResult::Individual { linked: v, .. }) =
+            action.lerp.as_ref()
+        {
+            return Some((*v).min(100));
         }
         Some(action.event.event.brightness.min(100))
     }
@@ -4646,6 +4694,7 @@ impl AppState {
             actions.push(DeferredAction::SyncTransitionTimer);
         }
         if changed {
+            self.idle_controller.reset();
             self.update_tray_tooltip();
             actions.push(DeferredAction::RenderPanel);
             actions.push(DeferredAction::RenderSettings);
@@ -4707,8 +4756,58 @@ impl AppState {
         actions
     }
 
+    fn apply_catchup_scheduled_action(&mut self, action: &ScheduledAction) -> Vec<DeferredAction> {
+        let mode = to_arbitration_mode(self.settings.automation_priority);
+        let sensor_target = self.sensor_target_from_lux(self.current_lux);
+        match mode {
+            ArbitrationMode::LightSensorWithScheduleFallback => {
+                if sensor_target.is_some() {
+                    Vec::new()
+                } else {
+                    self.apply_scheduled_action(action)
+                }
+            }
+            ArbitrationMode::ScheduleOverridesLightSensor => self.apply_scheduled_action(action),
+            ArbitrationMode::ScheduleCapsLightSensor => {
+                if let Some(s_target) = sensor_target {
+                    let now = Instant::now();
+                    let mut actions = Vec::new();
+                    if self.cancel_all_transitions() {
+                        actions.push(DeferredAction::SyncTransitionTimer);
+                    }
+                    let mut changed = false;
+                    for idx in 0..self.monitors.len() {
+                        if self.monitors[idx].disabled {
+                            continue;
+                        }
+                        let sched_cap =
+                            Self::resolve_action_target_for_monitor(action, &self.monitors[idx]);
+                        if let Some(target) =
+                            arbitrate_automation_target(mode, Some(s_target), sched_cap)
+                            && self.apply_sensor_target_to_monitor(idx, target, now)
+                        {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.idle_controller.reset();
+                        self.update_tray_tooltip();
+                        actions.push(DeferredAction::RenderPanel);
+                        actions.push(DeferredAction::RenderSettings);
+                    }
+                    actions
+                } else {
+                    self.apply_scheduled_action(action)
+                }
+            }
+        }
+    }
+
     fn run_startup_schedule_check(&mut self) -> Vec<DeferredAction> {
-        if !self.settings.adjustment_times.iter().any(|r| r.enabled) {
+        if self.is_automation_paused_now()
+            || self.idle_controller.is_dimmed()
+            || !self.settings.adjustment_times.iter().any(|r| r.enabled)
+        {
             return Vec::new();
         }
         let snap = windows_local_time_snapshot();
@@ -4716,14 +4815,16 @@ impl AppState {
             .scheduler
             .on_startup_with_tz(&snap, windows_utc_offset_minutes)
         {
-            self.apply_scheduled_action(&action)
+            self.apply_catchup_scheduled_action(&action)
         } else {
             Vec::new()
         }
     }
 
     fn run_wake_catchup_check(&mut self) -> Vec<DeferredAction> {
-        if !self.settings.check_time_at_startup_after_sleep
+        if self.is_automation_paused_now()
+            || self.idle_controller.is_dimmed()
+            || !self.settings.check_time_at_startup_after_sleep
             || !self.settings.adjustment_times.iter().any(|r| r.enabled)
         {
             return Vec::new();
@@ -4734,7 +4835,7 @@ impl AppState {
             windows_utc_offset_minutes,
             self.settings.wake_catchup_window_minutes,
         ) {
-            self.apply_scheduled_action(&action)
+            self.apply_catchup_scheduled_action(&action)
         } else {
             Vec::new()
         }
@@ -4788,19 +4889,35 @@ impl AppState {
         let Some(reading) = latest else {
             return Vec::new();
         };
+        let prev_backoff_level = self.light_sensor_error_backoff_level;
         let (next_lux, next_err) = match reading {
             Ok(raw_lux) => match self.lux_smoother.push(raw_lux) {
-                Some(smoothed) => (Some(smoothed), None),
+                Some(smoothed) => {
+                    self.light_sensor_error_backoff_level = 0;
+                    (Some(smoothed), None)
+                }
                 None => {
                     self.lux_smoother.reset();
                     (None, Some(SensorError::InvalidReading(raw_lux)))
                 }
             },
             Err(err) => {
+                if matches!(
+                    err,
+                    SensorError::Unavailable | SensorError::PermissionDenied
+                ) {
+                    self.light_sensor_error_backoff_level = self
+                        .light_sensor_error_backoff_level
+                        .saturating_add(1)
+                        .min(16);
+                }
                 self.lux_smoother.reset();
                 (None, Some(err))
             }
         };
+        let base_ms = effective_light_sensor_polling_ms(self.settings.light_sensor.polling_ms);
+        let backoff_changed = effective_light_sensor_backoff_ms(base_ms, prev_backoff_level)
+            != effective_light_sensor_backoff_ms(base_ms, self.light_sensor_error_backoff_level);
         let ui_changed = self.current_lux != next_lux || self.current_sensor_error != next_err;
         self.current_lux = next_lux;
         self.current_sensor_error = next_err;
@@ -4816,14 +4933,19 @@ impl AppState {
             }
         }
 
+        let mut acts = Vec::new();
+        if backoff_changed {
+            acts.push(DeferredAction::SyncAutomationTimer);
+        }
         if self
             .lifecycle
             .is_automation_paused(self.settings.disable_on_lock_screen)
         {
-            return Vec::new();
+            return acts;
         }
         let sensor_target = self.sensor_target_from_lux(self.current_lux);
-        self.apply_automation_arbitration(sensor_target)
+        acts.extend(self.apply_automation_arbitration(sensor_target));
+        acts
     }
 
     fn run_automation_tick(&mut self) -> Vec<DeferredAction> {
@@ -6343,13 +6465,19 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 let mut followups = Vec::new();
                 let params = state.try_borrow_mut().ok().map(|mut s| {
                     s.sync_media_monitor();
+                    s.sync_light_sensor_worker();
                     followups = s.sync_idle_controller_config();
+                    let base_sensor_ms =
+                        effective_light_sensor_polling_ms(s.settings.light_sensor.polling_ms);
                     (
                         s.panel_hwnd,
                         s.has_active_schedule(),
                         s.has_active_light_sensor(),
                         s.has_active_idle(),
-                        effective_light_sensor_polling_ms(s.settings.light_sensor.polling_ms),
+                        effective_light_sensor_backoff_ms(
+                            base_sensor_ms,
+                            s.light_sensor_error_backoff_level,
+                        ),
                     )
                 });
                 if let Some((hwnd, schedule_active, sensor_active, idle_active, sensor_ms)) = params
@@ -6702,6 +6830,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             settings_writer: None,
             settings_save_rx: None,
             light_sensor_worker: None,
+            light_sensor_error_backoff_level: 0,
             autolaunch_tx: None,
             autolaunch_rx: None,
             worker_status: if opts.mock_mode {
@@ -6930,9 +7059,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                     post_app_message(panel_hwnd_raw, WM_APP_SETTINGS_SAVED);
                 })),
             ));
-            s.light_sensor_worker = Some(LightSensorWorker::start(Some(Box::new(move || {
-                post_app_message(panel_hwnd_raw, WM_APP_LIGHT_SENSOR);
-            }))));
+            s.sync_light_sensor_worker();
             let (al_tx, al_rx) = mpsc::channel();
             s.autolaunch_tx = Some(al_tx);
             s.autolaunch_rx = Some(al_rx);
@@ -7033,6 +7160,11 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             s.settings_save_rx = None;
             s.autolaunch_tx = None;
             s.autolaunch_rx = None;
+            let idle_restore = s.idle_controller.take_restore_snapshot();
+            if !idle_restore.is_empty() {
+                let _ = s.restore_idle_brightness_snapshot(&idle_restore);
+            }
+            s.media_monitor = None;
             if let Some(ipc) = s.ipc.take() {
                 ipc.shutdown();
             }
@@ -9403,6 +9535,7 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
                 let next = cur.saturating_sub(5);
                 r.individual_monitors.insert(key, next);
                 s.sync_scheduler_config();
+                s.settings_layout_cache.invalidate();
                 changed = true;
             }
         }
@@ -9419,7 +9552,21 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
                 let next = (cur + 5).min(100);
                 r.individual_monitors.insert(key, next);
                 s.sync_scheduler_config();
+                s.settings_layout_cache.invalidate();
                 changed = true;
+            }
+        }
+        SettingsHit::TimeRuleMonitorReset(i, mi) => {
+            if let Some((key, id)) = s.monitors.get(mi).map(|m| (m.key.clone(), m.id.clone()))
+                && let Some(r) = s.settings.adjustment_times.get_mut(i)
+            {
+                let removed_key = r.individual_monitors.remove(&key).is_some();
+                let removed_id = r.individual_monitors.remove(&id).is_some();
+                if removed_key || removed_id {
+                    s.sync_scheduler_config();
+                    s.settings_layout_cache.invalidate();
+                    changed = true;
+                }
             }
         }
         SettingsHit::TimeRuleBrightMinus(i) => {
@@ -9904,6 +10051,7 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
         SettingsHit::ToggleLightSensor => {
             s.settings.light_sensor.enabled = !s.settings.light_sensor.enabled;
             s.reset_light_sensor_runtime_state();
+            s.sync_light_sensor_worker();
             if s.settings.light_sensor.enabled {
                 s.request_light_sensor_poll();
             }
@@ -10185,8 +10333,11 @@ fn apply_settings_spinbutton_value(
         | SettingsHit::TimeRuleBrightMinus(_)
         | SettingsHit::TimeRuleBrightPlus(_)
         | SettingsHit::TimeRuleMonitorMinus(_, _)
-        | SettingsHit::TimeRuleMonitorPlus(_, _)
-        | SettingsHit::SunCalcLatMinus
+        | SettingsHit::TimeRuleMonitorPlus(_, _) => {
+            s.sync_scheduler_config();
+            s.settings_layout_cache.invalidate();
+        }
+        SettingsHit::SunCalcLatMinus
         | SettingsHit::SunCalcLatPlus
         | SettingsHit::SunCalcLonMinus
         | SettingsHit::SunCalcLonPlus => {
@@ -13390,5 +13541,70 @@ mod tests {
         assert!(!throttle.should_announce(None, Some(&read_err), t2 + Duration::from_secs(10),));
         // Recovery to a live reading announces immediately even within cooldown.
         assert!(throttle.should_announce(Some(115.0), None, t2 + Duration::from_millis(200),));
+    }
+
+    #[test]
+    fn resolve_action_target_uses_hybrid_individual_lerp_and_preserves_skip_sentinel() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        let m0 = monitors.remove(0);
+        let m1 = monitors.remove(0);
+        let m2 = MonitorInfo {
+            id: "mon-skip".into(),
+            key: "key-skip".into(),
+            ..m0.clone()
+        };
+
+        let mut ev_monitors = std::collections::BTreeMap::new();
+        ev_monitors.insert(m0.key.clone(), 40);
+        ev_monitors.insert(m2.key.clone(), -1);
+        let mut lerp_monitors = std::collections::BTreeMap::new();
+        lerp_monitors.insert(m0.key.clone(), 55);
+
+        let action = ScheduledAction {
+            event: tt_automation::ResolvedEvent {
+                event: tt_automation::AdjustmentEvent {
+                    time: "08:00".into(),
+                    brightness: 80,
+                    monitors: ev_monitors,
+                    use_sun_calc: false,
+                    sun_calc: None,
+                    offset: 0,
+                },
+                minutes: 8 * 60,
+            },
+            lerp: Some(LerpResult::Individual {
+                linked: 70,
+                monitors: lerp_monitors,
+            }),
+            speed: AdjustmentSpeed::Instant,
+            instant: true,
+        };
+
+        // Overridden monitor receives interpolated individual brightness.
+        assert_eq!(
+            AppState::resolve_action_target_for_monitor(&action, &m0),
+            Some(55)
+        );
+        // Non-overridden monitor receives interpolated linked brightness instead of uninterpolated rule brightness.
+        assert_eq!(
+            AppState::resolve_action_target_for_monitor(&action, &m1),
+            Some(70)
+        );
+        // Negative skip sentinel is preserved as None.
+        assert_eq!(
+            AppState::resolve_action_target_for_monitor(&action, &m2),
+            None
+        );
+    }
+
+    #[test]
+    fn light_sensor_error_backoff_doubles_and_caps_at_60s() {
+        assert_eq!(effective_light_sensor_backoff_ms(1_000, 0), 1_000);
+        assert_eq!(effective_light_sensor_backoff_ms(1_000, 1), 2_000);
+        assert_eq!(effective_light_sensor_backoff_ms(1_000, 2), 4_000);
+        assert_eq!(effective_light_sensor_backoff_ms(1_000, 3), 8_000);
+        assert_eq!(effective_light_sensor_backoff_ms(1_000, 6), 60_000);
+        assert_eq!(effective_light_sensor_backoff_ms(1_000, 16), 60_000);
+        assert_eq!(effective_light_sensor_backoff_ms(1_000, 99), 60_000);
     }
 }
