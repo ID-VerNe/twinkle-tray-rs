@@ -14646,6 +14646,7 @@ mod tests {
     #[test]
     fn settings_focus_order_unifies_all_18_steppers_and_preserves_edit_button_ordering() {
         let settings = AppSettings {
+            check_time_at_startup_after_sleep: true,
             idle_detection_enabled: true,
             adjustment_times: vec![tt_core::AdjustmentTimeRule {
                 time: "18:30".into(),
