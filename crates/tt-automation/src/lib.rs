@@ -17,16 +17,17 @@ pub use light_sensor::{
     get_brightness_from_curve, get_brightness_from_lux_bounds, FakeLightSensor, LightSensorBackend,
     LuxCurve, LuxCurvePoint, LuxSmoother, SensorError, SensorKind, WindowsAmbientLightSensor,
 };
+pub use power::{
+    decode_acdc_power_source, decode_external_brightness, is_fullscreen_notification_state,
+    DeviceEvent, DisplayState, IdleDimmingAction, IdleDimmingController, IdleTracker,
+    IdleTransition, LidState, LifecycleActions, LifecycleEvent, LifecycleState, PowerEvent,
+    PowerSource, PowerStatus, SessionEvent, WAKE_RETRY_DELAYS_MS,
+};
 #[cfg(windows)]
 pub use power::{
     decode_device_change, decode_power_broadcast, decode_session_change, query_fullscreen_active,
-    query_idle_duration_ms, query_windows_location, DeviceNotificationGuard, MediaPlaybackMonitor,
-    PowerNotificationGuard, SessionNotificationGuard,
-};
-pub use power::{
-    is_fullscreen_notification_state, DeviceEvent, DisplayState, IdleDimmingAction,
-    IdleDimmingController, IdleTracker, IdleTransition, LidState, LifecycleActions, LifecycleEvent,
-    LifecycleState, PowerEvent, SessionEvent, WAKE_RETRY_DELAYS_MS,
+    query_idle_duration_ms, query_power_status, query_windows_location, DeviceNotificationGuard,
+    MediaPlaybackMonitor, PowerNotificationGuard, SessionNotificationGuard,
 };
 pub use scheduler::{
     arbitrate_automation_target, compute_transition_step, parse_time, AdjustmentEvent,

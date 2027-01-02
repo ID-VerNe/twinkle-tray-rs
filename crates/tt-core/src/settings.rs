@@ -195,6 +195,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ac_brightness_level() -> u8 {
+    80
+}
+
+fn default_battery_brightness_level() -> u8 {
+    40
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -250,6 +258,17 @@ pub struct AppSettings {
     pub enable_volume: bool,
     pub enable_input_switch: bool,
     pub enable_power: bool,
+    pub check_current_values: bool,
+    pub apply_brightness_at_startup: bool,
+    #[serde(default = "default_true")]
+    pub auto_apply_brightness: bool,
+    pub skip_auto_apply_displays: Vec<String>,
+    pub ac_brightness_profile_enabled: bool,
+    #[serde(default = "default_ac_brightness_level")]
+    pub ac_brightness_level: u8,
+    pub battery_brightness_profile_enabled: bool,
+    #[serde(default = "default_battery_brightness_level")]
+    pub battery_brightness_level: u8,
     pub hidden_displays: Vec<String>,
     pub disabled_ddc_displays: Vec<String>,
     pub custom_names: BTreeMap<String, String>,
@@ -322,6 +341,14 @@ impl Default for AppSettings {
             enable_volume: true,
             enable_input_switch: true,
             enable_power: true,
+            check_current_values: false,
+            apply_brightness_at_startup: false,
+            auto_apply_brightness: true,
+            skip_auto_apply_displays: Vec::new(),
+            ac_brightness_profile_enabled: false,
+            ac_brightness_level: default_ac_brightness_level(),
+            battery_brightness_profile_enabled: false,
+            battery_brightness_level: default_battery_brightness_level(),
             hidden_displays: Vec::new(),
             disabled_ddc_displays: Vec::new(),
             custom_names: BTreeMap::new(),

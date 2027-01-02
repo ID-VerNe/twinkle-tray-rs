@@ -8,6 +8,20 @@ fn default_ddc_power_off_value() -> u8 {
     5
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Brightness update channel emitted by `tt-monitor` on `Response::BrightnessUpdated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrightnessChannel {
+    #[default]
+    Hardware,
+    Sdr,
+    Gamma,
+}
+
 /// Stateful worker configuration synchronized from `tt-app` to `tt-monitor` over IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +32,14 @@ pub struct WorkerConfig {
     pub ddc_power_off_value: u8,
     pub hide_closed_lid: bool,
     pub lid_closed: bool,
+    #[serde(default = "default_true")]
+    pub enable_contrast: bool,
+    #[serde(default = "default_true")]
+    pub enable_volume: bool,
+    #[serde(default = "default_true")]
+    pub enable_input_switch: bool,
+    #[serde(default = "default_true")]
+    pub enable_power: bool,
 }
 
 impl Default for WorkerConfig {
@@ -28,6 +50,10 @@ impl Default for WorkerConfig {
             ddc_power_off_value: default_ddc_power_off_value(),
             hide_closed_lid: false,
             lid_closed: false,
+            enable_contrast: true,
+            enable_volume: true,
+            enable_input_switch: true,
+            enable_power: true,
         }
     }
 }
@@ -41,6 +67,10 @@ impl WorkerConfig {
             ddc_power_off_value: settings.ddc_power_off_value,
             hide_closed_lid: settings.hide_closed_lid,
             lid_closed,
+            enable_contrast: settings.enable_contrast,
+            enable_volume: settings.enable_volume,
+            enable_input_switch: settings.enable_input_switch,
+            enable_power: settings.enable_power,
         }
     }
 
@@ -102,6 +132,8 @@ pub enum Response {
         id: String,
         value: u8,
         raw: u32,
+        #[serde(default)]
+        channel: BrightnessChannel,
     },
     FeatureUpdated {
         id: String,

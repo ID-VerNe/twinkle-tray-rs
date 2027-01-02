@@ -10,8 +10,8 @@ use std::thread::{self, JoinHandle};
 
 use backend::{MockBackend, MonitorBackend};
 use tt_core::{
-    decode_json_line, default_logger, encode_json_line, DdcQuarantine, DdcSentinel, Event, Request,
-    Response,
+    decode_json_line, default_logger, encode_json_line, BrightnessChannel, DdcQuarantine,
+    DdcSentinel, Event, Request, Response,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +166,7 @@ fn handle_request(backend: &dyn MonitorBackend, req: Request) -> (Response, bool
                     id,
                     value: val,
                     raw,
+                    channel: BrightnessChannel::Hardware,
                 },
                 false,
             ),
@@ -238,6 +239,7 @@ fn handle_request(backend: &dyn MonitorBackend, req: Request) -> (Response, bool
                         id,
                         value: val,
                         raw: nits,
+                        channel: BrightnessChannel::Sdr,
                     },
                     false,
                 ),
@@ -251,6 +253,7 @@ fn handle_request(backend: &dyn MonitorBackend, req: Request) -> (Response, bool
                         id,
                         value: val,
                         raw,
+                        channel: BrightnessChannel::Gamma,
                     },
                     false,
                 ),
@@ -727,6 +730,7 @@ mod tests {
                 id: first_id.clone(),
                 value: 100,
                 raw: 100,
+                channel: BrightnessChannel::Hardware,
             }
         );
 
@@ -823,6 +827,7 @@ mod tests {
             Response::BrightnessUpdated {
                 value: 50,
                 raw: 280,
+                channel: BrightnessChannel::Sdr,
                 ..
             }
         ));
@@ -839,6 +844,7 @@ mod tests {
             Response::BrightnessUpdated {
                 value: 20,
                 raw: 20,
+                channel: BrightnessChannel::Gamma,
                 ..
             }
         ));
@@ -1352,6 +1358,7 @@ mod tests {
             ddc_power_off_value: 4,
             hide_closed_lid: true,
             lid_closed: true,
+            ..Default::default()
         };
         backend.apply_config(cfg);
 
@@ -1377,6 +1384,7 @@ mod tests {
             ddc_power_off_value: 4,
             hide_closed_lid: false,
             lid_closed: false,
+            ..Default::default()
         });
         let reenabled = backend.enumerate(false);
         assert_eq!(reenabled.len(), 2);

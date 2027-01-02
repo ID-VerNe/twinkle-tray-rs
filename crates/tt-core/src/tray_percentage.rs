@@ -1,11 +1,12 @@
 //! Tray icon tooltip percentage calculation matching Twinkle Tray's `tests/tray-percentage.test.cjs`.
 
+use crate::brightness::{effective_level, is_controllable_brightness_monitor};
 use crate::monitor::MonitorInfo;
 use crate::settings::AppSettings;
 
 /// Computes whether a monitor is currently visible and controllable for tray percentage averaging.
 pub fn is_visible_brightness_monitor(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
-    if monitor.disabled {
+    if !is_controllable_brightness_monitor(monitor, settings) {
         return false;
     }
     if settings
@@ -26,11 +27,7 @@ pub fn average_tray_brightness(monitors: &[MonitorInfo], settings: &AppSettings)
         if !is_visible_brightness_monitor(m, settings) {
             continue;
         }
-        let level = if uses_gamma_slider(m, settings) {
-            m.gamma_brightness.unwrap_or(m.brightness)
-        } else {
-            m.brightness
-        };
+        let level = effective_level(m, settings);
         sum += level.min(100) as u32;
         count += 1;
     }

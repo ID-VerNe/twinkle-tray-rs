@@ -98,7 +98,7 @@ fn is_hidden(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
         .any(|h| h == &monitor.id || h == &monitor.key)
 }
 
-fn uses_sdr_slider(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
+pub fn uses_sdr_slider(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
     monitor.is_hdr
         && settings
             .sdr_as_main_slider
@@ -106,21 +106,43 @@ fn uses_sdr_slider(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
             .any(|k| k == &monitor.id || k == &monitor.key)
 }
 
+/// Returns `true` when `monitor` is configured to use software gamma as its main slider
+/// and HDR is not currently active.
+pub fn uses_gamma_main_slider(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
+    !monitor.is_hdr
+        && settings
+            .gamma_as_main_slider
+            .iter()
+            .any(|k| k == &monitor.id || k == &monitor.key)
+}
+
+/// Returns `true` when `monitor` can be controlled via hardware brightness, active HDR SDR
+/// main slider, or active non-HDR Gamma main slider (even if hardware DDC is disabled).
+pub fn is_controllable_brightness_monitor(monitor: &MonitorInfo, settings: &AppSettings) -> bool {
+    !monitor.disabled
+        || uses_sdr_slider(monitor, settings)
+        || uses_gamma_main_slider(monitor, settings)
+}
+
 /// Returns the effective brightness level (`0..=100`) for a monitor, accounting
-/// for HDR monitors configured with `sdr_as_main_slider`.
+/// for HDR monitors configured with `sdr_as_main_slider` and non-HDR monitors
+/// configured with `gamma_as_main_slider`.
 pub fn effective_level(monitor: &MonitorInfo, settings: &AppSettings) -> u8 {
     if uses_sdr_slider(monitor, settings) {
         monitor
             .sdr_white_level_nits
             .map(sdr_nits_to_percent)
             .unwrap_or(monitor.brightness)
+    } else if uses_gamma_main_slider(monitor, settings) {
+        monitor.gamma_brightness.unwrap_or(monitor.brightness)
     } else {
         monitor.brightness
     }
 }
 
-/// Computes brightness updates honoring hidden displays, HDR SDR-slider opt-ins,
-/// linked-level invariants, and an optional anchor monitor ID.
+/// Computes brightness updates honoring hidden displays, HDR SDR-slider and Gamma
+/// main-slider opt-ins (including DDC-disabled displays), linked-level invariants,
+/// and an optional anchor monitor ID.
 ///
 /// When `linked == true`, the reference level is taken from the visible monitor
 /// matching `anchor_id` (falling back to `visible[0]` when `anchor_id` is `None`
@@ -134,7 +156,7 @@ pub fn apply_linked_delta_with_anchor(
 ) -> Vec<(String, u8)> {
     let visible: Vec<&MonitorInfo> = monitors
         .iter()
-        .filter(|m| !m.disabled && !is_hidden(m, settings))
+        .filter(|m| is_controllable_brightness_monitor(m, settings) && !is_hidden(m, settings))
         .collect();
     if visible.is_empty() {
         return Vec::new();
@@ -389,4 +411,98 @@ pub fn split_extended_minimum(ui_percent: u8, breakpoint: u8) -> (u8, u8) {
             .clamp(min_g, 100.0) as u8;
         (0, gamma)
     }
+}
+
+/// Inverse of [`split_extended_minimum`]: reconstructs the pre-split brightness percentage
+/// (`0..=100`) from hardware brightness percentage and software gamma percentage.
+pub fn merge_extended_minimum(hw_percent: u8, gamma_percent: u8, breakpoint: u8) -> u8 {
+    let bp = breakpoint.clamp(1, EXTENDED_MINIMUM_BREAKPOINT_MAX) as f64;
+    if gamma_percent < 100 {
+        let min_g = SOFTWARE_BRIGHTNESS_MIN as f64;
+        let g = gamma_percent.clamp(SOFTWARE_BRIGHTNESS_MIN, 100) as f64;
+        (((g - min_g) / (100.0 - min_g)) * bp)
+            .round()
+            .clamp(0.0, bp) as u8
+    } else {
+        let hw = hw_percent.min(100) as f64;
+        (bp + (hw / 100.0) * (100.0 - bp)).round().clamp(bp, 100.0) as u8
+    }
+}
+
+/// Resolves the active extended-minimum breakpoint (`1..=90`) for `monitor`,
+/// returning `None` if extended minimum brightness is not enabled for `monitor`.
+pub fn resolve_extended_minimum_breakpoint(
+    settings: &AppSettings,
+    monitor: &MonitorInfo,
+) -> Option<u8> {
+    let enabled = settings
+        .extend_minimum_displays
+        .iter()
+        .any(|k| k == &monitor.key || k == &monitor.id);
+    if !enabled {
+        return None;
+    }
+    let bp = settings
+        .extend_minimum_breakpoints
+        .get(&monitor.key)
+        .or_else(|| settings.extend_minimum_breakpoints.get(&monitor.id))
+        .copied()
+        .unwrap_or(EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
+    Some(bp.clamp(1, EXTENDED_MINIMUM_BREAKPOINT_MAX))
+}
+
+/// Forward brightness codec: maps a UI slider percentage (`0..=100`) to
+/// `(hardware_percent, optional_gamma_percent)` by applying:
+/// 1. forward calibration curve (`get_calibrated_value(..., false)`),
+/// 2. extended-minimum split (if enabled),
+/// 3. hardware range remap (`remap_to_hardware`).
+pub fn ui_to_hardware_targets(
+    settings: &AppSettings,
+    monitor: &MonitorInfo,
+    ui_percent: u8,
+) -> (u8, Option<u8>) {
+    let clamped = ui_percent.min(100);
+    let calibrated = if let Some(pts) = resolve_calibration_points(settings, monitor) {
+        get_calibrated_value(clamped as f64, pts, false)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    } else {
+        clamped
+    };
+    let (min, max) = resolve_remap(settings, monitor);
+    if let Some(bp) = resolve_extended_minimum_breakpoint(settings, monitor) {
+        let (hw_pct, gamma_pct) = split_extended_minimum(calibrated, bp);
+        (remap_to_hardware(hw_pct, min, max), Some(gamma_pct))
+    } else {
+        (remap_to_hardware(calibrated, min, max), None)
+    }
+}
+
+/// Inverse brightness codec: maps hardware brightness percentage (and optional active
+/// gamma percentage) back to a UI slider percentage (`0..=100`) in exact reverse order
+/// of [`ui_to_hardware_targets`]:
+/// 1. inverse hardware range remap (`remap_from_hardware`),
+/// 2. inverse extended-minimum merge (`merge_extended_minimum`, if enabled),
+/// 3. inverse calibration curve (`get_calibrated_value(..., true)`).
+pub fn hardware_to_ui_brightness(
+    settings: &AppSettings,
+    monitor: &MonitorInfo,
+    hw_percent: u8,
+    gamma_percent: Option<u8>,
+) -> u8 {
+    let (min, max) = resolve_remap(settings, monitor);
+    let mut ui = if (min, max) != (0, 100) {
+        remap_from_hardware(hw_percent, min, max)
+    } else {
+        hw_percent.min(100)
+    };
+    if let Some(bp) = resolve_extended_minimum_breakpoint(settings, monitor) {
+        ui = merge_extended_minimum(ui, gamma_percent.unwrap_or(100), bp);
+    }
+    if let Some(pts) = resolve_calibration_points(settings, monitor) {
+        ui = get_calibrated_value(ui as f64, pts, true)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+    }
+    ui
 }

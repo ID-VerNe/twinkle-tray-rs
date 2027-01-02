@@ -484,6 +484,8 @@ impl WindowsBackend {
         let mut probe_results: Vec<(usize, DdcProbeOutcome)> =
             Vec::with_capacity(seq_probes.len() + par_probes.len());
 
+        let feature_filter = SecondaryFeatureFilter::from_config(&config);
+
         // Run isolated sequential candidate probes one at a time.
         for job in seq_probes {
             let hmon = HMONITOR(job.hmonitor_raw as *mut c_void);
@@ -492,6 +494,7 @@ impl WindowsBackend {
                 &job.monitor_id,
                 hmon,
                 mode,
+                feature_filter,
                 job.vcp_override,
                 job.cached_brightness,
                 job.cached_static.as_ref(),
@@ -509,6 +512,7 @@ impl WindowsBackend {
                     &job.monitor_id,
                     hmon,
                     mode,
+                    feature_filter,
                     job.vcp_override,
                     job.cached_brightness,
                     job.cached_static.as_ref(),
@@ -529,6 +533,7 @@ impl WindowsBackend {
                                 &job.monitor_id,
                                 hmon,
                                 mode,
+                                feature_filter,
                                 job.vcp_override,
                                 job.cached_brightness,
                                 job.cached_static.as_ref(),
@@ -1307,14 +1312,40 @@ fn probe_brightness_transport(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SecondaryFeatureFilter {
+    contrast: bool,
+    volume: bool,
+    input: bool,
+    power: bool,
+}
+
+impl SecondaryFeatureFilter {
+    const ALL: Self = Self {
+        contrast: true,
+        volume: true,
+        input: true,
+        power: true,
+    };
+
+    fn from_config(cfg: &WorkerConfig) -> Self {
+        Self {
+            contrast: cfg.enable_contrast,
+            volume: cfg.enable_volume,
+            input: cfg.enable_input_switch,
+            power: cfg.enable_power,
+        }
+    }
+}
+
 enum SecondaryProbeTarget<'a> {
-    Cached,
+    Cached(SecondaryFeatureFilter),
     Discover(&'a ParsedCapabilities),
 }
 
 /// Probes all five secondary VCP controls (`0x12` contrast, `0x62` volume, `0x8D` mute,
 /// `0xD6` power mode, `0x60` input source) in exact order for both cached live refreshes
-/// and uncached capability discovery.
+/// (filtered by enabled `WorkerConfig` secondary features) and uncached capability discovery.
 fn probe_secondary_vcp_controls(
     target: SecondaryProbeTarget<'_>,
     static_caps: &mut StaticCapabilities,
@@ -1322,14 +1353,18 @@ fn probe_secondary_vcp_controls(
     mut read_contrast: impl FnMut() -> Option<(u32, u32, u32)>,
     mut read_vcp_fn: impl FnMut(u8) -> Option<(u32, u32)>,
 ) {
-    let should_probe = |cached_flag: bool, code: u8| match target {
-        SecondaryProbeTarget::Cached => cached_flag,
+    let should_probe = |cached_flag: bool, feature_enabled: bool, code: u8| match target {
+        SecondaryProbeTarget::Cached(_) => cached_flag && feature_enabled,
         SecondaryProbeTarget::Discover(parsed) => !parsed.should_gate() || parsed.supports(code),
+    };
+    let filter = match target {
+        SecondaryProbeTarget::Cached(f) => f,
+        SecondaryProbeTarget::Discover(_) => SecondaryFeatureFilter::ALL,
     };
     let is_discover = matches!(target, SecondaryProbeTarget::Discover(_));
 
     // Contrast (0x12)
-    if should_probe(static_caps.supports_contrast, VCP_CONTRAST)
+    if should_probe(static_caps.supports_contrast, filter.contrast, VCP_CONTRAST)
         && let Some((min_c, cur_c, max_c)) = read_contrast()
     {
         if is_discover {
@@ -1342,7 +1377,7 @@ fn probe_secondary_vcp_controls(
     }
 
     // Volume (0x62)
-    if should_probe(static_caps.supports_volume, VCP_VOLUME)
+    if should_probe(static_caps.supports_volume, filter.volume, VCP_VOLUME)
         && let Some((cur, mx)) = read_vcp_fn(VCP_VOLUME)
     {
         let eff_max = get_volume_maximum(cur, mx, None);
@@ -1357,7 +1392,7 @@ fn probe_secondary_vcp_controls(
     }
 
     // Mute (0x8D)
-    if should_probe(static_caps.supports_mute, VCP_MUTE)
+    if should_probe(static_caps.supports_mute, filter.volume, VCP_MUTE)
         && let Some((cur, mx)) = read_vcp_fn(VCP_MUTE)
     {
         if is_discover {
@@ -1368,7 +1403,7 @@ fn probe_secondary_vcp_controls(
     }
 
     // Power mode (0xD6)
-    if should_probe(static_caps.supports_power, VCP_POWER_MODE)
+    if should_probe(static_caps.supports_power, filter.power, VCP_POWER_MODE)
         && let Some((cur, mx)) = read_vcp_fn(VCP_POWER_MODE)
     {
         if is_discover {
@@ -1380,7 +1415,7 @@ fn probe_secondary_vcp_controls(
 
     // Input source (0x60) — prefer capabilities string inputs, falling back to direct
     // VCP 0x60 probe with common MCCS input codes when capability replies omit `60(...)`.
-    if should_probe(static_caps.supports_input, VCP_INPUT_SOURCE) {
+    if should_probe(static_caps.supports_input, filter.input, VCP_INPUT_SOURCE) {
         let has_parsed_inputs = match target {
             SecondaryProbeTarget::Discover(parsed) if !parsed.input_sources.is_empty() => {
                 static_caps.inputs = parsed.input_sources.clone();
@@ -1408,6 +1443,7 @@ fn probe_ddc_monitor(
     monitor_id: &str,
     hmonitor: HMONITOR,
     mode: ProbeMode,
+    feature_filter: SecondaryFeatureFilter,
     vcp_override: Option<u8>,
     cached_brightness: Option<BrightnessProbeState>,
     cached_static: Option<&StaticCapabilities>,
@@ -1486,7 +1522,7 @@ fn probe_ddc_monitor(
                     live.features.insert(k, v);
                 }
                 probe_secondary_vcp_controls(
-                    SecondaryProbeTarget::Cached,
+                    SecondaryProbeTarget::Cached(feature_filter),
                     &mut static_caps,
                     &mut live,
                     || read_contrast_bounds_checked(handle).ok(),
@@ -2121,7 +2157,7 @@ mod tests {
 
         let order = std::cell::RefCell::new(Vec::new());
         probe_secondary_vcp_controls(
-            SecondaryProbeTarget::Cached,
+            SecondaryProbeTarget::Cached(SecondaryFeatureFilter::ALL),
             &mut caps,
             &mut live,
             || {
@@ -2221,5 +2257,56 @@ mod tests {
         assert!(caps2.supports_input);
         assert!(!caps2.inputs.is_empty());
         assert_eq!(live2.current_input, Some(0x1B));
+    }
+
+    #[test]
+    fn probe_secondary_vcp_controls_cached_refresh_respects_enabled_feature_filter() {
+        let mut caps = StaticCapabilities {
+            supports_contrast: true,
+            contrast_min: 0,
+            contrast_max: 100,
+            supports_volume: true,
+            volume_max: 100,
+            supports_mute: true,
+            supports_power: true,
+            supports_input: true,
+            inputs: vec![InputSource::new(0x0F, "DisplayPort-1")],
+            discovery_complete: true,
+        };
+        let mut live = LiveControlState {
+            contrast: 40,
+            volume: 30,
+            muted: false,
+            power_on: true,
+            current_input: Some(0x0F),
+            features: BTreeMap::new(),
+        };
+        let filter = SecondaryFeatureFilter {
+            contrast: true,
+            volume: false,
+            input: true,
+            power: false,
+        };
+        let probed = std::cell::RefCell::new(Vec::new());
+        probe_secondary_vcp_controls(
+            SecondaryProbeTarget::Cached(filter),
+            &mut caps,
+            &mut live,
+            || {
+                probed.borrow_mut().push(VCP_CONTRAST);
+                Some((0, 75, 100))
+            },
+            |code| {
+                probed.borrow_mut().push(code);
+                match code {
+                    VCP_INPUT_SOURCE => Some((0x11, 0xFF)),
+                    _ => Some((99, 100)),
+                }
+            },
+        );
+        assert_eq!(probed.into_inner(), vec![VCP_CONTRAST, VCP_INPUT_SOURCE]);
+        assert_eq!(live.contrast, 75);
+        assert_eq!(live.volume, 30); // untouched because volume disabled
+        assert_eq!(live.current_input, Some(0x11));
     }
 }
