@@ -195,8 +195,9 @@ impl FlowRow {
 
     /// Places a contiguous group of items (e.g. label + minus + value + plus) on one line,
     /// wrapping the whole group to the next line if it would exceed `self.right`.
-    pub fn place_group(&mut self, widths: &[f32], inner_gap: f32, h: f32) -> Vec<D2D_RECT_F> {
-        let item_h = h.max(MIN_TARGET_SIZE_DIP);
+    pub fn place_group(&mut self, widths: &[f32], spec: FlowGroupSpec) -> Vec<D2D_RECT_F> {
+        let item_h = spec.height.max(MIN_TARGET_SIZE_DIP);
+        let inner_gap = spec.inner_gap.max(0.0);
         let total_w: f32 =
             widths.iter().sum::<f32>() + inner_gap * widths.len().saturating_sub(1) as f32;
         if self.x > self.left && self.x + total_w > self.right + 0.5 {
@@ -227,6 +228,84 @@ impl FlowRow {
     pub fn bottom(&self) -> f32 {
         self.y + self.row_h
     }
+}
+
+/// Typed sizing specification for [`FlowRow::place_group`] so horizontal gap and
+/// control height cannot be accidentally swapped at call sites.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlowGroupSpec {
+    pub inner_gap: f32,
+    pub height: f32,
+}
+
+/// Computes a text-scale-aware interactive control height in DIPs that preserves
+/// the exact `MIN_TARGET_SIZE_DIP` (24 DIP) baseline at 100% text scale while
+/// growing proportionally with Windows `TextScaleFactor` so button text never clips.
+pub fn scaled_control_height(text_scale: f32) -> f32 {
+    let ts = text_scale.clamp(1.0, 2.25);
+    if (ts - 1.0).abs() < 0.001 {
+        MIN_TARGET_SIZE_DIP
+    } else {
+        (12.0 * ts * 1.35 + 8.0).ceil().max(MIN_TARGET_SIZE_DIP)
+    }
+}
+
+#[inline]
+fn union_rects_pair(a: D2D_RECT_F, b: D2D_RECT_F) -> D2D_RECT_F {
+    rect(
+        a.left.min(b.left),
+        a.top.min(b.top),
+        a.right.max(b.right),
+        a.bottom.max(b.bottom),
+    )
+}
+
+#[inline]
+fn union_rects_triple(a: D2D_RECT_F, b: D2D_RECT_F, c: D2D_RECT_F) -> D2D_RECT_F {
+    union_rects_pair(union_rects_pair(a, b), c)
+}
+
+/// Formats a localized error string for any [`SensorError`] variant.
+/// Shared between Direct2D painting and AccessKit UIA tree construction.
+pub fn format_sensor_error<'a>(err: &SensorError, s: &'a PanelStrings) -> &'a str {
+    match err {
+        SensorError::Unavailable => s.sensor_err_unavailable.as_ref(),
+        SensorError::PermissionDenied => s.sensor_err_permission_denied.as_ref(),
+        SensorError::Disconnected => s.sensor_err_disconnected.as_ref(),
+        SensorError::InvalidReading(_) => s.sensor_err_invalid_reading.as_ref(),
+        SensorError::ReadFailed(_) => s.sensor_err_read_failed.as_ref(),
+    }
+}
+
+/// Formats the Light Sensor reading line (`"Current reading: ..."`).
+/// Shared between Direct2D painting and AccessKit UIA tree construction.
+pub fn format_sensor_reading_line(
+    current_lux: Option<f64>,
+    current_sensor_error: Option<&SensorError>,
+    s: &PanelStrings,
+) -> String {
+    let lux_str = if let Some(l) = current_lux {
+        format!("{l:.1} lux")
+    } else if let Some(err) = current_sensor_error {
+        format_sensor_error(err, s).to_string()
+    } else {
+        s.unavailable_label.to_string()
+    };
+    format!("{}: {lux_str}", s.current_reading_label)
+}
+
+/// Formats the Light Sensor polling and mapping range summary caption.
+/// Shared between Direct2D painting and AccessKit UIA tree construction.
+pub fn format_sensor_polling_summary(cfg: &tt_core::LightSensorConfig, s: &PanelStrings) -> String {
+    format!(
+        "{}: {} ms   ·   {:.0}–{:.0} lux   ·   {}–{}%",
+        s.sensor_poll_label,
+        cfg.polling_ms,
+        cfg.min_lux,
+        cfg.max_lux,
+        cfg.min_brightness,
+        cfg.max_brightness
+    )
 }
 
 /// Shared overlay window dimensions `(width_dip, height_dip)` for live windows and PNG previews.
@@ -1462,35 +1541,43 @@ impl PanelLayout {
             let empty_base = banner_rect
                 .map(|b| b.bottom + 10.0)
                 .unwrap_or(PANEL_PAD_TOP);
-            let row_scale = 1.0 + (ts - 1.0) * 0.4;
-            let btn_h = (30.0 * (1.0 + (ts - 1.0) * 0.25))
-                .round()
-                .max(MIN_TARGET_SIZE_DIP);
+            let content_w = (content_right - content_left).max(80.0);
+            let btn_h = if ts <= 1.001 {
+                30.0
+            } else {
+                scaled_control_height(ts).max(30.0)
+            };
+            let link_h = if ts <= 1.001 {
+                26.0
+            } else {
+                scaled_control_height(ts).max(26.0)
+            };
+            let msg_h = (44.0 * ts).round();
+            let retry_solo_w = (104.0 * ts).round().min(content_w);
             match reason {
                 EmptyDisplayReason::NoDisplays => {
-                    let msg_bottom = empty_base + (74.0 * row_scale).round();
+                    let msg_bottom = empty_base + 30.0 + msg_h;
                     let btn_top = msg_bottom + 8.0;
                     empty_retry_rect = Some(rect(
-                        width * 0.5 - 52.0,
+                        (width - retry_solo_w) * 0.5,
                         btn_top,
-                        width * 0.5 + 52.0,
+                        (width + retry_solo_w) * 0.5,
                         btn_top + btn_h,
                     ));
                     y = btn_top + btn_h + 10.0;
                 }
                 EmptyDisplayReason::NoCompatibleDisplays => {
-                    let hint_bottom = empty_base + (122.0 * row_scale).round();
+                    let hint_top = empty_base + 30.0 + msg_h;
+                    let hint_h = (44.0 * ts).round();
+                    let hint_bottom = hint_top + hint_h + 4.0;
                     let btn_top = hint_bottom + 8.0;
                     empty_retry_rect = Some(rect(
-                        width * 0.5 - 52.0,
+                        (width - retry_solo_w) * 0.5,
                         btn_top,
-                        width * 0.5 + 52.0,
+                        (width + retry_solo_w) * 0.5,
                         btn_top + btn_h,
                     ));
                     let link_top = btn_top + btn_h + 6.0;
-                    let link_h = (26.0 * (1.0 + (ts - 1.0) * 0.25))
-                        .round()
-                        .max(MIN_TARGET_SIZE_DIP);
                     empty_troubleshoot_rect = Some(rect(
                         content_left,
                         link_top,
@@ -1500,26 +1587,45 @@ impl PanelLayout {
                     y = link_top + link_h + 6.0;
                 }
                 EmptyDisplayReason::AllDisplaysHidden => {
-                    let msg_bottom = empty_base + (70.0 * row_scale).round();
+                    let msg_bottom = empty_base + 26.0 + msg_h;
                     let btn_top = msg_bottom + 8.0;
-                    let settings_w = (128.0 * (1.0 + (ts - 1.0) * 0.2)).round();
-                    let retry_w = (82.0 * (1.0 + (ts - 1.0) * 0.2)).round();
+                    let settings_w = (128.0 * ts).round().min(content_w);
+                    let retry_w = (82.0 * ts).round().min(content_w);
                     let gap = 8.0;
                     let total_w = settings_w + gap + retry_w;
-                    let start_x = ((width - total_w) * 0.5).max(content_left);
-                    empty_settings_rect = Some(rect(
-                        start_x,
-                        btn_top,
-                        start_x + settings_w,
-                        btn_top + btn_h,
-                    ));
-                    empty_retry_rect = Some(rect(
-                        start_x + settings_w + gap,
-                        btn_top,
-                        start_x + settings_w + gap + retry_w,
-                        btn_top + btn_h,
-                    ));
-                    y = btn_top + btn_h + 10.0;
+                    if total_w <= content_w {
+                        let start_x = ((width - total_w) * 0.5).max(content_left);
+                        empty_settings_rect = Some(rect(
+                            start_x,
+                            btn_top,
+                            start_x + settings_w,
+                            btn_top + btn_h,
+                        ));
+                        empty_retry_rect = Some(rect(
+                            start_x + settings_w + gap,
+                            btn_top,
+                            start_x + settings_w + gap + retry_w,
+                            btn_top + btn_h,
+                        ));
+                        y = btn_top + btn_h + 10.0;
+                    } else {
+                        let s_left = ((width - settings_w) * 0.5).max(content_left);
+                        empty_settings_rect = Some(rect(
+                            s_left,
+                            btn_top,
+                            (s_left + settings_w).min(content_right),
+                            btn_top + btn_h,
+                        ));
+                        let r_top = btn_top + btn_h + 6.0;
+                        let r_left = ((width - retry_w) * 0.5).max(content_left);
+                        empty_retry_rect = Some(rect(
+                            r_left,
+                            r_top,
+                            (r_left + retry_w).min(content_right),
+                            r_top + btn_h,
+                        ));
+                        y = r_top + btn_h + 10.0;
+                    }
                 }
             }
         } else {
@@ -1540,7 +1646,22 @@ impl PanelLayout {
                 let has_any_feature = has_contrast || has_volume || has_inputs || has_sdr;
                 let expanded = has_any_feature && expanded_features.contains(&m.id);
 
-                let header_cy = y + if compact { 11.0 } else { 14.0 };
+                let badge_text = monitor_badge_text(m, settings);
+                let base_badge_w = match badge_text {
+                    "DDC/CI" => 46.0,
+                    "GAMMA" => 48.0,
+                    _ => 34.0,
+                };
+                let badge_w = (base_badge_w * ts).round();
+                let badge_half_h = (8.0 * ts).round();
+                let name_half_h = (12.0 * ts).round();
+                let header_half_h = name_half_h.max(badge_half_h).max(12.0);
+                let base_header_offset = if compact { 11.0 } else { 14.0 };
+                let header_cy = if ts <= 1.001 {
+                    y + base_header_offset
+                } else {
+                    y + base_header_offset.max(header_half_h)
+                };
                 let icon_center = D2D_POINT_2F {
                     x: content_left + 11.0,
                     y: header_cy,
@@ -1573,15 +1694,6 @@ impl PanelLayout {
                     None
                 };
 
-                let badge_text = monitor_badge_text(m, settings);
-                let base_badge_w = match badge_text {
-                    "DDC/CI" => 46.0,
-                    "GAMMA" => 48.0,
-                    _ => 34.0,
-                };
-                let badge_w = (base_badge_w * ts).round();
-                let badge_half_h = (8.0 * ts).round();
-                let name_half_h = (12.0 * ts).round();
                 let badge_rect = rect(
                     (right_cursor - badge_w).max(content_left + 80.0),
                     header_cy - badge_half_h,
@@ -1595,7 +1707,15 @@ impl PanelLayout {
                     header_cy + name_half_h,
                 );
 
-                let slider_cy = y + (if compact { 38.0 } else { 46.0 }) * (1.0 + (ts - 1.0) * 0.45);
+                let val_half_h = (16.0 * ts).round();
+                let header_bottom = header_cy + header_half_h;
+                let base_slider_cy =
+                    y + (if compact { 38.0 } else { 46.0 }) * (1.0 + (ts - 1.0) * 0.45);
+                let slider_cy = if ts <= 1.001 {
+                    base_slider_cy
+                } else {
+                    base_slider_cy.max(header_bottom + val_half_h.max(14.0) + 4.0)
+                };
                 let val_w = if !show_percentage {
                     0.0
                 } else if compact {
@@ -1621,14 +1741,15 @@ impl PanelLayout {
                 };
                 let value_rect = rect(
                     content_right - val_w + 2.0,
-                    slider_cy - (16.0 * ts).round(),
+                    slider_cy - val_half_h,
                     content_right + 4.0,
-                    slider_cy + (16.0 * ts).round(),
+                    slider_cy + val_half_h,
                 );
 
                 let scaled_base_row_h = (base_row_h * (1.0 + (ts - 1.0) * 0.55))
                     .round()
-                    .max((value_rect.bottom - y) + 4.0);
+                    .max((value_rect.bottom - y) + 4.0)
+                    .max((brightness_slider.hit.bottom - y) + 4.0);
                 let scaled_feat_row_h = (MONITOR_FEATURE_ROW_HEIGHT * ts)
                     .round()
                     .max(MIN_TARGET_SIZE_DIP + 6.0);
@@ -1736,9 +1857,16 @@ impl PanelLayout {
                     if has_inputs {
                         fy += INPUT_SECTION_PAD_Y;
                         let pill_h = (INPUT_PILL_HEIGHT * ts).round().max(MIN_TARGET_SIZE_DIP);
-                        let pill_left_start = content_left + 32.0;
-                        inputs_label_rect =
-                            Some(rect(content_left, fy, pill_left_start - 2.0, fy + pill_h));
+                        let inputs_lbl_w = (30.0 * ts)
+                            .round()
+                            .min((content_right - content_left) * 0.35);
+                        let pill_left_start = content_left + inputs_lbl_w + 2.0;
+                        inputs_label_rect = Some(rect(
+                            content_left,
+                            fy,
+                            content_left + inputs_lbl_w,
+                            fy + pill_h,
+                        ));
                         let mut flow = FlowRow::new(
                             pill_left_start,
                             content_right,
@@ -2215,12 +2343,21 @@ pub fn clamp_settings_focus(
     if current == SettingsHit::None {
         return SettingsHit::None;
     }
+    let current = crate::a11y_tree::canonical_settings_focus_hit(current);
     let order = layout.focus_order(settings);
     if order.iter().any(|(h, _)| *h == current) {
         return current;
     }
     // Try nearest valid neighbor for indexed controls before falling back to active tab.
     match current {
+        SettingsHit::LanguageOption(_) => {
+            if order
+                .iter()
+                .any(|(h, _)| *h == SettingsHit::LanguageSelector)
+            {
+                return SettingsHit::LanguageSelector;
+            }
+        }
         SettingsHit::ResetSettings => {
             if order
                 .iter()
@@ -2475,15 +2612,23 @@ pub struct SettingsLayout {
     pub text_scale: f32,
     pub active_tab: SettingsTab,
     pub sidebar_rect: D2D_RECT_F,
+    pub brand_icon_center: D2D_POINT_2F,
+    pub brand_text_rect: D2D_RECT_F,
     pub sidebar_viewport: D2D_RECT_F,
     pub sidebar_scroll_y: f32,
     pub sidebar_max_scroll: f32,
     pub tab_rects: [D2D_RECT_F; 7],
     pub content_left: f32,
     pub content_right: f32,
+    pub section_title_rect: D2D_RECT_F,
+    pub section_divider_y: f32,
     pub viewport: D2D_RECT_F,
     pub scroll_y: f32,
     pub max_scroll: f32,
+    pub features_card_h: f32,
+    pub sensor_card_h: f32,
+    pub updates_card_h: f32,
+    pub memory_card_h: f32,
     // General
     pub warning_banner_rect: Option<D2D_RECT_F>,
     pub warning_dismiss_btn: Option<D2D_RECT_F>,
@@ -2815,13 +2960,31 @@ impl SettingsLayout {
     ) -> Self {
         let ts = text_scale.clamp(1.0, 2.25);
         let row_scale = 1.0 + (ts - 1.0) * 0.45;
+        let ctrl_h = scaled_control_height(ts);
         let sb_w = (SETTINGS_SIDEBAR_WIDTH_DIP * (1.0 + (ts - 1.0) * 0.25))
             .min(240.0)
             .min((width * 0.34).max(140.0));
         let mut sidebar_rect = rect(0.0, 0.0, sb_w, height);
-        let mut sidebar_viewport = rect(0.0, 56.0, sb_w, (height - 8.0).max(80.0));
+        let (brand_top, brand_h, sb_vp_top) = if ts <= 1.001 {
+            (18.0, 26.0, 56.0)
+        } else {
+            let bh = (26.0 * ts).ceil();
+            let bt = 14.0;
+            (bt, bh, (bt + bh + 12.0).max(56.0))
+        };
+        let mut brand_icon_center = D2D_POINT_2F {
+            x: sidebar_rect.left + 26.0,
+            y: brand_top + brand_h * 0.5,
+        };
+        let mut brand_text_rect = rect(
+            sidebar_rect.left + 40.0,
+            brand_top,
+            sidebar_rect.right - 12.0,
+            brand_top + brand_h,
+        );
+        let mut sidebar_viewport = rect(0.0, sb_vp_top, sb_w, (height - 8.0).max(sb_vp_top + 24.0));
         let sb_vp_h = (sidebar_viewport.bottom - sidebar_viewport.top).max(1.0);
-        let tab_h = (32.0 * row_scale).round().max(MIN_TARGET_SIZE_DIP);
+        let tab_h = (32.0 * row_scale).round().max(ctrl_h);
         let tab_step = (38.0 * row_scale).round().max(tab_h + 4.0);
         let total_tabs_h = 6.0 + 6.0 * tab_step + tab_h + 6.0;
         let sidebar_max_scroll = (total_tabs_h - sb_vp_h).max(0.0);
@@ -2835,15 +2998,33 @@ impl SettingsLayout {
         let mut content_left = sb_w + 26.0;
         let mut content_right = (width - 26.0).max(content_left + 120.0);
         let content_w = (content_right - content_left).max(120.0);
+        let (sec_title_top, sec_title_h, section_divider_y, vp_top) = if ts <= 1.001 {
+            (20.0, 32.0, 58.0, 62.0)
+        } else {
+            let th = (32.0 * ts).ceil();
+            let tt = 14.0;
+            let div_y = tt + th + 6.0;
+            (tt, th, div_y, div_y + 4.0)
+        };
+        let mut section_title_rect = rect(
+            content_left,
+            sec_title_top,
+            content_right,
+            sec_title_top + sec_title_h,
+        );
         let toggle_w = TOGGLE_WIDTH_DIP;
         let toggle_h = TOGGLE_HEIGHT_DIP;
         let toggle_left = content_right - toggle_w;
-        let seg_h = (MIN_TARGET_SIZE_DIP * row_scale)
-            .round()
-            .max(MIN_TARGET_SIZE_DIP);
-        let footer_btn_h = (30.0 * (1.0 + (ts - 1.0) * 0.2))
-            .round()
-            .max(MIN_TARGET_SIZE_DIP);
+        let seg_h = if ts <= 1.001 {
+            MIN_TARGET_SIZE_DIP
+        } else {
+            (MIN_TARGET_SIZE_DIP * row_scale).round().max(ctrl_h)
+        };
+        let footer_btn_h = if ts <= 1.001 {
+            30.0
+        } else {
+            (30.0 * (1.0 + (ts - 1.0) * 0.2)).round().max(ctrl_h)
+        };
 
         // Compute pinned footer layouts first (anchored to bottom of window) so viewport.bottom
         // never overlaps wrapped footer rows at narrow widths or high text scaling.
@@ -2922,10 +3103,12 @@ impl SettingsLayout {
                     step_val_w,
                     MIN_TARGET_SIZE_DIP,
                 ],
-                MIN_TARGET_SIZE_DIP,
-                4.0,
+                FlowGroupSpec {
+                    inner_gap: 4.0,
+                    height: ctrl_h,
+                },
             );
-            let step_y_off = ((footer_btn_h - MIN_TARGET_SIZE_DIP) * 0.5).max(0.0);
+            let step_y_off = ((footer_btn_h - ctrl_h) * 0.5).max(0.0);
             hotkey_step_label_rect = rect(
                 step_rects[0].left,
                 step_rects[0].top + step_y_off,
@@ -3040,9 +3223,9 @@ impl SettingsLayout {
         // Viewport for scrollable content on ALL tabs (keeps footer anchored cleanly below)
         let mut viewport = rect(
             content_left - 2.0,
-            62.0,
+            vp_top,
             content_right + 2.0,
-            (height - active_footer_h).max(120.0),
+            (height - active_footer_h).max(vp_top + 60.0),
         );
         let vp_h = (viewport.bottom - viewport.top).max(1.0);
 
@@ -3137,7 +3320,7 @@ impl SettingsLayout {
         let mut toggle_disable_overlay = rect(toggle_left, gy, content_right, gy + toggle_h);
         gy += tog_step + 6.0;
 
-        let step_h = MIN_TARGET_SIZE_DIP;
+        let step_h = ctrl_h;
         let (
             mut scroll_step_label_rect,
             mut scroll_minus,
@@ -3316,20 +3499,28 @@ impl SettingsLayout {
             let val_w = (44.0 * (1.0 + (ts - 1.0) * 0.2)).round();
             let min_grp = step_flow.place_group(
                 &[min_lbl_w, MIN_TARGET_SIZE_DIP, val_w, MIN_TARGET_SIZE_DIP],
-                MIN_TARGET_SIZE_DIP,
-                2.0,
+                FlowGroupSpec {
+                    inner_gap: 2.0,
+                    height: ctrl_h,
+                },
             );
             let max_grp = step_flow.place_group(
                 &[max_lbl_w, MIN_TARGET_SIZE_DIP, val_w, MIN_TARGET_SIZE_DIP],
-                MIN_TARGET_SIZE_DIP,
-                2.0,
+                FlowGroupSpec {
+                    inner_gap: 2.0,
+                    height: ctrl_h,
+                },
             );
             let vcp_w = (86.0 * (1.0 + (ts - 1.0) * 0.15)).round().min(inner_w);
-            let vcp_btn = step_flow.place(vcp_w, MIN_TARGET_SIZE_DIP);
+            let vcp_btn = step_flow.place(vcp_w, ctrl_h);
 
-            let pill_h = (MIN_TARGET_SIZE_DIP * (1.0 + (ts - 1.0) * 0.2))
-                .round()
-                .max(MIN_TARGET_SIZE_DIP);
+            let pill_h = if ts <= 1.001 {
+                MIN_TARGET_SIZE_DIP
+            } else {
+                (MIN_TARGET_SIZE_DIP * (1.0 + (ts - 1.0) * 0.2))
+                    .round()
+                    .max(ctrl_h)
+            };
             let gap = 6.0;
             let single_row_pill_w = (inner_w - gap * 4.0) / 5.0;
             let pill_w = if single_row_pill_w >= 74.0 && ts <= 1.25 {
@@ -3350,9 +3541,13 @@ impl SettingsLayout {
                 .unwrap_or(false);
             let (quarantine_badge_rect, clear_quarantine_btn, card_bot) = if is_quarantined {
                 let q_top = pill_flow.bottom() + 8.0;
-                let q_h = (MIN_TARGET_SIZE_DIP * (1.0 + (ts - 1.0) * 0.2))
-                    .round()
-                    .max(MIN_TARGET_SIZE_DIP);
+                let q_h = if ts <= 1.001 {
+                    MIN_TARGET_SIZE_DIP
+                } else {
+                    (MIN_TARGET_SIZE_DIP * (1.0 + (ts - 1.0) * 0.2))
+                        .round()
+                        .max(ctrl_h)
+                };
                 let q_btn_w = (128.0 * (1.0 + (ts - 1.0) * 0.2)).round().min(inner_w);
                 if inner_w >= q_btn_w + 96.0 {
                     let badge_r = rect(inner_l, q_top, inner_r - q_btn_w - 8.0, q_top + q_h);
@@ -3408,7 +3603,18 @@ impl SettingsLayout {
         };
 
         // Features tab toggles (relative to y = 0.0)
-        let feat_card_step = (54.0 * row_scale).round();
+        let features_card_h = if ts <= 1.001 {
+            toggle_h + 24.0
+        } else {
+            let title_h = (22.0 * ts).ceil();
+            let desc_h = (20.0 * ts * if ts > 1.25 { 1.6 } else { 1.0 }).ceil();
+            (title_h + desc_h + 12.0).max(toggle_h + 24.0)
+        };
+        let feat_card_step = if ts <= 1.001 {
+            54.0
+        } else {
+            features_card_h + 8.0
+        };
         let total_features_h = 16.0 + feat_card_step * 4.0 + 12.0;
 
         // Time Adjustments tab (relative to y = 0.0)
@@ -3424,52 +3630,51 @@ impl SettingsLayout {
             let bval_w = (40.0 * (1.0 + (ts - 1.0) * 0.15)).round();
             let time_grp = rflow.place_group(
                 &[MIN_TARGET_SIZE_DIP, tval_w, MIN_TARGET_SIZE_DIP],
-                MIN_TARGET_SIZE_DIP,
-                0.0,
+                FlowGroupSpec {
+                    inner_gap: 0.0,
+                    height: ctrl_h,
+                },
             );
             let bright_grp = rflow.place_group(
                 &[MIN_TARGET_SIZE_DIP, bval_w, MIN_TARGET_SIZE_DIP],
-                MIN_TARGET_SIZE_DIP,
-                0.0,
+                FlowGroupSpec {
+                    inner_gap: 0.0,
+                    height: ctrl_h,
+                },
             );
             let sun_w = (76.0 * (1.0 + (ts - 1.0) * 0.15)).round().min(inner_w);
-            let sun_btn = rflow.place(sun_w, MIN_TARGET_SIZE_DIP);
+            let sun_btn = rflow.place(sun_w, ctrl_h);
             let mon_btn_w = (76.0 * (1.0 + (ts - 1.0) * 0.15)).round().min(inner_w);
-            let monitors_btn = rflow.place(mon_btn_w, MIN_TARGET_SIZE_DIP);
-            let end_grp =
-                rflow.place_group(&[toggle_w, MIN_TARGET_SIZE_DIP], MIN_TARGET_SIZE_DIP, 8.0);
+            let monitors_btn = rflow.place(mon_btn_w, ctrl_h);
+            let end_grp = rflow.place_group(
+                &[toggle_w, MIN_TARGET_SIZE_DIP],
+                FlowGroupSpec {
+                    inner_gap: 8.0,
+                    height: ctrl_h,
+                },
+            );
             let mut cur_bot = rflow.bottom() + 10.0;
 
             let expanded = expanded_time_rules.get(rule_idx).copied().unwrap_or(false);
             let mut monitor_rows = Vec::new();
             if expanded && monitors_len > 0 {
-                let m_step = (MIN_TARGET_SIZE_DIP + 6.0).round();
+                let m_step = (ctrl_h + 6.0).round();
                 let mut my = cur_bot + 4.0;
                 for _ in 0..monitors_len {
-                    let m_plus = rect(
-                        inner_r - MIN_TARGET_SIZE_DIP,
-                        my,
-                        inner_r,
-                        my + MIN_TARGET_SIZE_DIP,
-                    );
+                    let m_plus = rect(inner_r - MIN_TARGET_SIZE_DIP, my, inner_r, my + ctrl_h);
                     let m_val_w = (46.0 * (1.0 + (ts - 1.0) * 0.15)).round();
-                    let m_val = rect(
-                        m_plus.left - m_val_w,
-                        my,
-                        m_plus.left,
-                        my + MIN_TARGET_SIZE_DIP,
-                    );
+                    let m_val = rect(m_plus.left - m_val_w, my, m_plus.left, my + ctrl_h);
                     let m_minus = rect(
                         m_val.left - MIN_TARGET_SIZE_DIP,
                         my,
                         m_val.left,
-                        my + MIN_TARGET_SIZE_DIP,
+                        my + ctrl_h,
                     );
                     let m_name = rect(
                         inner_l,
                         my,
                         (m_minus.left - 8.0).max(inner_l + 40.0),
-                        my + MIN_TARGET_SIZE_DIP,
+                        my + ctrl_h,
                     );
                     monitor_rows.push(TimeRuleMonitorRowLayout {
                         name_rect: m_name,
@@ -3510,9 +3715,11 @@ impl SettingsLayout {
         };
         let mut coord_flow = FlowRow::new(content_left, content_right, add_top, 8.0, 6.0);
         let add_btn_w = (116.0 * (1.0 + (ts - 1.0) * 0.15)).round().min(content_w);
-        let add_btn_h = (30.0 * (1.0 + (ts - 1.0) * 0.15))
-            .round()
-            .max(MIN_TARGET_SIZE_DIP);
+        let add_btn_h = if ts <= 1.001 {
+            30.0
+        } else {
+            (30.0 * (1.0 + (ts - 1.0) * 0.15)).round().max(ctrl_h)
+        };
         let mut time_add_btn = coord_flow.place(add_btn_w, add_btn_h);
         let coord_lbl_w = (32.0 * (1.0 + (ts - 1.0) * 0.2)).round();
         let coord_val_w = (62.0 * (1.0 + (ts - 1.0) * 0.15)).round();
@@ -3523,8 +3730,10 @@ impl SettingsLayout {
                 coord_val_w,
                 MIN_TARGET_SIZE_DIP,
             ],
-            MIN_TARGET_SIZE_DIP,
-            2.0,
+            FlowGroupSpec {
+                inner_gap: 2.0,
+                height: ctrl_h,
+            },
         );
         let lon_grp = coord_flow.place_group(
             &[
@@ -3533,8 +3742,10 @@ impl SettingsLayout {
                 coord_val_w,
                 MIN_TARGET_SIZE_DIP,
             ],
-            MIN_TARGET_SIZE_DIP,
-            2.0,
+            FlowGroupSpec {
+                inner_gap: 2.0,
+                height: ctrl_h,
+            },
         );
         let mut lat_label_rect = lat_grp[0];
         let mut lat_minus = lat_grp[1];
@@ -3625,21 +3836,21 @@ impl SettingsLayout {
             opt_inner_r - MIN_TARGET_SIZE_DIP,
             oy,
             opt_inner_r,
-            oy + MIN_TARGET_SIZE_DIP,
+            oy + ctrl_h,
         );
         let mut time_wake_window_minus = rect(
             time_wake_window_plus.left - wake_val_w - MIN_TARGET_SIZE_DIP,
             oy,
             time_wake_window_plus.left - wake_val_w,
-            oy + MIN_TARGET_SIZE_DIP,
+            oy + ctrl_h,
         );
         let mut time_wake_window_label_rect = rect(
             opt_inner_l,
             oy,
             (time_wake_window_minus.left - 8.0).max(opt_inner_l + 20.0),
-            oy + MIN_TARGET_SIZE_DIP,
+            oy + ctrl_h,
         );
-        oy += MIN_TARGET_SIZE_DIP + 10.0;
+        oy += ctrl_h + 10.0;
         let mut time_options_card = rect(content_left, opt_top, content_right, oy);
 
         // Idle Detection & Fullscreen Pause card
@@ -3662,41 +3873,41 @@ impl SettingsLayout {
             opt_inner_r - MIN_TARGET_SIZE_DIP,
             iy,
             opt_inner_r,
-            iy + MIN_TARGET_SIZE_DIP,
+            iy + ctrl_h,
         );
         let mut time_idle_timeout_minus = rect(
             time_idle_timeout_plus.left - wake_val_w - MIN_TARGET_SIZE_DIP,
             iy,
             time_idle_timeout_plus.left - wake_val_w,
-            iy + MIN_TARGET_SIZE_DIP,
+            iy + ctrl_h,
         );
         let mut time_idle_timeout_label_rect = rect(
             opt_inner_l,
             iy,
             (time_idle_timeout_minus.left - 8.0).max(opt_inner_l + 20.0),
-            iy + MIN_TARGET_SIZE_DIP,
+            iy + ctrl_h,
         );
-        iy += MIN_TARGET_SIZE_DIP + 6.0;
+        iy += ctrl_h + 6.0;
 
         let mut time_idle_bright_plus = rect(
             opt_inner_r - MIN_TARGET_SIZE_DIP,
             iy,
             opt_inner_r,
-            iy + MIN_TARGET_SIZE_DIP,
+            iy + ctrl_h,
         );
         let mut time_idle_bright_minus = rect(
             time_idle_bright_plus.left - wake_val_w - MIN_TARGET_SIZE_DIP,
             iy,
             time_idle_bright_plus.left - wake_val_w,
-            iy + MIN_TARGET_SIZE_DIP,
+            iy + ctrl_h,
         );
         let mut time_idle_bright_label_rect = rect(
             opt_inner_l,
             iy,
             (time_idle_bright_minus.left - 8.0).max(opt_inner_l + 20.0),
-            iy + MIN_TARGET_SIZE_DIP,
+            iy + ctrl_h,
         );
-        iy += MIN_TARGET_SIZE_DIP + 6.0;
+        iy += ctrl_h + 6.0;
 
         let mut time_idle_fs_toggle = rect(opt_inner_r - toggle_w, iy, opt_inner_r, iy + toggle_h);
         let mut time_idle_fs_label_rect = rect(
@@ -3805,26 +4016,28 @@ impl SettingsLayout {
                     top_y + name_h,
                 );
                 let mut hflow = FlowRow::new(inner_l, inner_r, nr.bottom + 4.0, 8.0, 6.0);
-                let bg = hflow.place(badge_w.min(inner_w), MIN_TARGET_SIZE_DIP);
-                let tg_r = hflow.place(toggle_w, MIN_TARGET_SIZE_DIP);
+                let bg = hflow.place(badge_w.min(inner_w), ctrl_h);
+                let tg_r = hflow.place(toggle_w, ctrl_h);
                 let tg = rect(tg_r.left, tg_r.top, tg_r.right, tg_r.top + toggle_h);
-                let rm = hflow.place(MIN_TARGET_SIZE_DIP, MIN_TARGET_SIZE_DIP);
+                let rm = hflow.place(MIN_TARGET_SIZE_DIP, ctrl_h);
                 (nr, ncr, ch, bg, tg, rm, hflow.bottom() + 4.0)
             };
 
             let mut bflow = FlowRow::new(inner_l, inner_r, bot_start_y, 6.0, 6.0);
             let act_w = (118.0 * (1.0 + (ts - 1.0) * 0.12)).round().min(inner_w);
             let tgt_w = (136.0 * (1.0 + (ts - 1.0) * 0.12)).round().min(inner_w);
-            let action_btn = bflow.place(act_w, MIN_TARGET_SIZE_DIP);
-            let target_btn = bflow.place(tgt_w, MIN_TARGET_SIZE_DIP);
+            let action_btn = bflow.place(act_w, ctrl_h);
+            let target_btn = bflow.place(tgt_w, ctrl_h);
             let pval_w = (112.0 * (1.0 + (ts - 1.0) * 0.12))
                 .round()
                 .min((inner_w - MIN_TARGET_SIZE_DIP * 2.0).max(48.0))
                 .max(48.0);
             let preset_grp = bflow.place_group(
                 &[MIN_TARGET_SIZE_DIP, pval_w, MIN_TARGET_SIZE_DIP],
-                MIN_TARGET_SIZE_DIP,
-                0.0,
+                FlowGroupSpec {
+                    inner_gap: 0.0,
+                    height: ctrl_h,
+                },
             );
             let conflict_div_y = bflow.bottom() + 4.0;
             let conflict_h = (20.0 * row_scale).round();
@@ -3870,7 +4083,7 @@ impl SettingsLayout {
         let mut toggle_light_sensor = rect(toggle_left, sy0, content_right, sy0 + toggle_h);
         let mut sensor_source_btns = make_segs2(sy0 + (38.0 * row_scale).round());
         let sbtn_w = MIN_TARGET_SIZE_DIP;
-        let sbtn_h = MIN_TARGET_SIZE_DIP;
+        let sbtn_h = ctrl_h;
         let sensor_val_w = (52.0 * (1.0 + (ts - 1.0) * 0.15)).round();
         let (
             mut sensor_min_lux_label_rect,
@@ -3978,10 +4191,57 @@ impl SettingsLayout {
                 max_bm, max_bp,
             )
         };
-        let total_sensor_h = sensor_max_bright_minus.bottom + 14.0 + 164.0 + 16.0;
+        let sensor_card_h = if ts <= 1.001 {
+            164.0
+        } else {
+            let reading_h = (24.0 * ts).ceil();
+            let poll_h = (22.0 * ts).ceil();
+            let axis_h = (18.0 * ts).ceil();
+            (10.0 + reading_h + poll_h + 10.0 + 74.0 + 2.0 + axis_h + 8.0).max(164.0)
+        };
+        let total_sensor_h = sensor_max_bright_minus.bottom + 14.0 + sensor_card_h + 16.0;
 
-        let about_card_h = (146.0 * row_scale).round();
-        let total_about_h = about_card_h + (260.0 * row_scale).round() + 24.0;
+        let about_link_h = if ts <= 1.001 {
+            24.0
+        } else {
+            (24.0 * (1.0 + (ts - 1.0) * 0.2)).round().max(ctrl_h)
+        };
+        let about_card_h = if ts <= 1.001 {
+            146.0
+        } else {
+            let title_h = (24.0 * ts).ceil();
+            let sub_h = (20.0 * ts).ceil();
+            let storage_h = (18.0 * ts).ceil();
+            let links_top = 10.0 + title_h + sub_h + storage_h + 4.0;
+            (links_top + about_link_h * 2.0 + 2.0 + 12.0).max((146.0 * row_scale).round())
+        };
+        let update_btn_h = if ts <= 1.001 {
+            30.0
+        } else {
+            (30.0 * row_scale).round().max(ctrl_h)
+        };
+        let updates_card_h = if ts <= 1.001 {
+            86.0
+        } else {
+            let title_h = (22.0 * ts).ceil();
+            let status_h = (22.0 * ts).ceil();
+            (10.0 + title_h + status_h + 12.0 + 6.0 + 14.0)
+                .max(update_btn_h + 40.0)
+                .max(86.0)
+        };
+        let memory_card_h = if ts <= 1.001 {
+            134.0
+        } else {
+            let title_h = (24.0 * ts).ceil();
+            let line_h = (20.0 * ts).ceil();
+            let total_h = (22.0 * ts).ceil();
+            (12.0 + title_h + 6.0 + line_h * 2.0 + 4.0 + total_h + 6.0 + 8.0 + 12.0).max(134.0)
+        };
+        let total_about_h = if ts <= 1.001 {
+            about_card_h + 260.0 + 24.0
+        } else {
+            12.0 + about_card_h + 12.0 + updates_card_h + 12.0 + memory_card_h + 24.0
+        };
 
         let max_scroll = match active_tab {
             SettingsTab::General => (total_general_h - vp_h).max(0.0),
@@ -4102,24 +4362,30 @@ impl SettingsLayout {
             0.0
         };
         let fy0 = viewport.top + 18.0 - feat_scroll;
-        let mut toggle_feat_contrast = rect(toggle_left, fy0, content_right, fy0 + toggle_h);
+        let feat_toggle_off = ((features_card_h - toggle_h) * 0.5 - 10.0).max(0.0);
+        let mut toggle_feat_contrast = rect(
+            toggle_left,
+            fy0 + feat_toggle_off,
+            content_right,
+            fy0 + feat_toggle_off + toggle_h,
+        );
         let mut toggle_feat_volume = rect(
             toggle_left,
-            fy0 + feat_card_step,
+            fy0 + feat_card_step + feat_toggle_off,
             content_right,
-            fy0 + feat_card_step + toggle_h,
+            fy0 + feat_card_step + feat_toggle_off + toggle_h,
         );
         let mut toggle_feat_input = rect(
             toggle_left,
-            fy0 + feat_card_step * 2.0,
+            fy0 + feat_card_step * 2.0 + feat_toggle_off,
             content_right,
-            fy0 + feat_card_step * 2.0 + toggle_h,
+            fy0 + feat_card_step * 2.0 + feat_toggle_off + toggle_h,
         );
         let mut toggle_feat_power = rect(
             toggle_left,
-            fy0 + feat_card_step * 3.0,
+            fy0 + feat_card_step * 3.0 + feat_toggle_off,
             content_right,
-            fy0 + feat_card_step * 3.0 + toggle_h,
+            fy0 + feat_card_step * 3.0 + feat_toggle_off + toggle_h,
         );
 
         // Shift Time Adjustments controls by viewport.top - time_scroll
@@ -4247,17 +4513,24 @@ impl SettingsLayout {
         };
         let ay0 = viewport.top + 12.0 - about_scroll;
         let mut about_card_rect = rect(content_left, ay0, content_right, ay0 + about_card_h);
-        let link_h = (24.0 * (1.0 + (ts - 1.0) * 0.2))
-            .round()
-            .max(MIN_TARGET_SIZE_DIP);
-        let link_y1 = ay0 + (72.0 * row_scale).round();
+        let link_h = about_link_h;
+        let link_y1 = if ts <= 1.001 {
+            ay0 + 72.0
+        } else {
+            let title_h = (24.0 * ts).ceil();
+            let sub_h = (20.0 * ts).ceil();
+            let storage_h = (18.0 * ts).ceil();
+            ay0 + 10.0 + title_h + sub_h + storage_h + 4.0
+        };
         let link_y2 = link_y1 + link_h + 2.0;
         let intro_btn_w = (140.0 * (1.0 + (ts - 1.0) * 0.2))
             .round()
             .min((content_w - 28.0).max(80.0));
-        let intro_btn_h = (28.0 * (1.0 + (ts - 1.0) * 0.2))
-            .round()
-            .max(MIN_TARGET_SIZE_DIP);
+        let intro_btn_h = if ts <= 1.001 {
+            28.0
+        } else {
+            (28.0 * (1.0 + (ts - 1.0) * 0.2)).round().max(ctrl_h)
+        };
         let mut about_show_intro_btn = rect(
             content_right - 14.0 - intro_btn_w,
             ay0 + 12.0,
@@ -4284,13 +4557,16 @@ impl SettingsLayout {
             content_right - 14.0 - upd_w,
             upd_y,
             content_right - 14.0,
-            upd_y + (30.0 * row_scale).round().max(MIN_TARGET_SIZE_DIP),
+            upd_y + update_btn_h,
         );
 
         if is_rtl {
             let m = |r: D2D_RECT_F| mirror_rect(r, width, true);
             sidebar_rect = m(sidebar_rect);
+            brand_icon_center.x = width - brand_icon_center.x;
+            brand_text_rect = m(brand_text_rect);
             sidebar_viewport = m(sidebar_viewport);
+            section_title_rect = m(section_title_rect);
             for r in &mut tab_rects {
                 *r = m(*r);
             }
@@ -4494,15 +4770,23 @@ impl SettingsLayout {
             text_scale: ts,
             active_tab,
             sidebar_rect,
+            brand_icon_center,
+            brand_text_rect,
             sidebar_viewport,
             sidebar_scroll_y: clamped_sidebar_scroll,
             sidebar_max_scroll,
             tab_rects,
             content_left,
             content_right,
+            section_title_rect,
+            section_divider_y,
             viewport,
             scroll_y: clamped_scroll,
             max_scroll,
+            features_card_h,
+            sensor_card_h,
+            updates_card_h,
+            memory_card_h,
             warning_banner_rect,
             warning_dismiss_btn,
             language_btn,
@@ -5128,10 +5412,14 @@ impl SettingsLayout {
                     SettingsHit::ToggleDisableOverlay,
                     self.toggle_disable_overlay,
                 ));
-                items.push((SettingsHit::ScrollMinus, self.scroll_minus));
-                items.push((SettingsHit::ScrollPlus, self.scroll_plus));
-                items.push((SettingsHit::OverlayTimeoutMinus, self.overlay_timeout_minus));
-                items.push((SettingsHit::OverlayTimeoutPlus, self.overlay_timeout_plus));
+                items.push((
+                    SettingsHit::ScrollMinus,
+                    union_rects_pair(self.scroll_minus, self.scroll_plus),
+                ));
+                items.push((
+                    SettingsHit::OverlayTimeoutMinus,
+                    union_rects_pair(self.overlay_timeout_minus, self.overlay_timeout_plus),
+                ));
                 items.push((SettingsHit::OpenSettingsFile, self.open_settings_btn));
                 if let (Some(confirm_r), Some(cancel_r)) =
                     (self.reset_confirm_btn, self.reset_cancel_btn)
@@ -5160,10 +5448,14 @@ impl SettingsLayout {
                     items.push((SettingsHit::MonitorRename(i), card.rename_btn));
                     items.push((SettingsHit::MonitorMoveUp(i), card.move_up));
                     items.push((SettingsHit::MonitorMoveDown(i), card.move_down));
-                    items.push((SettingsHit::MonitorMinMinus(i), card.min_minus));
-                    items.push((SettingsHit::MonitorMinPlus(i), card.min_plus));
-                    items.push((SettingsHit::MonitorMaxMinus(i), card.max_minus));
-                    items.push((SettingsHit::MonitorMaxPlus(i), card.max_plus));
+                    items.push((
+                        SettingsHit::MonitorMinMinus(i),
+                        union_rects_triple(card.min_minus, card.min_val, card.min_plus),
+                    ));
+                    items.push((
+                        SettingsHit::MonitorMaxMinus(i),
+                        union_rects_triple(card.max_minus, card.max_val, card.max_plus),
+                    ));
                     items.push((SettingsHit::MonitorCycleVcp(i), card.vcp_btn));
                     items.push((SettingsHit::MonitorToggleHide(i), card.toggle_hide));
                     items.push((
@@ -5192,8 +5484,10 @@ impl SettingsLayout {
             }
             SettingsTab::TimeAdjustments => {
                 for (i, row) in self.time_rows.iter().enumerate() {
-                    items.push((SettingsHit::TimeRuleTimeMinus(i), row.time_minus));
-                    items.push((SettingsHit::TimeRuleTimePlus(i), row.time_plus));
+                    items.push((
+                        SettingsHit::TimeRuleTimeMinus(i),
+                        union_rects_triple(row.time_minus, row.time_val, row.time_plus),
+                    ));
                     if settings
                         .adjustment_times
                         .get(i)
@@ -5201,22 +5495,30 @@ impl SettingsLayout {
                     {
                         items.push((SettingsHit::TimeRuleEditTime(i), row.time_val));
                     }
-                    items.push((SettingsHit::TimeRuleBrightMinus(i), row.bright_minus));
-                    items.push((SettingsHit::TimeRuleBrightPlus(i), row.bright_plus));
+                    items.push((
+                        SettingsHit::TimeRuleBrightMinus(i),
+                        union_rects_triple(row.bright_minus, row.bright_val, row.bright_plus),
+                    ));
                     items.push((SettingsHit::TimeRuleCycleSun(i), row.sun_btn));
                     items.push((SettingsHit::TimeRuleMonitorsToggle(i), row.monitors_btn));
                     items.push((SettingsHit::TimeRuleToggle(i), row.toggle));
                     items.push((SettingsHit::TimeRuleRemove(i), row.remove_btn));
                     for (m_idx, mr) in row.monitor_rows.iter().enumerate() {
-                        items.push((SettingsHit::TimeRuleMonitorMinus(i, m_idx), mr.minus));
-                        items.push((SettingsHit::TimeRuleMonitorPlus(i, m_idx), mr.plus));
+                        items.push((
+                            SettingsHit::TimeRuleMonitorMinus(i, m_idx),
+                            union_rects_triple(mr.minus, mr.val, mr.plus),
+                        ));
                     }
                 }
                 items.push((SettingsHit::TimeRuleAdd, self.time_add_btn));
-                items.push((SettingsHit::SunCalcLatMinus, self.lat_minus));
-                items.push((SettingsHit::SunCalcLatPlus, self.lat_plus));
-                items.push((SettingsHit::SunCalcLonMinus, self.lon_minus));
-                items.push((SettingsHit::SunCalcLonPlus, self.lon_plus));
+                items.push((
+                    SettingsHit::SunCalcLatMinus,
+                    union_rects_triple(self.lat_minus, self.lat_val, self.lat_plus),
+                ));
+                items.push((
+                    SettingsHit::SunCalcLonMinus,
+                    union_rects_triple(self.lon_minus, self.lon_val, self.lon_plus),
+                ));
                 items.push((SettingsHit::SunCalcEditCoords, self.lat_val));
                 items.push((SettingsHit::TimeSpeedCycle, self.time_speed_btn));
                 items.push((SettingsHit::TimeToggleAnimate, self.time_animate_toggle));
@@ -5228,28 +5530,19 @@ impl SettingsLayout {
                 items.push((SettingsHit::TimeToggleWakeCatchup, self.time_wake_toggle));
                 items.push((
                     SettingsHit::TimeWakeWindowMinus,
-                    self.time_wake_window_minus,
+                    union_rects_pair(self.time_wake_window_minus, self.time_wake_window_plus),
                 ));
-                items.push((SettingsHit::TimeWakeWindowPlus, self.time_wake_window_plus));
                 items.push((
                     SettingsHit::TimeToggleIdleDetection,
                     self.time_idle_enable_toggle,
                 ));
                 items.push((
                     SettingsHit::TimeIdleTimeoutMinus,
-                    self.time_idle_timeout_minus,
-                ));
-                items.push((
-                    SettingsHit::TimeIdleTimeoutPlus,
-                    self.time_idle_timeout_plus,
+                    union_rects_pair(self.time_idle_timeout_minus, self.time_idle_timeout_plus),
                 ));
                 items.push((
                     SettingsHit::TimeIdleBrightnessMinus,
-                    self.time_idle_bright_minus,
-                ));
-                items.push((
-                    SettingsHit::TimeIdleBrightnessPlus,
-                    self.time_idle_bright_plus,
+                    union_rects_pair(self.time_idle_bright_minus, self.time_idle_bright_plus),
                 ));
                 items.push((
                     SettingsHit::TimeToggleIdleBlockFullscreen,
@@ -5283,40 +5576,40 @@ impl SettingsLayout {
                         items.push((SettingsHit::HotkeyCycleTarget(i), row.target_btn));
                     }
                     if hotkey_action_has_preset(action) {
-                        items.push((SettingsHit::HotkeyPresetMinus(i), row.preset_minus));
-                        items.push((SettingsHit::HotkeyPresetPlus(i), row.preset_plus));
+                        items.push((
+                            SettingsHit::HotkeyPresetMinus(i),
+                            union_rects_triple(row.preset_minus, row.preset_val, row.preset_plus),
+                        ));
                         if action == "set_vcp" {
                             items.push((SettingsHit::HotkeyEditVcp(i), row.preset_val));
                         }
                     }
                 }
                 items.push((SettingsHit::HotkeyAdd, self.hotkey_add_btn));
-                items.push((SettingsHit::HotkeyStepMinus, self.hotkey_step_minus));
-                items.push((SettingsHit::HotkeyStepPlus, self.hotkey_step_plus));
+                items.push((
+                    SettingsHit::HotkeyStepMinus,
+                    union_rects_pair(self.hotkey_step_minus, self.hotkey_step_plus),
+                ));
             }
             SettingsTab::LightSensor => {
                 items.push((SettingsHit::ToggleLightSensor, self.toggle_light_sensor));
                 items.push((SettingsHit::SensorSourceWindows, self.sensor_source_btns[0]));
                 items.push((SettingsHit::SensorSourceFake, self.sensor_source_btns[1]));
-                items.push((SettingsHit::SensorMinLuxMinus, self.sensor_min_lux_minus));
-                items.push((SettingsHit::SensorMinLuxPlus, self.sensor_min_lux_plus));
-                items.push((SettingsHit::SensorMaxLuxMinus, self.sensor_max_lux_minus));
-                items.push((SettingsHit::SensorMaxLuxPlus, self.sensor_max_lux_plus));
                 items.push((
-                    SettingsHit::SensorMinBrightMinus,
-                    self.sensor_min_bright_minus,
+                    SettingsHit::SensorMinLuxMinus,
+                    union_rects_pair(self.sensor_min_lux_minus, self.sensor_min_lux_plus),
                 ));
                 items.push((
-                    SettingsHit::SensorMinBrightPlus,
-                    self.sensor_min_bright_plus,
+                    SettingsHit::SensorMaxLuxMinus,
+                    union_rects_pair(self.sensor_max_lux_minus, self.sensor_max_lux_plus),
+                ));
+                items.push((
+                    SettingsHit::SensorMinBrightMinus,
+                    union_rects_pair(self.sensor_min_bright_minus, self.sensor_min_bright_plus),
                 ));
                 items.push((
                     SettingsHit::SensorMaxBrightMinus,
-                    self.sensor_max_bright_minus,
-                ));
-                items.push((
-                    SettingsHit::SensorMaxBrightPlus,
-                    self.sensor_max_bright_plus,
+                    union_rects_pair(self.sensor_max_bright_minus, self.sensor_max_bright_plus),
                 ));
             }
             SettingsTab::About => {
@@ -6940,7 +7233,6 @@ fn draw_empty_state(
         .map(|b| b.bottom + 10.0)
         .unwrap_or(PANEL_PAD_TOP - layout.scroll_y);
     let ts = res.text_scale.clamp(1.0, 2.25);
-    let row_scale = 1.0 + (ts - 1.0) * 0.4;
     unsafe {
         if let Some(muted_brush) = brushes.get(rt, palette.text_muted) {
             draw_vector_icon(
@@ -6961,8 +7253,8 @@ fn draw_empty_state(
             EmptyDisplayReason::NoCompatibleDisplays => strings.no_compatible_displays.as_ref(),
             EmptyDisplayReason::AllDisplaysHidden => strings.empty_all_hidden.as_ref(),
         };
+        let msg_h = (44.0 * ts).round();
         if let Some(text_brush) = brushes.get(rt, palette.text_secondary) {
-            let msg_h = (44.0 * row_scale).round();
             let msg_rect = rect(
                 20.0,
                 empty_base + 28.0,
@@ -6977,13 +7269,9 @@ fn draw_empty_state(
         if reason == EmptyDisplayReason::NoCompatibleDisplays
             && let Some(muted_brush) = brushes.get(rt, palette.text_muted)
         {
-            let hint_top = empty_base + (74.0 * row_scale).round();
-            let hint_rect = rect(
-                20.0,
-                hint_top,
-                layout.width - 20.0,
-                hint_top + (44.0 * row_scale).round(),
-            );
+            let hint_top = empty_base + 30.0 + msg_h;
+            let hint_h = (44.0 * ts).round();
+            let hint_rect = rect(20.0, hint_top, layout.width - 20.0, hint_top + hint_h);
             let _ = res
                 .fmt_caption
                 .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -8072,33 +8360,10 @@ pub fn draw_settings_window(
         };
 
         // Sidebar brand header
-        let brand_icon_x = if layout.is_rtl {
-            layout.sidebar_rect.right - 26.0
-        } else {
-            layout.sidebar_rect.left + 26.0
-        };
-        let brand_text_rect = if layout.is_rtl {
-            rect(
-                layout.sidebar_rect.left + 12.0,
-                18.0,
-                layout.sidebar_rect.right - 40.0,
-                44.0,
-            )
-        } else {
-            rect(
-                layout.sidebar_rect.left + 40.0,
-                18.0,
-                layout.sidebar_rect.right - 12.0,
-                44.0,
-            )
-        };
         draw_vector_icon(
             rt,
             res,
-            D2D_POINT_2F {
-                x: brand_icon_x,
-                y: 31.0,
-            },
+            layout.brand_icon_center,
             7.5,
             IconKind::Sun,
             &text_brush,
@@ -8108,7 +8373,7 @@ pub fn draw_settings_window(
             res,
             &state.strings.title,
             &res.fmt_body_semibold,
-            &brand_text_rect,
+            &layout.brand_text_rect,
             &text_brush,
         );
 
@@ -8233,18 +8498,18 @@ pub fn draw_settings_window(
             res,
             state.active_tab.label(state.strings),
             &res.fmt_section_title,
-            &rect(layout.content_left, 20.0, layout.content_right, 52.0),
+            &layout.section_title_rect,
             &text_brush,
         );
         if let Some(div) = brushes.get(rt, palette.divider) {
             rt.DrawLine(
                 D2D_POINT_2F {
                     x: layout.content_left,
-                    y: 58.0,
+                    y: layout.section_divider_y,
                 },
                 D2D_POINT_2F {
                     x: layout.content_right,
-                    y: 58.0,
+                    y: layout.section_divider_y,
                 },
                 &div,
                 1.0,
@@ -8296,16 +8561,17 @@ pub fn draw_settings_window(
         );
 
         // Keyboard focus ring for the active settings control
+        let canonical_focused = crate::a11y_tree::canonical_settings_focus_hit(state.focused);
         if state.keyboard_focus_visible
-            && state.focused != SettingsHit::None
+            && canonical_focused != SettingsHit::None
             && let Some((_, focus_rect)) = layout
                 .focus_order(state.settings)
                 .into_iter()
-                .find(|(hit, _)| *hit == state.focused)
+                .find(|(hit, _)| *hit == canonical_focused)
         {
-            let clip_rect = if matches!(state.focused, SettingsHit::Tab(_)) {
+            let clip_rect = if matches!(canonical_focused, SettingsHit::Tab(_)) {
                 Some(layout.sidebar_viewport)
-            } else if is_scrollable_settings_hit(state.active_tab, state.focused) {
+            } else if is_scrollable_settings_hit(state.active_tab, canonical_focused) {
                 Some(layout.viewport)
             } else {
                 None
@@ -9458,12 +9724,23 @@ unsafe fn draw_tab_features(
                 SettingsHit::ToggleFeaturePower,
             ),
         ];
+        let ts = layout.text_scale.clamp(1.0, 2.25);
+        let title_h = if ts <= 1.001 {
+            22.0
+        } else {
+            (22.0 * ts).ceil()
+        };
         for (title, sub, tr, on, hit) in items {
+            let card_top = if ts <= 1.001 {
+                tr.top - 10.0
+            } else {
+                (tr.top + tr.bottom - layout.features_card_h) * 0.5
+            };
             let card = rect(
                 layout.content_left,
-                tr.top - 10.0,
+                card_top,
                 layout.content_right,
-                tr.bottom + 14.0,
+                card_top + layout.features_card_h,
             );
             draw_card_bg(rt, brushes, palette, card);
             let (text_left, text_right) = if is_rtl {
@@ -9471,12 +9748,18 @@ unsafe fn draw_tab_features(
             } else {
                 (card.left + 14.0, tr.left - 12.0)
             };
+            let title_bot = card.top + 4.0 + title_h;
+            let desc_top = if ts <= 1.001 {
+                card.top + 22.0
+            } else {
+                title_bot + 2.0
+            };
             draw_text(
                 rt,
                 res,
                 title,
                 &res.fmt_body_semibold,
-                &rect(text_left, card.top + 4.0, text_right, card.top + 26.0),
+                &rect(text_left, card.top + 4.0, text_right, title_bot),
                 text_brush,
             );
             draw_text(
@@ -9484,7 +9767,7 @@ unsafe fn draw_tab_features(
                 res,
                 sub,
                 &res.fmt_caption,
-                &rect(text_left, card.top + 22.0, text_right, card.bottom - 4.0),
+                &rect(text_left, desc_top, text_right, card.bottom - 4.0),
                 muted_brush,
             );
             draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
@@ -10653,60 +10936,56 @@ unsafe fn draw_tab_sensor(
             SettingsHit::SensorMaxBrightPlus,
         );
 
+        let ts = layout.text_scale.clamp(1.0, 2.25);
         let card_top = layout.sensor_max_bright_minus.bottom + 14.0;
-        let card = rect(cl, card_top, cr, card_top + 164.0);
+        let card = rect(cl, card_top, cr, card_top + layout.sensor_card_h);
         draw_card_bg(rt, brushes, palette, card);
-        let lux_str = if let Some(l) = state.current_lux {
-            format!("{l:.1} lux")
-        } else if let Some(err) = state.current_sensor_error {
-            match err {
-                SensorError::Unavailable => s.sensor_err_unavailable.to_string(),
-                SensorError::PermissionDenied => s.sensor_err_permission_denied.to_string(),
-                SensorError::Disconnected => s.sensor_err_disconnected.to_string(),
-                SensorError::InvalidReading(_) => s.sensor_err_invalid_reading.to_string(),
-                SensorError::ReadFailed(_) => s.sensor_err_read_failed.to_string(),
-            }
+        let reading_line =
+            format_sensor_reading_line(state.current_lux, state.current_sensor_error, s);
+        let poll_summary = format_sensor_polling_summary(cfg, s);
+        let (reading_top, reading_bot, poll_top, poll_bot, gy, axis_h) = if ts <= 1.001 {
+            (
+                card.top + 10.0,
+                card.top + 34.0,
+                card.top + 32.0,
+                card.top + 54.0,
+                card.top + 64.0,
+                18.0,
+            )
         } else {
-            s.unavailable_label.to_string()
+            let rh = (24.0 * ts).ceil();
+            let ph = (22.0 * ts).ceil();
+            let ah = (18.0 * ts).ceil();
+            let r_top = card.top + 10.0;
+            let r_bot = r_top + rh;
+            let p_top = r_bot;
+            let p_bot = p_top + ph;
+            (r_top, r_bot, p_top, p_bot, p_bot + 10.0, ah)
         };
         draw_text(
             rt,
             res,
-            &format!("{}: {lux_str}", s.current_reading_label),
+            &reading_line,
             &res.fmt_body_semibold,
             &rect(
                 card.left + 14.0,
-                card.top + 10.0,
+                reading_top,
                 card.right - 14.0,
-                card.top + 34.0,
+                reading_bot,
             ),
             text_brush,
         );
         draw_text(
             rt,
             res,
-            &format!(
-                "{}: {} ms   ·   {:.0}–{:.0} lux   ·   {}–{}%",
-                s.sensor_poll_label,
-                cfg.polling_ms,
-                cfg.min_lux,
-                cfg.max_lux,
-                cfg.min_brightness,
-                cfg.max_brightness
-            ),
+            &poll_summary,
             &res.fmt_caption,
-            &rect(
-                card.left + 14.0,
-                card.top + 32.0,
-                card.right - 14.0,
-                card.top + 54.0,
-            ),
+            &rect(card.left + 14.0, poll_top, card.right - 14.0, poll_bot),
             muted_brush,
         );
 
         // Mini curve sparkline
         let gx = card.left + 20.0;
-        let gy = card.top + 64.0;
         let gw = (card.right - card.left) - 40.0;
         let gh = 74.0;
         if let Some(axis) = brushes.get(rt, palette.divider) {
@@ -10763,12 +11042,14 @@ unsafe fn draw_tab_sensor(
                 prev = Some(pt);
             }
         }
+        let axis_w = (60.0 * ts).round().min(gw * 0.45);
+        let axis_max_w = (80.0 * ts).round().min(gw * 0.5);
         draw_text(
             rt,
             res,
             "0 lux",
             &res.fmt_caption,
-            &rect(gx, gy + gh + 2.0, gx + 60.0, gy + gh + 20.0),
+            &rect(gx, gy + gh + 2.0, gx + axis_w, gy + gh + 2.0 + axis_h),
             sec_brush,
         );
         draw_text(
@@ -10776,7 +11057,12 @@ unsafe fn draw_tab_sensor(
             res,
             &format!("{max_lux:.0} lux"),
             &res.fmt_overlay_val,
-            &rect(gx + gw - 80.0, gy + gh + 2.0, gx + gw, gy + gh + 20.0),
+            &rect(
+                gx + gw - axis_max_w,
+                gy + gh + 2.0,
+                gx + gw,
+                gy + gh + 2.0 + axis_h,
+            ),
             sec_brush,
         );
 
@@ -10816,6 +11102,7 @@ unsafe fn draw_tab_about(
 
         rt.PushAxisAlignedClip(&layout.viewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
+        let ts = layout.text_scale.clamp(1.0, 2.25);
         let y0 = layout.about_card_rect.top;
         // Identity + CalVer + active storage path + clickable links + Show Intro Guide button
         let about_card = layout.about_card_rect;
@@ -10825,12 +11112,22 @@ unsafe fn draw_tab_about(
         } else {
             (cl + 14.0, layout.about_show_intro_btn.left - 12.0)
         };
+        let (ab_title_bot, ab_sub_top, ab_sub_bot, ab_stor_top, ab_stor_bot) = if ts <= 1.001 {
+            (y0 + 34.0, y0 + 34.0, y0 + 54.0, y0 + 52.0, y0 + 70.0)
+        } else {
+            let th = (24.0 * ts).ceil();
+            let sh = (20.0 * ts).ceil();
+            let sth = (18.0 * ts).ceil();
+            let tb = y0 + 10.0 + th;
+            let sb = tb + sh;
+            (tb, tb, sb, sb, sb + sth)
+        };
         draw_text(
             rt,
             res,
             &format!("Twinkle Tray RS  v{}", upd.app_version),
             &res.fmt_body_semibold,
-            &rect(about_text_l, y0 + 10.0, about_text_r, y0 + 34.0),
+            &rect(about_text_l, y0 + 10.0, about_text_r, ab_title_bot),
             text_brush,
         );
         draw_segment_button_ex(
@@ -10849,7 +11146,7 @@ unsafe fn draw_tab_about(
             res,
             &s.about_subtitle,
             &res.fmt_caption,
-            &rect(cl + 14.0, y0 + 34.0, cr - 14.0, y0 + 54.0),
+            &rect(cl + 14.0, ab_sub_top, cr - 14.0, ab_sub_bot),
             sec_brush,
         );
         let storage_line = if upd.storage_path.is_empty() {
@@ -10862,7 +11159,7 @@ unsafe fn draw_tab_about(
             res,
             &storage_line,
             &res.fmt_caption,
-            &rect(cl + 14.0, y0 + 52.0, cr - 14.0, y0 + 70.0),
+            &rect(cl + 14.0, ab_stor_top, cr - 14.0, ab_stor_bot),
             muted_brush,
         );
         draw_link_button(
@@ -10888,19 +11185,28 @@ unsafe fn draw_tab_about(
 
         // Software Updates card (anchored around scrolled update_btn)
         let upd_top = layout.update_btn.top - 20.0;
-        let upd_card = rect(cl, upd_top, cr, upd_top + 86.0);
+        let upd_card = rect(cl, upd_top, cr, upd_top + layout.updates_card_h);
         draw_card_bg(rt, brushes, palette, upd_card);
         let (upd_text_l, upd_text_r) = if is_rtl {
             (layout.update_btn.right + 12.0, cr - 14.0)
         } else {
             (cl + 14.0, layout.update_btn.left - 12.0)
         };
+        let (upd_title_bot, upd_status_bot, upd_bar_top) = if ts <= 1.001 {
+            (upd_top + 32.0, upd_top + 54.0, upd_top + 66.0)
+        } else {
+            let th = (22.0 * ts).ceil();
+            let sh = (22.0 * ts).ceil();
+            let tb = upd_top + 10.0 + th;
+            let sb = tb + sh;
+            (tb, sb, (sb + 12.0).min(upd_card.bottom - 14.0))
+        };
         draw_text(
             rt,
             res,
             &s.updates_title,
             &res.fmt_body_semibold,
-            &rect(upd_text_l, upd_top + 10.0, upd_text_r, upd_top + 32.0),
+            &rect(upd_text_l, upd_top + 10.0, upd_text_r, upd_title_bot),
             text_brush,
         );
         draw_text(
@@ -10908,7 +11214,7 @@ unsafe fn draw_tab_about(
             res,
             upd.status_text,
             &res.fmt_caption,
-            &rect(upd_text_l, upd_top + 32.0, upd_text_r, upd_top + 54.0),
+            &rect(upd_text_l, upd_title_bot, upd_text_r, upd_status_bot),
             sec_brush,
         );
 
@@ -10928,21 +11234,52 @@ unsafe fn draw_tab_about(
         );
 
         if let Some(pct) = upd.progress {
-            let bar_r = rect(cl + 14.0, upd_top + 66.0, cr - 14.0, upd_top + 72.0);
+            let bar_r = rect(cl + 14.0, upd_bar_top, cr - 14.0, upd_bar_top + 6.0);
             let frac = (pct.min(100) as f32) / 100.0;
             draw_progress_bar(rt, brushes, palette, bar_r, frac, 3.0);
         }
 
         // Live memory card
         let mem_top = upd_card.bottom + 12.0;
-        let mem_card = rect(cl, mem_top, cr, mem_top + 134.0);
+        let mem_card = rect(cl, mem_top, cr, mem_top + layout.memory_card_h);
         draw_card_bg(rt, brushes, palette, mem_card);
+        let (
+            mem_title_bot,
+            mem_ui_top,
+            mem_ui_bot,
+            mem_wk_bot,
+            mem_tot_top,
+            mem_tot_bot,
+            mem_bar_top,
+        ) = if ts <= 1.001 {
+            (
+                mem_top + 36.0,
+                mem_top + 42.0,
+                mem_top + 62.0,
+                mem_top + 82.0,
+                mem_top + 86.0,
+                mem_top + 108.0,
+                mem_top + 114.0,
+            )
+        } else {
+            let th = (24.0 * ts).ceil();
+            let lh = (20.0 * ts).ceil();
+            let toth = (22.0 * ts).ceil();
+            let tb = mem_top + 12.0 + th;
+            let ut = tb + 6.0;
+            let ub = ut + lh;
+            let wb = ub + lh;
+            let tt = wb + 4.0;
+            let tbot = tt + toth;
+            let bt = (tbot + 6.0).min(mem_card.bottom - 14.0);
+            (tb, ut, ub, wb, tt, tbot, bt)
+        };
         draw_text(
             rt,
             res,
             &s.memory_title,
             &res.fmt_body_semibold,
-            &rect(cl + 14.0, mem_top + 12.0, cr - 14.0, mem_top + 36.0),
+            &rect(cl + 14.0, mem_top + 12.0, cr - 14.0, mem_title_bot),
             text_brush,
         );
 
@@ -10978,7 +11315,7 @@ unsafe fn draw_tab_about(
             res,
             &ui_line,
             &res.fmt_caption,
-            &rect(cl + 14.0, mem_top + 42.0, cr - 14.0, mem_top + 62.0),
+            &rect(cl + 14.0, mem_ui_top, cr - 14.0, mem_ui_bot),
             sec_brush,
         );
         draw_text(
@@ -10986,7 +11323,7 @@ unsafe fn draw_tab_about(
             res,
             &worker_line,
             &res.fmt_caption,
-            &rect(cl + 14.0, mem_top + 62.0, cr - 14.0, mem_top + 82.0),
+            &rect(cl + 14.0, mem_ui_bot, cr - 14.0, mem_wk_bot),
             sec_brush,
         );
         draw_text(
@@ -10994,12 +11331,12 @@ unsafe fn draw_tab_about(
             res,
             &total_line,
             &res.fmt_body_semibold,
-            &rect(cl + 14.0, mem_top + 86.0, cr - 14.0, mem_top + 108.0),
+            &rect(cl + 14.0, mem_tot_top, cr - 14.0, mem_tot_bot),
             text_brush,
         );
 
         // Visual memory bar relative to 64 MB budget
-        let bar_r = rect(cl + 14.0, mem_top + 114.0, cr - 14.0, mem_top + 122.0);
+        let bar_r = rect(cl + 14.0, mem_bar_top, cr - 14.0, mem_bar_top + 8.0);
         let budget = 64.0f32;
         let frac = (total_ws / budget).clamp(0.02, 1.0);
         draw_progress_bar(rt, brushes, palette, bar_r, frac, 4.0);
@@ -13249,6 +13586,25 @@ mod tests {
                             "tab={tab:?} hit={hit:?} undersized: {w}x{h} DIP (has_warning={has_warning})"
                         );
                     }
+                    let is_stepper_inline_edit_containment =
+                        |parent: SettingsHit, child: SettingsHit| -> bool {
+                            matches!(
+                                (parent, child),
+                                (
+                                    SettingsHit::TimeRuleTimeMinus(a),
+                                    SettingsHit::TimeRuleEditTime(b)
+                                ) if a == b
+                            ) || matches!(
+                                (parent, child),
+                                (SettingsHit::SunCalcLatMinus, SettingsHit::SunCalcEditCoords)
+                            ) || matches!(
+                                (parent, child),
+                                (
+                                    SettingsHit::HotkeyPresetMinus(a),
+                                    SettingsHit::HotkeyEditVcp(b)
+                                ) if a == b
+                            )
+                        };
                     for i in 0..targets.len() {
                         for j in (i + 1)..targets.len() {
                             let (hi, ri) = &targets[i];
@@ -13257,10 +13613,28 @@ mod tests {
                             let si = is_scrollable_settings_hit(tab, *hi);
                             let sj = is_scrollable_settings_hit(tab, *hj);
                             if si == sj {
-                                assert!(
-                                    !rects_overlap(*ri, *rj),
-                                    "tab={tab:?} overlap between {hi:?} ({ri:?}) and {hj:?} ({rj:?}) (has_warning={has_warning})"
-                                );
+                                if is_stepper_inline_edit_containment(*hi, *hj) {
+                                    assert!(
+                                        rj.left >= ri.left - 0.01
+                                            && rj.top >= ri.top - 0.01
+                                            && rj.right <= ri.right + 0.01
+                                            && rj.bottom <= ri.bottom + 0.01,
+                                        "tab={tab:?} inline edit {hj:?} ({rj:?}) must stay inside composite stepper {hi:?} ({ri:?}) (has_warning={has_warning})"
+                                    );
+                                } else if is_stepper_inline_edit_containment(*hj, *hi) {
+                                    assert!(
+                                        ri.left >= rj.left - 0.01
+                                            && ri.top >= rj.top - 0.01
+                                            && ri.right <= rj.right + 0.01
+                                            && ri.bottom <= rj.bottom + 0.01,
+                                        "tab={tab:?} inline edit {hi:?} ({ri:?}) must stay inside composite stepper {hj:?} ({rj:?}) (has_warning={has_warning})"
+                                    );
+                                } else {
+                                    assert!(
+                                        !rects_overlap(*ri, *rj),
+                                        "tab={tab:?} overlap between {hi:?} ({ri:?}) and {hj:?} ({rj:?}) (has_warning={has_warning})"
+                                    );
+                                }
                             }
                         }
                     }
@@ -13977,6 +14351,380 @@ mod tests {
                 false,
             );
             assert!((scrolled.monitor_cards[0].card.top - (c0.card.top - scroll)).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn settings_focus_order_unifies_all_18_steppers_and_preserves_edit_button_ordering() {
+        let settings = AppSettings {
+            idle_detection_enabled: true,
+            adjustment_times: vec![tt_core::AdjustmentTimeRule {
+                time: "18:30".into(),
+                brightness: 50,
+                enabled: true,
+                ..Default::default()
+            }],
+            hotkeys: vec![
+                tt_core::HotkeyBinding {
+                    id: "hk_set".into(),
+                    name: "Dim".into(),
+                    accelerator: "Ctrl+Alt+1".into(),
+                    action: "set_brightness".into(),
+                    brightness_value: 40,
+                    enabled: true,
+                    ..Default::default()
+                },
+                tt_core::HotkeyBinding {
+                    id: "hk_vcp".into(),
+                    name: "VCP".into(),
+                    accelerator: "Ctrl+Alt+2".into(),
+                    action: "set_vcp".into(),
+                    vcp_code: Some(0x10),
+                    vcp_value: Some(75),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut seen_minus: Vec<SettingsHit> = Vec::new();
+
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Monitors,
+            SettingsTab::TimeAdjustments,
+            SettingsTab::Hotkeys,
+            SettingsTab::LightSensor,
+        ] {
+            let expanded_rules = if tab == SettingsTab::TimeAdjustments {
+                vec![true]
+            } else {
+                vec![]
+            };
+            let layout = SettingsLayout::compute_with_empty_reason(
+                SETTINGS_WIDTH_DIP,
+                SETTINGS_HEIGHT_DIP,
+                tab,
+                1,
+                None,
+                settings.adjustment_times.len(),
+                settings.hotkeys.len(),
+                &expanded_rules,
+                0.0,
+                false,
+                false,
+                1.0,
+                false,
+                false,
+            );
+            let order = layout.focus_order(&settings);
+            for (hit, _) in &order {
+                assert!(
+                    !matches!(
+                        hit,
+                        SettingsHit::ScrollPlus
+                            | SettingsHit::OverlayTimeoutPlus
+                            | SettingsHit::MonitorMinPlus(_)
+                            | SettingsHit::MonitorMaxPlus(_)
+                            | SettingsHit::TimeRuleTimePlus(_)
+                            | SettingsHit::TimeRuleBrightPlus(_)
+                            | SettingsHit::TimeRuleMonitorPlus(_, _)
+                            | SettingsHit::SunCalcLatPlus
+                            | SettingsHit::SunCalcLonPlus
+                            | SettingsHit::TimeWakeWindowPlus
+                            | SettingsHit::TimeIdleTimeoutPlus
+                            | SettingsHit::TimeIdleBrightnessPlus
+                            | SettingsHit::HotkeyPresetPlus(_)
+                            | SettingsHit::HotkeyStepPlus
+                            | SettingsHit::SensorMinLuxPlus
+                            | SettingsHit::SensorMaxLuxPlus
+                            | SettingsHit::SensorMinBrightPlus
+                            | SettingsHit::SensorMaxBrightPlus
+                    ),
+                    "plus hit {hit:?} must not appear as a separate focus stop on {tab:?}"
+                );
+                if crate::a11y_tree::stepper_plus_for_minus(*hit).is_some() {
+                    assert!(
+                        !seen_minus.contains(hit),
+                        "duplicate composite stepper {hit:?} in focus_order on {tab:?}"
+                    );
+                    seen_minus.push(*hit);
+                }
+            }
+
+            if tab == SettingsTab::General {
+                let scroll_rect = order
+                    .iter()
+                    .find(|(h, _)| *h == SettingsHit::ScrollMinus)
+                    .map(|(_, r)| *r)
+                    .expect("ScrollMinus in General focus_order");
+                assert!(scroll_rect.left <= layout.scroll_minus.left.min(layout.scroll_plus.left));
+                assert!(
+                    scroll_rect.right >= layout.scroll_minus.right.max(layout.scroll_plus.right)
+                );
+            }
+
+            if tab == SettingsTab::TimeAdjustments {
+                let time_idx = order
+                    .iter()
+                    .position(|(h, _)| *h == SettingsHit::TimeRuleTimeMinus(0))
+                    .expect("TimeRuleTimeMinus(0) present");
+                assert_eq!(order[time_idx + 1].0, SettingsHit::TimeRuleEditTime(0));
+
+                let lon_idx = order
+                    .iter()
+                    .position(|(h, _)| *h == SettingsHit::SunCalcLonMinus)
+                    .expect("SunCalcLonMinus present");
+                assert_eq!(order[lon_idx + 1].0, SettingsHit::SunCalcEditCoords);
+            }
+
+            if tab == SettingsTab::Hotkeys {
+                let vcp_idx = order
+                    .iter()
+                    .position(|(h, _)| *h == SettingsHit::HotkeyPresetMinus(1))
+                    .expect("HotkeyPresetMinus(1) present");
+                assert_eq!(order[vcp_idx + 1].0, SettingsHit::HotkeyEditVcp(1));
+            }
+        }
+
+        // Verify all 18 composite stepper stops appear across the 5 tabs.
+        assert!(
+            seen_minus.len() >= 18,
+            "expected all 18 composite stepper stops, saw {}",
+            seen_minus.len()
+        );
+
+        // clamp_settings_focus maps LanguageOption(_) -> LanguageSelector when closed,
+        // and maps + stepper hits to their canonical - hit.
+        let gen_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::General,
+            1,
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        assert_eq!(
+            clamp_settings_focus(SettingsHit::LanguageOption(2), &gen_layout, &settings),
+            SettingsHit::LanguageSelector
+        );
+        assert_eq!(
+            clamp_settings_focus(SettingsHit::ScrollPlus, &gen_layout, &settings),
+            SettingsHit::ScrollMinus
+        );
+    }
+
+    #[test]
+    fn panel_and_settings_reflow_cleanly_at_high_text_scale_without_overlap_or_clipping() {
+        assert_eq!(scaled_control_height(1.0), 24.0);
+        assert!(scaled_control_height(2.25) >= (12.0 * 2.25 * 1.15));
+
+        let mut flow = FlowRow::new(10.0, 20.0, 200.0, 8.0, 8.0);
+        let grp = flow.place_group(
+            &[30.0, 40.0],
+            FlowGroupSpec {
+                inner_gap: 6.0,
+                height: 34.0,
+            },
+        );
+        assert_eq!(grp.len(), 2);
+        assert!((grp[0].bottom - grp[0].top - 34.0).abs() < 0.01);
+        assert!((grp[1].left - grp[0].right - 6.0).abs() < 0.01);
+
+        let monitors = MonitorInfo::mock_monitors();
+        let mut settings = AppSettings::default();
+        let expanded: std::collections::HashSet<String> =
+            [monitors[0].id.clone()].into_iter().collect();
+
+        for compact in [false, true] {
+            settings.compact_panel = compact;
+            let mut prev_inputs_h = 0.0_f32;
+            for ts in [1.0_f32, 1.5, 2.0, 2.25] {
+                let w = panel_width_for_text_scale(ts);
+                let layout = PanelLayout::compute_for_indices_with_options(
+                    w,
+                    &monitors,
+                    &[0, 1],
+                    &expanded,
+                    &settings,
+                    None,
+                    ts,
+                    None,
+                    0.0,
+                    false,
+                );
+                assert_eq!(layout.rows.len(), 2);
+                for (i, row) in layout.rows.iter().enumerate() {
+                    assert!(
+                        row.name_rect.top >= 0.0,
+                        "negative row name_rect.top at ts={ts} compact={compact}"
+                    );
+                    assert!(
+                        row.brightness_slider.hit.top >= 0.0,
+                        "negative slider hit top at ts={ts} compact={compact}"
+                    );
+                    if i + 1 < layout.rows.len() {
+                        assert!(
+                            row.brightness_slider.hit.bottom
+                                <= layout.rows[i + 1].name_rect.top + 0.5,
+                            "row overlap at ts={ts} compact={compact}"
+                        );
+                    }
+                    if let Some(lbl) = row.inputs_label_rect {
+                        let h = lbl.bottom - lbl.top;
+                        if ts > 1.0 {
+                            assert!(
+                                h >= prev_inputs_h,
+                                "inputs_label_rect should grow with ts={ts}"
+                            );
+                        }
+                        prev_inputs_h = h;
+                    }
+                }
+
+                // Empty-state controls must have non-negative coordinates and stay above footer.
+                let empty = PanelLayout::compute_for_indices_with_options(
+                    w,
+                    &[],
+                    &[],
+                    &expanded,
+                    &settings,
+                    None,
+                    ts,
+                    None,
+                    0.0,
+                    false,
+                );
+                if let Some(retry) = empty.empty_retry_rect {
+                    assert!(retry.top >= 0.0 && retry.bottom <= empty.footer_rect.top + 0.5);
+                }
+                if let Some(link) = empty.empty_troubleshoot_rect {
+                    assert!(link.top >= 0.0 && link.bottom <= empty.footer_rect.top + 0.5);
+                }
+            }
+        }
+
+        // Settings fixed-height cards, section header/divider, and scroll budgets across all tabs at 150%/200%/225%.
+        let mut settings_with_items = settings.clone();
+        settings_with_items
+            .adjustment_times
+            .push(tt_core::AdjustmentTimeRule {
+                time: "21:00".to_string(),
+                brightness: 50,
+                enabled: true,
+                sun_event: None,
+                ..Default::default()
+            });
+        settings_with_items.hotkeys.push(tt_core::HotkeyBinding {
+            id: "hk-reflow".to_string(),
+            name: "VCP".to_string(),
+            accelerator: "Ctrl+Alt+V".to_string(),
+            action: "set_vcp".to_string(),
+            enabled: true,
+            vcp_code: Some(0x12),
+            vcp_value: Some(50),
+            ..Default::default()
+        });
+        let reflow_conflicts = [false];
+        for &tab in &SettingsTab::ALL {
+            let base = SettingsLayout::compute_with_empty_reason(
+                720.0,
+                500.0,
+                tab,
+                1,
+                None,
+                settings_with_items.adjustment_times.len(),
+                settings_with_items.hotkeys.len(),
+                &reflow_conflicts,
+                0.0,
+                false,
+                false,
+                1.0,
+                false,
+                false,
+            );
+            for (w, h) in [(560.0_f32, 400.0_f32), (720.0, 500.0)] {
+                for ts in [1.5_f32, 2.0, 2.25] {
+                    for is_rtl in [false, true] {
+                        let layout = SettingsLayout::compute_with_empty_reason(
+                            w,
+                            h,
+                            tab,
+                            1,
+                            None,
+                            settings_with_items.adjustment_times.len(),
+                            settings_with_items.hotkeys.len(),
+                            &reflow_conflicts,
+                            0.0,
+                            false,
+                            false,
+                            ts,
+                            is_rtl,
+                            false,
+                        );
+                        assert!(layout.section_divider_y >= layout.section_title_rect.bottom - 0.5);
+                        assert!(layout.viewport.top >= layout.section_divider_y - 0.5);
+                        match tab {
+                            SettingsTab::Features => {
+                                assert!(layout.features_card_h > base.features_card_h);
+                            }
+                            SettingsTab::LightSensor => {
+                                assert!(layout.sensor_card_h > base.sensor_card_h);
+                            }
+                            SettingsTab::About => {
+                                assert!(layout.updates_card_h > base.updates_card_h);
+                                assert!(layout.memory_card_h > base.memory_card_h);
+                            }
+                            _ => {}
+                        }
+                        let scrolled = SettingsLayout::compute_with_empty_reason(
+                            w,
+                            h,
+                            tab,
+                            1,
+                            None,
+                            settings_with_items.adjustment_times.len(),
+                            settings_with_items.hotkeys.len(),
+                            &reflow_conflicts,
+                            layout.max_scroll,
+                            false,
+                            false,
+                            ts,
+                            is_rtl,
+                            false,
+                        );
+                        let focus_items = scrolled.focus_order(&settings_with_items);
+                        if let Some((last_hit, last_r)) = focus_items
+                            .iter()
+                            .rfind(|(hit, _)| is_scrollable_settings_hit(tab, *hit))
+                        {
+                            assert!(
+                                last_r.bottom <= scrolled.viewport.bottom + 2.0,
+                                "last scrollable control {last_hit:?} clipped at max_scroll on {tab:?} {w}x{h} ts={ts} rtl={is_rtl} (bottom={}, vp_bottom={})",
+                                last_r.bottom,
+                                scrolled.viewport.bottom
+                            );
+                        }
+                        for (hit, r) in &focus_items {
+                            if !is_scrollable_settings_hit(tab, *hit)
+                                && !matches!(hit, SettingsHit::Tab(_))
+                            {
+                                assert!(
+                                    r.top >= scrolled.viewport.bottom - 1.0
+                                        && r.bottom <= h + 1.0,
+                                    "pinned footer control {hit:?} out of bounds on {tab:?} {w}x{h} ts={ts} rtl={is_rtl} (rect={r:?}, vp_bottom={}, h={h})",
+                                    scrolled.viewport.bottom
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

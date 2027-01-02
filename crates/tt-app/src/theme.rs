@@ -370,11 +370,24 @@ pub fn build_high_contrast_palette_from_colors(
         } else {
             btn_text
         };
-    let hotkey_ring_border = if contrast_ratio(highlight, window) >= 3.0 {
+    let highlight_meets_3 = contrast_ratio(highlight, window) >= 3.0;
+    let accent_fill = if highlight_meets_3 {
         highlight
     } else {
         window_text
     };
+    let on_accent_fg = if highlight_meets_3 {
+        if contrast_ratio(highlight_text, accent_fill) >= 4.5 {
+            highlight_text
+        } else {
+            best_on_accent_fg(accent_fill)
+        }
+    } else if contrast_ratio(window, accent_fill) >= 4.5 {
+        window
+    } else {
+        best_on_accent_fg(accent_fill)
+    };
+    let hotkey_ring_border = accent_fill;
 
     Palette {
         is_dark,
@@ -403,12 +416,12 @@ pub fn build_high_contrast_palette_from_colors(
         row_hover_bg: btn_face,
         pill_bg: btn_face,
         pill_border: btn_text,
-        accent_fill: highlight,
-        accent_hover: highlight,
+        accent_fill,
+        accent_hover: accent_fill,
         accent_text: link,
         link_hover_fg,
         accent_subtle_bg: btn_face,
-        on_accent_fg: highlight_text,
+        on_accent_fg,
         status_ok: window_text,
         status_warn: link,
         status_warn_border: link,
@@ -485,12 +498,14 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
         let accent_subtle_bg = with_alpha(accent_fill, 0.18);
         let button_active_bg = with_alpha(accent_fill, 0.20);
         let row_hover_bg = rgba(0xFF, 0xFF, 0xFF, 0.055);
+        let badge_bg = rgba(0xFF, 0xFF, 0xFF, 0.09);
         let subtle_on_win = composite_over(accent_subtle_bg, window_bg_solid);
         let subtle_on_card = composite_over(accent_subtle_bg, card_bg_opaque);
         let subtle_on_sb = composite_over(accent_subtle_bg, sidebar_bg_solid);
         let active_on_win = composite_over(button_active_bg, window_bg_solid);
         let active_on_card = composite_over(button_active_bg, card_bg_opaque);
         let active_on_sb = composite_over(button_active_bg, sidebar_bg_solid);
+        let badge_on_card = composite_over(badge_bg, card_bg_opaque);
         let row_hover_on_win = composite_over(row_hover_bg, window_bg_solid);
         let row_hover_on_card = composite_over(row_hover_bg, card_bg_opaque);
         let row_hover_on_sb = composite_over(row_hover_bg, sidebar_bg_solid);
@@ -509,6 +524,7 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
                 active_on_win,
                 active_on_card,
                 active_on_sb,
+                badge_on_card,
             ],
             4.5,
             false,
@@ -583,7 +599,7 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
             danger_hover_bg: rgba(0xC4, 0x2B, 0x1C, 0.35),
             danger_hover_fg: status_err,
             hotkey_ring_border: accent_fill,
-            badge_bg: rgba(0xFF, 0xFF, 0xFF, 0.09),
+            badge_bg,
             tooltip_bg: rgba(0x2B, 0x2B, 0x2B, 0.96),
             toggle_off_bg: rgba(0xFF, 0xFF, 0xFF, 0.06),
             toggle_off_border: rgba(0xFF, 0xFF, 0xFF, 0.56),
@@ -599,12 +615,14 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
         let accent_subtle_bg = with_alpha(accent_fill, 0.14);
         let button_active_bg = with_alpha(accent_fill, 0.15);
         let row_hover_bg = rgba(0x00, 0x00, 0x00, 0.045);
+        let badge_bg = rgba(0x00, 0x00, 0x00, 0.06);
         let subtle_on_win = composite_over(accent_subtle_bg, window_bg_solid);
         let subtle_on_card = composite_over(accent_subtle_bg, card_bg_opaque);
         let subtle_on_sb = composite_over(accent_subtle_bg, sidebar_bg_solid);
         let active_on_win = composite_over(button_active_bg, window_bg_solid);
         let active_on_card = composite_over(button_active_bg, card_bg_opaque);
         let active_on_sb = composite_over(button_active_bg, sidebar_bg_solid);
+        let badge_on_card = composite_over(badge_bg, card_bg_opaque);
         let row_hover_on_win = composite_over(row_hover_bg, window_bg_solid);
         let row_hover_on_card = composite_over(row_hover_bg, card_bg_opaque);
         let row_hover_on_sb = composite_over(row_hover_bg, sidebar_bg_solid);
@@ -623,6 +641,7 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
                 active_on_win,
                 active_on_card,
                 active_on_sb,
+                badge_on_card,
             ],
             4.5,
             false,
@@ -698,7 +717,7 @@ pub fn build_palette(is_dark: bool, accent_rgb: (u8, u8, u8)) -> Palette {
             danger_hover_bg: rgba(0xC4, 0x2B, 0x1C, 0.16),
             danger_hover_fg,
             hotkey_ring_border: accent_fill,
-            badge_bg: rgba(0x00, 0x00, 0x00, 0.06),
+            badge_bg,
             tooltip_bg: rgba(0xFF, 0xFF, 0xFF, 0.96),
             toggle_off_bg: rgba(0x00, 0x00, 0x00, 0.04),
             toggle_off_border: rgba(0x00, 0x00, 0x00, 0.50),
@@ -1026,6 +1045,7 @@ mod tests {
             (0x00, 0xCC, 0x6A), // Mint Green
             (0xFF, 0xB9, 0x00), // Gold
             (0xE7, 0x48, 0x56), // Red
+            (0xE8, 0x11, 0x23), // Windows Red
             (0x88, 0x17, 0x98), // Purple
             (0xFF, 0xFF, 0x00), // Extreme Yellow
             (0x10, 0x10, 0x10), // Extreme Dark
@@ -1036,6 +1056,12 @@ mod tests {
             for accent in accents {
                 let p = build_palette(is_dark, accent);
                 let card_opaque = composite_over(p.card_bg, p.window_bg_solid);
+                let badge_on_card = composite_over(p.badge_bg, card_opaque);
+                assert!(
+                    contrast_ratio(p.accent_text, badge_on_card) >= 4.5,
+                    "accent_text on badge_on_card failed ({:.2}:1) is_dark={is_dark} accent={accent:?}",
+                    contrast_ratio(p.accent_text, badge_on_card)
+                );
                 let surfaces = [p.window_bg_solid, card_opaque, p.sidebar_bg_solid];
 
                 for bg in surfaces {
@@ -1137,6 +1163,28 @@ mod tests {
                 rgb(0x67, 0x67, 0x67),
                 rgb(0x1C, 0x5E, 0x75),
             ),
+            (
+                "High Contrast #1",
+                rgb(0x00, 0x00, 0x00),
+                rgb(0xFF, 0xFF, 0x00),
+                rgb(0x00, 0x00, 0xFF),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x00, 0x00, 0x00),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x00, 0xFF, 0x00),
+                rgb(0xFF, 0xFF, 0x00),
+            ),
+            (
+                "High Contrast #2",
+                rgb(0x00, 0x00, 0x00),
+                rgb(0x00, 0xFF, 0x00),
+                rgb(0x00, 0x00, 0xFF),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x00, 0x00, 0x00),
+                rgb(0x00, 0xFF, 0x00),
+                rgb(0x00, 0xFF, 0xFF),
+                rgb(0xFF, 0xFF, 0x00),
+            ),
         ];
 
         for (name, win, win_txt, hi, hi_txt, btn_f, btn_t, gray, hot) in themes {
@@ -1194,6 +1242,16 @@ mod tests {
             assert!(
                 contrast_ratio(p.hotkey_ring_border, p.window_bg_solid) >= 3.0,
                 "{name}: hotkey_ring_border"
+            );
+            assert!(
+                contrast_ratio(p.accent_fill, p.window_bg_solid) >= 3.0,
+                "{name}: accent_fill ({:.2}:1)",
+                contrast_ratio(p.accent_fill, p.window_bg_solid)
+            );
+            assert!(
+                contrast_ratio(p.accent_hover, p.window_bg_solid) >= 3.0,
+                "{name}: accent_hover ({:.2}:1)",
+                contrast_ratio(p.accent_hover, p.window_bg_solid)
             );
         }
     }

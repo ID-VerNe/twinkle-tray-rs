@@ -1,10 +1,11 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Rect, Role,
     Toggled, Tree, TreeUpdate,
 };
+use tt_automation::light_sensor::SensorError;
 use tt_core::{
     resolve_remap, AppSettings, AutomationPriority, BackdropMode, MonitorInfo, OverlayStyle,
     ScheduleTransitionSpeed, TaskbarScrollMode, ThemeMode, TrayMiddleClickAction,
@@ -15,7 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::ipc::WorkerStatus;
 use crate::renderer::{
-    format_input_source_short, hotkey_action_label, is_monitor_locked, normalize_bcp47_locale,
+    format_input_source_short, format_sensor_error, format_sensor_polling_summary,
+    format_sensor_reading_line, hotkey_action_label, is_monitor_locked, normalize_bcp47_locale,
     panel_footer_title, EmptyDisplayReason, HotkeyRegStatus, IntroHit, IntroLayout, PanelBanner,
     PanelHit, PanelLayout, PanelStrings, SettingsHit, SettingsLayout, SettingsTab,
     ACTIVE_MONITOR_TARGET,
@@ -33,6 +35,8 @@ pub const SETTINGS_RESET_ALERT_ID: NodeId = NodeId(0x2000_0005);
 pub const SETTINGS_HOTKEY_CAPTURE_ALERT_ID: NodeId = NodeId(0x2000_0006);
 pub const SETTINGS_MONITORS_EMPTY_GROUP_ID: NodeId = NodeId(0x2000_0007);
 pub const SETTINGS_MONITORS_EMPTY_LABEL_ID: NodeId = NodeId(0x2000_0008);
+pub const SETTINGS_SENSOR_STATUS_ID: NodeId = NodeId(0x2000_0009);
+pub const SETTINGS_SENSOR_ALERT_ID: NodeId = NodeId(0x2000_000A);
 pub const OVERLAY_ROOT_ID: NodeId = NodeId(0x3000_0001);
 pub const OVERLAY_STATUS_ID: NodeId = NodeId(0x3000_0002);
 pub const INTRO_ROOT_ID: NodeId = NodeId(0x4000_0001);
@@ -309,6 +313,9 @@ pub struct SettingsA11yContext<'a> {
     pub hotkey_statuses: &'a [HotkeyRegStatus],
     pub reset_confirm_pending: bool,
     pub language_dropdown_open: bool,
+    pub expanded_time_rules: Option<&'a HashSet<usize>>,
+    pub current_lux: Option<f64>,
+    pub current_sensor_error: Option<&'a SensorError>,
     pub language_tag: &'a str,
 }
 
@@ -322,6 +329,9 @@ impl Default for SettingsA11yContext<'_> {
             hotkey_statuses: &[],
             reset_confirm_pending: false,
             language_dropdown_open: false,
+            expanded_time_rules: None,
+            current_lux: None,
+            current_sensor_error: None,
             language_tag: "en",
         }
     }
@@ -629,6 +639,17 @@ fn format_cycle_preset(levels: &[u8]) -> String {
         .map(|v| format!("{v}%"))
         .collect::<Vec<_>>()
         .join(" / ")
+}
+
+/// Returns `(min, max)` numeric bounds for the canonical `-` hit of any of the 18 Settings
+/// composite steppers, for keyboard `VK_HOME` / `VK_END` handling.
+pub fn stepper_bounds_for_minus(
+    hit: SettingsHit,
+    settings: &AppSettings,
+    monitors: &[MonitorInfo],
+    strings: &PanelStrings,
+) -> Option<(f64, f64)> {
+    stepper_spec_for_minus(hit, settings, monitors, strings).map(|spec| (spec.min, spec.max))
 }
 
 fn stepper_spec_for_minus(
@@ -1419,15 +1440,20 @@ pub fn build_settings_tree_update(
     while idx < order.len() {
         let (hit, r) = order[idx];
 
-        // Composite Role::SpinButton for every (Minus, Plus) stepper pair.
-        if let Some(spec) = stepper_spec_for_minus(hit, settings, monitors, strings)
-            && let Some(&(next_hit, next_r)) = order.get(idx + 1)
-            && next_hit == spec.plus_hit
-        {
+        // Composite Role::SpinButton for every Settings stepper (single composite focus stop,
+        // or defensive fallback if an adjacent `+` entry is ever present).
+        if let Some(spec) = stepper_spec_for_minus(hit, settings, monitors, strings) {
+            let (bounds_rect, advance) = if let Some(&(next_hit, next_r)) = order.get(idx + 1)
+                && next_hit == spec.plus_hit
+            {
+                (union_rects(&[r, next_r]), 2)
+            } else {
+                (r, 1)
+            };
             let id = settings_hit_node_id(hit);
             let mut n = Node::new(Role::SpinButton);
             n.set_label(spec.label);
-            n.set_bounds(builder.bounds(union_rects(&[r, next_r])));
+            n.set_bounds(builder.bounds(bounds_rect));
             n.set_numeric_value(spec.value);
             n.set_min_numeric_value(spec.min);
             n.set_max_numeric_value(spec.max);
@@ -1441,7 +1467,7 @@ pub fn build_settings_tree_update(
             n.add_action(Action::SetValue);
             builder.register_node(id, hit, n);
             builder.root_children.push(id);
-            idx += 2;
+            idx += advance;
             continue;
         }
 
@@ -1460,6 +1486,30 @@ pub fn build_settings_tree_update(
             SettingsHit::LanguageSelector => {
                 n.set_value(current_language_label(settings, strings));
                 n.set_expanded(ctx.language_dropdown_open);
+            }
+            SettingsHit::TimeRuleMonitorsToggle(i) => {
+                let is_expanded = ctx.expanded_time_rules.is_some_and(|set| set.contains(&i));
+                n.set_expanded(is_expanded);
+            }
+            SettingsHit::TimeRuleEditTime(i) => {
+                if let Some(rule) = settings.adjustment_times.get(i) {
+                    n.set_value(rule.time.as_str());
+                }
+            }
+            SettingsHit::SunCalcEditCoords => {
+                n.set_value(format!(
+                    "{:.2}°, {:.2}°",
+                    settings.suncalc_lat, settings.suncalc_lon
+                ));
+            }
+            SettingsHit::HotkeyEditVcp(i) => {
+                if let Some(hk) = settings.hotkeys.get(i) {
+                    n.set_value(format!(
+                        "0x{:02X}={}",
+                        hk.vcp_code.unwrap_or(0x12),
+                        hk.vcp_value.unwrap_or(50)
+                    ));
+                }
             }
             SettingsHit::HotkeyBadge(i) => {
                 if ctx.capturing_hotkey == Some(i) {
@@ -1606,6 +1656,34 @@ pub fn build_settings_tree_update(
                 alert.set_bounds(builder.bounds(bounds));
                 builder.push_static(id, alert);
             }
+        }
+    }
+
+    // Light Sensor live reading & polling summary (Role::Status, Live::Polite)
+    // plus localized SensorError alert (Role::Alert, Live::Assertive).
+    if layout.active_tab == SettingsTab::LightSensor {
+        let card_top = layout.sensor_max_bright_minus.bottom + 14.0;
+        let sensor_card = D2D_RECT_F {
+            left: layout.content_left,
+            top: card_top,
+            right: layout.content_right,
+            bottom: card_top + layout.sensor_card_h,
+        };
+        let reading_line =
+            format_sensor_reading_line(ctx.current_lux, ctx.current_sensor_error, strings);
+        let poll_summary = format_sensor_polling_summary(&settings.light_sensor, strings);
+        let mut sensor_status = Node::new(Role::Status);
+        sensor_status.set_label(format!("{reading_line}. {poll_summary}"));
+        sensor_status.set_live(Live::Polite);
+        sensor_status.set_bounds(builder.bounds(sensor_card));
+        builder.push_static(SETTINGS_SENSOR_STATUS_ID, sensor_status);
+
+        if let Some(err) = ctx.current_sensor_error {
+            let mut sensor_alert = Node::new(Role::Alert);
+            sensor_alert.set_label(format_sensor_error(err, strings));
+            sensor_alert.set_live(Live::Assertive);
+            sensor_alert.set_bounds(builder.bounds(sensor_card));
+            builder.push_static(SETTINGS_SENSOR_ALERT_ID, sensor_alert);
         }
     }
 
@@ -3563,6 +3641,243 @@ mod tests {
             assert!(node.supports_action(Action::SetValue));
             assert!(node.supports_action(Action::Increment));
             assert!(node.supports_action(Action::Decrement));
+        }
+    }
+
+    #[test]
+    fn time_rule_disclosure_and_edit_buttons_expose_expanded_and_value_in_uia() {
+        let monitors = MonitorInfo::mock_monitors();
+        let settings = AppSettings {
+            suncalc_lat: 37.77,
+            suncalc_lon: -122.42,
+            adjustment_times: vec![AdjustmentTimeRule {
+                time: "18:30".into(),
+                brightness: 45,
+                enabled: true,
+                ..Default::default()
+            }],
+            hotkeys: vec![HotkeyBinding {
+                id: "hk_vcp".into(),
+                name: "VCP".into(),
+                accelerator: "Ctrl+Alt+V".into(),
+                action: "set_vcp".into(),
+                vcp_code: Some(0x10),
+                vcp_value: Some(75),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let strings = PanelStrings::default();
+
+        // Collapsed time rule disclosure
+        let collapsed_set: HashSet<usize> = HashSet::new();
+        let time_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::TimeAdjustments,
+            monitors.len(),
+            settings.adjustment_times.len(),
+            0,
+            &[false],
+            0.0,
+            false,
+            false,
+        );
+        let ctx_collapsed = SettingsA11yContext {
+            expanded_time_rules: Some(&collapsed_set),
+            ..Default::default()
+        };
+        let (u_collapsed, _) = build_settings_tree_update(
+            &time_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &ctx_collapsed,
+            &strings,
+            96.0,
+        );
+        assert_eq!(
+            find_node(
+                &u_collapsed,
+                settings_hit_node_id(SettingsHit::TimeRuleMonitorsToggle(0))
+            )
+            .is_expanded(),
+            Some(false)
+        );
+        assert_eq!(
+            find_node(
+                &u_collapsed,
+                settings_hit_node_id(SettingsHit::TimeRuleEditTime(0))
+            )
+            .value(),
+            Some("18:30")
+        );
+        let coords_val = find_node(
+            &u_collapsed,
+            settings_hit_node_id(SettingsHit::SunCalcEditCoords),
+        )
+        .value()
+        .expect("SunCalcEditCoords value");
+        assert!(coords_val.contains("37.77") && coords_val.contains("-122.42"));
+
+        // Expanded time rule disclosure
+        let expanded_set: HashSet<usize> = [0].into_iter().collect();
+        let time_layout_exp = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::TimeAdjustments,
+            monitors.len(),
+            settings.adjustment_times.len(),
+            0,
+            &[true],
+            0.0,
+            false,
+            false,
+        );
+        let ctx_expanded = SettingsA11yContext {
+            expanded_time_rules: Some(&expanded_set),
+            ..Default::default()
+        };
+        let (u_expanded, _) = build_settings_tree_update(
+            &time_layout_exp,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &ctx_expanded,
+            &strings,
+            96.0,
+        );
+        assert_eq!(
+            find_node(
+                &u_expanded,
+                settings_hit_node_id(SettingsHit::TimeRuleMonitorsToggle(0))
+            )
+            .is_expanded(),
+            Some(true)
+        );
+
+        // HotkeyEditVcp value
+        let hk_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Hotkeys,
+            monitors.len(),
+            0,
+            settings.hotkeys.len(),
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (hk_u, _) = build_settings_tree_update(
+            &hk_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        let vcp_val = find_node(&hk_u, settings_hit_node_id(SettingsHit::HotkeyEditVcp(0)))
+            .value()
+            .expect("HotkeyEditVcp value");
+        assert!(vcp_val.contains("0x10") && vcp_val.contains("75"));
+    }
+
+    #[test]
+    fn light_sensor_uia_exposes_polite_status_and_assertive_alerts_for_all_sensor_errors() {
+        let monitors = MonitorInfo::mock_monitors();
+        let settings = AppSettings::default();
+        let strings = PanelStrings::default();
+        let layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::LightSensor,
+            monitors.len(),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+
+        // Live lux reading: polite status present, no alert.
+        let ctx_live = SettingsA11yContext {
+            current_lux: Some(245.6),
+            current_sensor_error: None,
+            ..Default::default()
+        };
+        let (u_live, _) = build_settings_tree_update(
+            &layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &ctx_live,
+            &strings,
+            96.0,
+        );
+        let status_live = find_node(&u_live, SETTINGS_SENSOR_STATUS_ID);
+        assert_eq!(status_live.role(), Role::Status);
+        assert_eq!(status_live.live(), Some(Live::Polite));
+        assert!(status_live
+            .label()
+            .unwrap_or_default()
+            .contains("245.6 lux"));
+        assert!(
+            !u_live
+                .nodes
+                .iter()
+                .any(|(id, _)| *id == SETTINGS_SENSOR_ALERT_ID),
+            "no sensor alert when reading is healthy"
+        );
+
+        // Unavailable (None / None): polite status present, no alert.
+        let (u_none, _) = build_settings_tree_update(
+            &layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &SettingsA11yContext::default(),
+            &strings,
+            96.0,
+        );
+        let status_none = find_node(&u_none, SETTINGS_SENSOR_STATUS_ID);
+        assert_eq!(status_none.role(), Role::Status);
+        assert_eq!(status_none.live(), Some(Live::Polite));
+        assert!(!u_none
+            .nodes
+            .iter()
+            .any(|(id, _)| *id == SETTINGS_SENSOR_ALERT_ID));
+
+        // All 5 SensorError variants emit assertive Role::Alert.
+        let all_errors = [
+            SensorError::Unavailable,
+            SensorError::PermissionDenied,
+            SensorError::Disconnected,
+            SensorError::ReadFailed("COM error".into()),
+            SensorError::InvalidReading(f64::NAN),
+        ];
+        for err in &all_errors {
+            let ctx_err = SettingsA11yContext {
+                current_lux: None,
+                current_sensor_error: Some(err),
+                ..Default::default()
+            };
+            let (u_err, _) = build_settings_tree_update(
+                &layout,
+                &settings,
+                &monitors,
+                SettingsHit::None,
+                &ctx_err,
+                &strings,
+                96.0,
+            );
+            let alert = find_node(&u_err, SETTINGS_SENSOR_ALERT_ID);
+            assert_eq!(alert.role(), Role::Alert);
+            assert_eq!(alert.live(), Some(Live::Assertive));
+            assert_eq!(alert.label(), Some(format_sensor_error(err, &strings)));
         }
     }
 }
