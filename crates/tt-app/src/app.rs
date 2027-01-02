@@ -117,11 +117,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::a11y_tree::{
     bcp47_language_tag, build_intro_tree_update, build_overlay_tree_update,
-    build_panel_tree_update, build_settings_tree_update, settings_tab_selected_fixup,
-    should_run_a11y_refresh, stepper_plus_for_minus, A11yActionQueue, A11yDirtyFlags,
-    A11yWindowKind, DeferredActivationHandler, OverlayA11yContext, PanelA11yContext,
-    SettingsA11yContext, HOTKEY_CYCLE_PROFILES, INTRO_ROOT_ID, OVERLAY_ROOT_ID, PANEL_ROOT_ID,
-    SETTINGS_ROOT_ID,
+    build_panel_tree_update, build_settings_tree_update, canonical_settings_focus_hit,
+    settings_tab_selected_fixup, should_run_a11y_refresh, stepper_bounds_for_minus,
+    stepper_plus_for_minus, A11yActionQueue, A11yDirtyFlags, A11yWindowKind,
+    DeferredActivationHandler, OverlayA11yContext, PanelA11yContext, SettingsA11yContext,
+    HOTKEY_CYCLE_PROFILES, INTRO_ROOT_ID, OVERLAY_ROOT_ID, PANEL_ROOT_ID, SETTINGS_ROOT_ID,
 };
 
 use crate::ipc::{
@@ -133,8 +133,9 @@ use crate::memory::{
 use crate::renderer::{
     clamp_panel_focus, clamp_settings_focus, classify_monitors_tab_empty_state,
     compute_scroll_for_rect, draw_brightness_panel, draw_intro, draw_overlay_with_rtl,
-    draw_settings_window, footer_tooltip_text, hotkey_action_has_preset, hotkey_action_has_target,
-    intro_dimensions, is_scrollable_settings_hit, overlay_dimensions, panel_width_for_text_scale,
+    draw_settings_window, footer_tooltip_text, format_sensor_error, format_sensor_reading_line,
+    hotkey_action_has_preset, hotkey_action_has_target, intro_dimensions,
+    is_scrollable_settings_hit, overlay_dimensions, panel_width_for_text_scale,
     resolve_active_footer_tooltip, step_focus_index, BannerSeverity, BrushCache, HotkeyRegStatus,
     IntroHit, IntroLayout, IntroRenderState, PanelBanner, PanelHit, PanelLayout, PanelLayoutCache,
     PanelRenderState, PanelStrings, RenderResources, SettingsHit, SettingsLayout,
@@ -601,6 +602,7 @@ enum DeferredAction {
     ShowPanel { activate: bool },
     ResizePanelIfVisible,
     ResizeIntroIfVisible,
+    ResizeOverlayIfVisible,
     HidePanel,
     ShowOverlay,
     HideOverlay,
@@ -612,6 +614,7 @@ enum DeferredAction {
     RenderPanel,
     RenderSettings,
     RenderIntro,
+    RenderOverlay,
     ShowTrayMenu { panel_visible: bool },
     SyncAutomationTimer,
     SyncTransitionTimer,
@@ -636,6 +639,113 @@ impl RenderTargetSlot {
         // Drop device-dependent brushes strictly before releasing the render target.
         self.brushes.clear();
         self.rt = None;
+    }
+}
+
+const SENSOR_A11Y_LUX_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct SensorA11yThrottle {
+    last_lux_text: Option<String>,
+    last_error: Option<SensorError>,
+    last_announced_at: Option<Instant>,
+}
+
+impl SensorA11yThrottle {
+    fn should_announce(
+        &mut self,
+        lux: Option<f64>,
+        error: Option<&SensorError>,
+        now: Instant,
+    ) -> bool {
+        let next_err = error.cloned();
+        let err_changed = self.last_error != next_err;
+        let next_lux_text = lux.map(|v| format!("{v:.1}"));
+        if err_changed {
+            self.last_error = next_err;
+            self.last_lux_text = next_lux_text;
+            self.last_announced_at = Some(now);
+            return true;
+        }
+        if next_err.is_some() {
+            return false;
+        }
+        if self.last_lux_text == next_lux_text {
+            return false;
+        }
+        let cooldown_elapsed = self
+            .last_announced_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= SENSOR_A11Y_LUX_COOLDOWN);
+        if cooldown_elapsed {
+            self.last_lux_text = next_lux_text;
+            self.last_announced_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepperKeyAction {
+    Increment,
+    Decrement,
+    Home,
+    End,
+}
+
+fn classify_stepper_key(vk: u32, is_rtl: bool) -> Option<StepperKeyAction> {
+    if vk == VK_UP.0 as u32 {
+        Some(StepperKeyAction::Increment)
+    } else if vk == VK_DOWN.0 as u32 {
+        Some(StepperKeyAction::Decrement)
+    } else if vk == VK_RIGHT.0 as u32 {
+        Some(if is_rtl {
+            StepperKeyAction::Decrement
+        } else {
+            StepperKeyAction::Increment
+        })
+    } else if vk == VK_LEFT.0 as u32 {
+        Some(if is_rtl {
+            StepperKeyAction::Increment
+        } else {
+            StepperKeyAction::Decrement
+        })
+    } else if vk == VK_HOME.0 as u32 {
+        Some(StepperKeyAction::Home)
+    } else if vk == VK_END.0 as u32 {
+        Some(StepperKeyAction::End)
+    } else {
+        None
+    }
+}
+
+fn active_language_option_index(settings: &AppSettings) -> usize {
+    if settings.language.eq_ignore_ascii_case("system") {
+        return 0;
+    }
+    tt_i18n::LANGUAGES
+        .iter()
+        .position(|lang| lang.code.eq_ignore_ascii_case(&settings.language))
+        .map_or(0, |idx| idx + 1)
+}
+
+fn step_language_option(current: usize, total: usize, vk: u32) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let last = total - 1;
+    let clamped = current.min(last);
+    if vk == VK_UP.0 as u32 {
+        Some(clamped.saturating_sub(1))
+    } else if vk == VK_DOWN.0 as u32 {
+        Some((clamped + 1).min(last))
+    } else if vk == VK_HOME.0 as u32 {
+        Some(0)
+    } else if vk == VK_END.0 as u32 {
+        Some(last)
+    } else {
+        None
     }
 }
 
@@ -1037,6 +1147,7 @@ struct AppState {
     worker_mem: Option<MemoryStats>,
     current_lux: Option<f64>,
     current_sensor_error: Option<SensorError>,
+    sensor_a11y_throttle: SensorA11yThrottle,
     lux_smoother: LuxSmoother,
     last_sensor_target: HashMap<String, u8>,
     manual_sensor_overrides: HashMap<String, ManualSensorOverride>,
@@ -1756,11 +1867,13 @@ impl AppState {
         if scale_changed || locale_changed {
             acts.push(DeferredAction::ResizePanelIfVisible);
             acts.push(DeferredAction::ResizeIntroIfVisible);
+            acts.push(DeferredAction::ResizeOverlayIfVisible);
         }
         if scale_changed || locale_changed || palette_changed {
             acts.push(DeferredAction::RenderPanel);
             acts.push(DeferredAction::RenderSettings);
             acts.push(DeferredAction::RenderIntro);
+            acts.push(DeferredAction::RenderOverlay);
         }
         acts
     }
@@ -1772,9 +1885,11 @@ impl AppState {
         vec![
             DeferredAction::ResizePanelIfVisible,
             DeferredAction::ResizeIntroIfVisible,
+            DeferredAction::ResizeOverlayIfVisible,
             DeferredAction::RenderPanel,
             DeferredAction::RenderSettings,
             DeferredAction::RenderIntro,
+            DeferredAction::RenderOverlay,
         ]
     }
 
@@ -3349,16 +3464,22 @@ impl AppState {
         let update_status = &self.update_status;
         let catalog = &self.catalog;
         let language_dropdown_open = self.language_dropdown_open;
+        let expanded_time_rules = &self.expanded_time_rules;
+        let current_lux = self.current_lux;
+        let current_sensor_error = self.current_sensor_error.as_ref();
         let focused = self.settings_focus;
         let strings = &self.panel_strings;
         let a11y_settings_map = &mut self.a11y_settings_map;
         self.a11y_settings.as_mut().and_then(|adapter| {
             adapter.update_if_active(|| {
                 let dpi = window_dpi(settings_hwnd);
+                let sensor_status = (active_tab == SettingsTab::LightSensor)
+                    .then_some((current_lux, current_sensor_error));
                 let live_status = settings_live_status_text_for(
                     active_warning,
                     report_status,
                     update_status,
+                    sensor_status,
                     catalog,
                     strings,
                 );
@@ -3371,6 +3492,9 @@ impl AppState {
                     hotkey_statuses,
                     reset_confirm_pending,
                     language_dropdown_open,
+                    expanded_time_rules: Some(expanded_time_rules),
+                    current_lux,
+                    current_sensor_error,
                     language_tag: catalog.code(),
                 };
                 let (mut update, map) = build_settings_tree_update(
@@ -4681,22 +4805,25 @@ impl AppState {
         self.current_lux = next_lux;
         self.current_sensor_error = next_err;
 
+        if ui_changed && self.settings_tab == SettingsTab::LightSensor {
+            self.invalidate_settings();
+            if self.sensor_a11y_throttle.should_announce(
+                self.current_lux,
+                self.current_sensor_error.as_ref(),
+                Instant::now(),
+            ) {
+                self.schedule_a11y_sync(A11yWindowKind::Settings);
+            }
+        }
+
         if self
             .lifecycle
             .is_automation_paused(self.settings.disable_on_lock_screen)
         {
-            return if ui_changed && self.settings_tab == SettingsTab::LightSensor {
-                vec![DeferredAction::RenderSettings]
-            } else {
-                Vec::new()
-            };
+            return Vec::new();
         }
         let sensor_target = self.sensor_target_from_lux(self.current_lux);
-        let mut acts = self.apply_automation_arbitration(sensor_target);
-        if ui_changed && self.settings_tab == SettingsTab::LightSensor {
-            acts.push(DeferredAction::RenderSettings);
-        }
-        acts
+        self.apply_automation_arbitration(sensor_target)
     }
 
     fn run_automation_tick(&mut self) -> Vec<DeferredAction> {
@@ -5914,6 +6041,36 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                     }
                 }
             }
+            DeferredAction::ResizeOverlayIfVisible => {
+                let visible = state
+                    .try_borrow()
+                    .ok()
+                    .map(|s| unsafe { IsWindowVisible(s.overlay_hwnd).as_bool() })
+                    .unwrap_or(false);
+                if visible {
+                    let params = state
+                        .try_borrow()
+                        .ok()
+                        .and_then(|s| s.compute_overlay_rect());
+                    if let Some((ov_hwnd, x, y, w, h, _timeout)) = params {
+                        unsafe {
+                            let _ = SetWindowPos(ov_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                        }
+                        let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
+                            resize_rt(&mut s.overlay_rt, ov_hwnd);
+                            s.paint_overlay();
+                            s.sync_overlay_a11y()
+                        } else {
+                            None
+                        };
+                        if let Some(ev) = a11y_ev {
+                            ev.raise();
+                        }
+                    } else {
+                        execute_actions(state, vec![DeferredAction::HideOverlay]);
+                    }
+                }
+            }
             DeferredAction::HidePanel => {
                 let hwnd = match state.try_borrow() {
                     Ok(s) => s.panel_hwnd,
@@ -6153,6 +6310,21 @@ fn execute_actions(state: &RefCell<AppState>, actions: Vec<DeferredAction>) {
                 let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
                     s.paint_intro();
                     s.sync_intro_a11y()
+                } else {
+                    None
+                };
+                if let Some(ev) = a11y_ev {
+                    ev.raise();
+                }
+            }
+            DeferredAction::RenderOverlay => {
+                let a11y_ev = if let Ok(mut s) = state.try_borrow_mut() {
+                    if unsafe { IsWindowVisible(s.overlay_hwnd).as_bool() } {
+                        s.paint_overlay();
+                        s.sync_overlay_a11y()
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -6580,6 +6752,7 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             worker_mem: None,
             current_lux: None,
             current_sensor_error: None,
+            sensor_a11y_throttle: SensorA11yThrottle::default(),
             lux_smoother: LuxSmoother::new(SENSOR_SMOOTHING_WINDOW),
             last_sensor_target: HashMap::new(),
             manual_sensor_overrides: HashMap::new(),
@@ -7156,19 +7329,28 @@ unsafe fn dispatch_app_wnd_proc(
                 }
             },
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => match window {
-                DesktopWindow::Panel => {
+                DesktopWindow::Panel | DesktopWindow::Overlay => {
                     let area = decode_setting_change_area(msg, lparam);
                     let mask = classify_setting_broadcast(msg, wparam.0, area.as_deref());
                     if !mask.is_empty()
                         && let Ok(mut s) = state.try_borrow_mut()
                     {
                         s.pending_setting_refresh.merge(mask);
-                        let _ =
-                            SetTimer(hwnd, TIMER_SETTING_CHANGE, SETTING_CHANGE_COALESCE_MS, None);
+                        let target_hwnd = if s.panel_hwnd.0.is_null() {
+                            hwnd
+                        } else {
+                            s.panel_hwnd
+                        };
+                        let _ = SetTimer(
+                            target_hwnd,
+                            TIMER_SETTING_CHANGE,
+                            SETTING_CHANGE_COALESCE_MS,
+                            None,
+                        );
                     }
                     LRESULT(0)
                 }
-                DesktopWindow::Overlay | DesktopWindow::Settings | DesktopWindow::Intro => {
+                DesktopWindow::Settings | DesktopWindow::Intro => {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
             },
@@ -8222,45 +8404,127 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             return DefWindowProcW(hwnd, msg, wparam, lparam);
                         }
-                        if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
-                            let delta = if vk == VK_UP.0 as u32 { -1 } else { 1 };
-                            let acts = state
+                        if vk == VK_UP.0 as u32
+                            || vk == VK_DOWN.0 as u32
+                            || vk == VK_LEFT.0 as u32
+                            || vk == VK_RIGHT.0 as u32
+                            || vk == VK_HOME.0 as u32
+                            || vk == VK_END.0 as u32
+                        {
+                            let (handled, acts) = state
                                 .try_borrow_mut()
                                 .ok()
                                 .map(|mut s| {
-                                    if let SettingsHit::Tab(cur_tab) = s.settings_focus {
-                                        let cur_idx =
-                                            SettingsTab::ALL.iter().position(|t| *t == cur_tab);
-                                        if let Some(next_idx) = step_focus_index(
-                                            SettingsTab::ALL.len(),
+                                    let canonical = canonical_settings_focus_hit(s.settings_focus);
+                                    if let Some(plus_hit) = stepper_plus_for_minus(canonical)
+                                        && let Some(action) =
+                                            classify_stepper_key(vk, s.catalog.is_rtl())
+                                    {
+                                        s.keyboard_focus_visible = true;
+                                        s.settings_focus = canonical;
+                                        let acts = match action {
+                                            StepperKeyAction::Increment => {
+                                                activate_settings_hit(&mut s, plus_hit)
+                                            }
+                                            StepperKeyAction::Decrement => {
+                                                activate_settings_hit(&mut s, canonical)
+                                            }
+                                            StepperKeyAction::Home => stepper_bounds_for_minus(
+                                                canonical,
+                                                &s.settings,
+                                                &s.monitors,
+                                                &s.panel_strings,
+                                            )
+                                            .map(|(min_v, _)| {
+                                                apply_settings_spinbutton_value(
+                                                    &mut s, canonical, min_v,
+                                                )
+                                            })
+                                            .unwrap_or_default(),
+                                            StepperKeyAction::End => stepper_bounds_for_minus(
+                                                canonical,
+                                                &s.settings,
+                                                &s.monitors,
+                                                &s.panel_strings,
+                                            )
+                                            .map(|(_, max_v)| {
+                                                apply_settings_spinbutton_value(
+                                                    &mut s, canonical, max_v,
+                                                )
+                                            })
+                                            .unwrap_or_default(),
+                                        };
+                                        return (true, acts);
+                                    }
+                                    if s.settings_focus == SettingsHit::LanguageSelector
+                                        && vk == VK_DOWN.0 as u32
+                                    {
+                                        s.language_dropdown_open = true;
+                                        s.settings_layout_cache.invalidate();
+                                        s.settings_focus = SettingsHit::LanguageOption(
+                                            active_language_option_index(&s.settings),
+                                        );
+                                        s.keyboard_focus_visible = true;
+                                        s.scroll_settings_focus_into_view();
+                                        return (true, vec![DeferredAction::RenderSettings]);
+                                    }
+                                    if let SettingsHit::LanguageOption(cur_idx) = s.settings_focus
+                                        && s.language_dropdown_open
+                                        && let Some(next_idx) = step_language_option(
                                             cur_idx,
-                                            delta < 0,
-                                        ) {
-                                            let next_tab = SettingsTab::ALL[next_idx];
-                                            s.settings_focus = SettingsHit::Tab(next_tab);
-                                            s.keyboard_focus_visible = true;
-                                            return activate_settings_hit(
-                                                &mut s,
-                                                SettingsHit::Tab(next_tab),
-                                            );
-                                        }
-                                    } else {
-                                        let max_scroll = s.settings_layout_cached().max_scroll;
-                                        if max_scroll > 0.0 {
-                                            let step = if delta < 0 { -36.0 } else { 36.0 };
-                                            let next =
-                                                (s.settings_scroll_y + step).clamp(0.0, max_scroll);
-                                            if (next - s.settings_scroll_y).abs() > 0.5 {
-                                                s.settings_scroll_y = next;
-                                                return vec![DeferredAction::RenderSettings];
+                                            tt_i18n::LANGUAGES.len() + 1,
+                                            vk,
+                                        )
+                                    {
+                                        s.settings_focus = SettingsHit::LanguageOption(next_idx);
+                                        s.keyboard_focus_visible = true;
+                                        s.scroll_settings_focus_into_view();
+                                        return (true, vec![DeferredAction::RenderSettings]);
+                                    }
+                                    if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                                        let delta = if vk == VK_UP.0 as u32 { -1 } else { 1 };
+                                        if let SettingsHit::Tab(cur_tab) = s.settings_focus {
+                                            let cur_idx =
+                                                SettingsTab::ALL.iter().position(|t| *t == cur_tab);
+                                            if let Some(next_idx) = step_focus_index(
+                                                SettingsTab::ALL.len(),
+                                                cur_idx,
+                                                delta < 0,
+                                            ) {
+                                                let next_tab = SettingsTab::ALL[next_idx];
+                                                s.settings_focus = SettingsHit::Tab(next_tab);
+                                                s.keyboard_focus_visible = true;
+                                                return (
+                                                    true,
+                                                    activate_settings_hit(
+                                                        &mut s,
+                                                        SettingsHit::Tab(next_tab),
+                                                    ),
+                                                );
+                                            }
+                                        } else {
+                                            let max_scroll = s.settings_layout_cached().max_scroll;
+                                            if max_scroll > 0.0 {
+                                                let step = if delta < 0 { -36.0 } else { 36.0 };
+                                                let next = (s.settings_scroll_y + step)
+                                                    .clamp(0.0, max_scroll);
+                                                if (next - s.settings_scroll_y).abs() > 0.5 {
+                                                    s.settings_scroll_y = next;
+                                                    return (
+                                                        true,
+                                                        vec![DeferredAction::RenderSettings],
+                                                    );
+                                                }
                                             }
                                         }
                                     }
-                                    Vec::new()
+                                    (false, Vec::new())
                                 })
-                                .unwrap_or_default();
+                                .unwrap_or((false, Vec::new()));
                             if !acts.is_empty() {
                                 execute_actions(state, acts);
+                            }
+                            if handled {
                                 return LRESULT(0);
                             }
                             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -8315,6 +8579,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                     if s.monitor_drag_source.take().is_some() {
                                         s.monitor_drag_target = None;
                                         let _ = ReleaseCapture();
+                                        vec![DeferredAction::RenderSettings]
+                                    } else if s.language_dropdown_open {
+                                        s.language_dropdown_open = false;
+                                        s.settings_focus = SettingsHit::LanguageSelector;
+                                        s.settings_layout_cache.invalidate();
+                                        s.scroll_settings_focus_into_view();
                                         vec![DeferredAction::RenderSettings]
                                     } else if s.reset_confirm_pending {
                                         s.reset_confirm_pending = false;
@@ -8503,7 +8773,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 Vec::new()
                             }
                         } else if hit != SettingsHit::None {
-                            s.settings_focus = hit;
+                            s.settings_focus = canonical_settings_focus_hit(hit);
                             s.settings_hover = hit;
                             s.settings_pressed.arm(hit);
                             SetCapture(hwnd);
@@ -8562,7 +8832,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             let hit = s.settings_layout_cached().hit_test(x, y);
                             s.settings_hover = hit;
                             if let Some(target) = s.settings_pressed.release(&hit) {
-                                s.settings_focus = target;
+                                s.settings_focus = canonical_settings_focus_hit(target);
                                 let acts = activate_settings_hit(&mut s, target);
                                 if acts.is_empty() {
                                     s.invalidate_settings();
@@ -8814,11 +9084,18 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             s.settings_pressed.cancel();
             s.language_dropdown_open = !s.language_dropdown_open;
             s.settings_layout_cache.invalidate();
+            if s.language_dropdown_open && s.keyboard_focus_visible {
+                s.settings_focus =
+                    SettingsHit::LanguageOption(active_language_option_index(&s.settings));
+                s.scroll_settings_focus_into_view();
+            }
             acts.push(DeferredAction::RenderSettings);
         }
         SettingsHit::LanguageOption(idx) => {
             s.settings_pressed.cancel();
             s.language_dropdown_open = false;
+            s.settings_focus = SettingsHit::LanguageSelector;
+            s.settings_layout_cache.invalidate();
             let next_lang = if idx == 0 {
                 "system".to_string()
             } else if let Some(lang) = tt_i18n::LANGUAGES.get(idx - 1) {
@@ -10092,6 +10369,7 @@ fn settings_live_status_text_for(
     active_warning: Option<&str>,
     report_status: Option<&str>,
     update_status: &UpdateStatus,
+    sensor_status: Option<(Option<f64>, Option<&SensorError>)>,
     catalog: &Catalog,
     panel_strings: &PanelStrings,
 ) -> String {
@@ -10101,7 +10379,7 @@ fn settings_live_status_text_for(
     if let Some(r) = report_status {
         return r.to_string();
     }
-    match update_status {
+    let update_text = match update_status {
         UpdateStatus::Idle => String::new(),
         UpdateStatus::Checking => catalog.t("TT_UPDATE_CHECKING").to_string(),
         UpdateStatus::UpToDate { current } => {
@@ -10122,7 +10400,19 @@ fn settings_live_status_text_for(
             catalog.t_fmt("TT_UPDATE_INSTALLING", &[("version", version.as_str())])
         }
         UpdateStatus::Error(err) => catalog.t_fmt("TT_UPDATE_ERROR", &[("error", err.as_str())]),
+    };
+    if !update_text.is_empty() {
+        return update_text;
     }
+    if let Some((current_lux, current_sensor_error)) = sensor_status {
+        if let Some(err) = current_sensor_error {
+            return format_sensor_error(err, panel_strings).to_string();
+        }
+        if current_lux.is_some() {
+            return format_sensor_reading_line(current_lux, None, panel_strings);
+        }
+    }
+    String::new()
 }
 
 fn update_button_state_for(
@@ -12926,5 +13216,179 @@ mod tests {
         assert!(intro_press.update_hover(&IntroHit::Dismiss));
         assert_eq!(intro_press.active_hit(), None);
         assert_eq!(intro_press.release(&IntroHit::Dismiss), None);
+    }
+
+    #[test]
+    fn stepper_and_language_keyboard_helpers_handle_rtl_and_bounds() {
+        // LTR: Up/Right increment, Down/Left decrement, Home/End map directly.
+        assert_eq!(
+            classify_stepper_key(VK_UP.0 as u32, false),
+            Some(StepperKeyAction::Increment)
+        );
+        assert_eq!(
+            classify_stepper_key(VK_DOWN.0 as u32, false),
+            Some(StepperKeyAction::Decrement)
+        );
+        assert_eq!(
+            classify_stepper_key(VK_RIGHT.0 as u32, false),
+            Some(StepperKeyAction::Increment)
+        );
+        assert_eq!(
+            classify_stepper_key(VK_LEFT.0 as u32, false),
+            Some(StepperKeyAction::Decrement)
+        );
+        assert_eq!(
+            classify_stepper_key(VK_HOME.0 as u32, false),
+            Some(StepperKeyAction::Home)
+        );
+        assert_eq!(
+            classify_stepper_key(VK_END.0 as u32, false),
+            Some(StepperKeyAction::End)
+        );
+
+        // RTL: Up/Down keep semantic direction, Left/Right invert.
+        assert_eq!(
+            classify_stepper_key(VK_UP.0 as u32, true),
+            Some(StepperKeyAction::Increment)
+        );
+        assert_eq!(
+            classify_stepper_key(VK_DOWN.0 as u32, true),
+            Some(StepperKeyAction::Decrement)
+        );
+        assert_eq!(
+            classify_stepper_key(VK_RIGHT.0 as u32, true),
+            Some(StepperKeyAction::Decrement)
+        );
+        assert_eq!(
+            classify_stepper_key(VK_LEFT.0 as u32, true),
+            Some(StepperKeyAction::Increment)
+        );
+
+        // Language option stepping clamps at 0 and total - 1 and supports Home/End.
+        let total = tt_i18n::LANGUAGES.len() + 1;
+        assert_eq!(step_language_option(0, total, VK_UP.0 as u32), Some(0));
+        assert_eq!(step_language_option(0, total, VK_DOWN.0 as u32), Some(1));
+        assert_eq!(
+            step_language_option(1, total, VK_END.0 as u32),
+            Some(total - 1)
+        );
+        assert_eq!(
+            step_language_option(total - 1, total, VK_DOWN.0 as u32),
+            Some(total - 1)
+        );
+        assert_eq!(step_language_option(3, total, VK_HOME.0 as u32), Some(0));
+
+        // Active language index lookup.
+        let mut settings = AppSettings {
+            language: "system".into(),
+            ..Default::default()
+        };
+        assert_eq!(active_language_option_index(&settings), 0);
+        if let Some(first_lang) = tt_i18n::LANGUAGES.first() {
+            settings.language = first_lang.code.to_string();
+            assert_eq!(active_language_option_index(&settings), 1);
+        }
+        settings.language = "xx-INVALID".into();
+        assert_eq!(active_language_option_index(&settings), 0);
+    }
+
+    #[test]
+    fn settings_live_status_text_preserves_precedence_above_sensor_status() {
+        let catalog = Catalog::load("en");
+        let strings = PanelStrings::default();
+        let sensor_err = SensorError::PermissionDenied;
+
+        // Higher-priority warnings/report/update status stay strictly ahead of sensor status.
+        assert_eq!(
+            settings_live_status_text_for(
+                Some("Save failed"),
+                Some("Report copied"),
+                &UpdateStatus::Checking,
+                Some((Some(120.0), Some(&sensor_err))),
+                &catalog,
+                &strings,
+            ),
+            "Save failed"
+        );
+        assert_eq!(
+            settings_live_status_text_for(
+                None,
+                Some("Report copied"),
+                &UpdateStatus::Checking,
+                Some((Some(120.0), Some(&sensor_err))),
+                &catalog,
+                &strings,
+            ),
+            "Report copied"
+        );
+        assert_eq!(
+            settings_live_status_text_for(
+                None,
+                None,
+                &UpdateStatus::Checking,
+                Some((Some(120.0), Some(&sensor_err))),
+                &catalog,
+                &strings,
+            ),
+            catalog.t("TT_UPDATE_CHECKING")
+        );
+
+        // When higher-priority statuses are idle, Light Sensor error and reading surface.
+        assert_eq!(
+            settings_live_status_text_for(
+                None,
+                None,
+                &UpdateStatus::Idle,
+                Some((None, Some(&sensor_err))),
+                &catalog,
+                &strings,
+            ),
+            format_sensor_error(&sensor_err, &strings)
+        );
+        assert!(settings_live_status_text_for(
+            None,
+            None,
+            &UpdateStatus::Idle,
+            Some((Some(123.4), None)),
+            &catalog,
+            &strings,
+        )
+        .contains("123.4 lux"));
+        assert_eq!(
+            settings_live_status_text_for(
+                None,
+                None,
+                &UpdateStatus::Idle,
+                None,
+                &catalog,
+                &strings,
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn sensor_a11y_throttle_deduplicates_jitter_and_announces_errors_immediately() {
+        let mut throttle = SensorA11yThrottle::default();
+        let t0 = Instant::now();
+
+        // First live reading announces immediately.
+        assert!(throttle.should_announce(Some(100.04), None, t0));
+        // Sub-0.1 lux jitter formats identically ("100.0") and is suppressed.
+        assert!(!throttle.should_announce(Some(100.01), None, t0 + Duration::from_secs(5),));
+        // Distinct reading within cooldown is suppressed.
+        assert!(!throttle.should_announce(Some(115.0), None, t0 + Duration::from_millis(500),));
+        // Distinct reading once cooldown elapses announces.
+        let t1 = t0 + SENSOR_A11Y_LUX_COOLDOWN;
+        assert!(throttle.should_announce(Some(115.0), None, t1));
+
+        // Error transition announces immediately even within cooldown.
+        let t2 = t1 + Duration::from_millis(100);
+        let read_err = SensorError::ReadFailed("COM error".into());
+        assert!(throttle.should_announce(None, Some(&read_err), t2));
+        // Identical error does not re-announce.
+        assert!(!throttle.should_announce(None, Some(&read_err), t2 + Duration::from_secs(10),));
+        // Recovery to a live reading announces immediately even within cooldown.
+        assert!(throttle.should_announce(Some(115.0), None, t2 + Duration::from_millis(200),));
     }
 }
