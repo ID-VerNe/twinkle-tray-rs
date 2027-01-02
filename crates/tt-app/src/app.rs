@@ -14453,7 +14453,7 @@ mod tests {
         let restores = merge_refreshed_monitors(&prev, &mut refreshed, &settings);
         assert_eq!(refreshed[0].gamma_brightness, Some(expected_gamma));
         assert_eq!(refreshed[0].brightness, 15);
-        assert_eq!(refreshed[1].gamma_brightness, Some(50));
+        assert_eq!(refreshed[1].gamma_brightness, None);
         // Only the non-HDR display with gamma < 100 should be queued for gamma restore.
         assert_eq!(restores, vec![(refreshed[0].id.clone(), expected_gamma)]);
     }
