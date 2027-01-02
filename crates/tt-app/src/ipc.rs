@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tt_core::{
-    decode_json_line, default_logger, encode_json_line, Event, MonitorInfo, MonitorType, Request,
-    Response, WorkerConfig, WorkerMessage,
+    decode_json_line, default_logger, encode_json_line, BrightnessChannel, Event, MonitorInfo,
+    MonitorType, Request, Response, WorkerConfig, WorkerMessage,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -38,6 +38,7 @@ pub enum IpcMessage {
         id: String,
         value: u8,
         raw: u32,
+        channel: BrightnessChannel,
     },
     FeatureUpdated {
         id: String,
@@ -807,11 +808,19 @@ fn spawn_worker_shared(shared: WorkerShared) {
                             let _ = rx_shared.tx_msg.send(IpcMessage::Monitors(monitors));
                             post_ipc_wakeup(notify_hwnd_val);
                         }
-                        Response::BrightnessUpdated { id, value, raw } => {
+                        Response::BrightnessUpdated {
+                            id,
+                            value,
+                            raw,
+                            channel,
+                        } => {
                             outbox_reader.ack_in_flight(Some(&id));
-                            let _ = rx_shared
-                                .tx_msg
-                                .send(IpcMessage::BrightnessUpdated { id, value, raw });
+                            let _ = rx_shared.tx_msg.send(IpcMessage::BrightnessUpdated {
+                                id,
+                                value,
+                                raw,
+                                channel,
+                            });
                             post_ipc_wakeup(notify_hwnd_val);
                         }
                         Response::FeatureUpdated {

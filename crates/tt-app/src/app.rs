@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -13,9 +13,10 @@ use tt_automation::light_sensor::{
 };
 use tt_automation::power::{
     decode_device_change, decode_power_broadcast, decode_session_change, query_fullscreen_active,
-    query_idle_duration_ms, query_windows_location, DeviceNotificationGuard, IdleDimmingAction,
-    IdleDimmingController, LidState, LifecycleEvent, LifecycleState, MediaPlaybackMonitor,
-    PowerEvent, PowerNotificationGuard, SessionNotificationGuard,
+    query_idle_duration_ms, query_power_status, query_windows_location, DeviceNotificationGuard,
+    IdleDimmingAction, IdleDimmingController, LidState, LifecycleEvent, LifecycleState,
+    MediaPlaybackMonitor, PowerEvent, PowerNotificationGuard, PowerSource,
+    SessionNotificationGuard,
 };
 use tt_automation::scheduler::{
     arbitrate_automation_target, compute_transition_step, AdjustmentEvent, AdjustmentSpeed,
@@ -26,14 +27,17 @@ use tt_automation::suncalc::{date_to_unix_ms, unix_ms_to_date};
 use tt_core::{
     apply_linked_delta_with_anchor, apply_linked_delta_with_settings, average_tray_brightness,
     default_logger, default_settings_path, drag_slot_to_target_index, effective_level,
-    format_tray_tooltip, format_utc_timestamp, get_calibrated_value, is_vcp_code_allowed,
-    load_settings_checked, move_monitor_to_index, remap_from_hardware, remap_to_hardware,
-    resolve_calibration_points, resolve_remap, save_settings, set_monitor_remap,
-    sort_monitors_by_spatial_position, sort_monitors_for_settings, split_extended_minimum,
-    update_display_order_preserving_disconnected, AdjustmentTimeRule, AppSettings,
-    AutomationPriority, BackdropMode, DdcQuarantine, DdcSentinel, HotkeyBinding, MonitorInfo,
-    OverlayStyle, ScheduleTransitionSpeed, SettingsWriter, StoragePaths, TaskbarScrollMode,
-    ThemeMode, TrayMiddleClickAction, WorkerConfig, EXTENDED_MINIMUM_BREAKPOINT_DEFAULT,
+    format_tray_tooltip, format_utc_timestamp, hardware_to_ui_brightness,
+    is_controllable_brightness_monitor, is_vcp_code_allowed, known_display_key,
+    load_known_displays, load_settings_checked, lookup_known_brightness, move_monitor_to_index,
+    percent_to_sdr_nits, raw_to_percent_range, resolve_extended_minimum_breakpoint, resolve_remap,
+    save_settings, set_monitor_remap, sort_monitors_by_spatial_position,
+    sort_monitors_for_settings, ui_to_hardware_targets,
+    update_display_order_preserving_disconnected, uses_gamma_main_slider, uses_sdr_slider,
+    AdjustmentTimeRule, AppSettings, AutomationPriority, BackdropMode, BrightnessChannel,
+    DdcQuarantine, DdcSentinel, HotkeyBinding, KnownDisplaysWriter, MonitorInfo, OverlayStyle,
+    ScheduleTransitionSpeed, SettingsWriter, StoragePaths, TaskbarScrollMode, ThemeMode,
+    TrayMiddleClickAction, WorkerConfig, EXTENDED_MINIMUM_BREAKPOINT_MAX,
 };
 use tt_i18n::Catalog;
 use tt_platform::autolaunch;
@@ -1122,9 +1126,12 @@ struct AppState {
     panel_active_slider: Option<(String, SliderKind)>,
     panel_tracking_mouse: bool,
     last_ipc_send: Instant,
-    last_brightness_target: HashMap<String, (Instant, u8)>,
+    last_brightness_target: HashMap<(String, BrightnessChannel), (Instant, u8)>,
     last_feature_target: HashMap<(String, u8), (Instant, u8)>,
     confirmed_monitor_values: HashMap<String, ConfirmedMonitorValues>,
+    known_displays: BTreeMap<String, u8>,
+    known_displays_writer: Option<KnownDisplaysWriter>,
+    pending_auto_apply: Option<AutoApplyWindow>,
 
     settings_tab: SettingsTab,
     settings_scroll_y: f32,
@@ -1194,6 +1201,27 @@ struct AppState {
     reset_confirm_pending: bool,
 }
 
+const AUTO_APPLY_WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+struct AutoApplyWindow {
+    armed_at: Instant,
+    applied_keys: HashSet<String>,
+}
+
+impl AutoApplyWindow {
+    fn new() -> Self {
+        Self {
+            armed_at: Instant::now(),
+            applied_keys: HashSet::new(),
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        self.armed_at.elapsed() > AUTO_APPLY_WINDOW_TIMEOUT
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrightnessRoute {
     Sdr(u8),
@@ -1211,27 +1239,7 @@ fn compute_monitor_hw_target(
     m: &MonitorInfo,
     ui_percent: u8,
 ) -> (u8, Option<u8>) {
-    let calibrated = if let Some(pts) = resolve_calibration_points(settings, m) {
-        get_calibrated_value(ui_percent as f64, pts, false)
-            .round()
-            .clamp(0.0, 100.0) as u8
-    } else {
-        ui_percent
-    };
-    let (min, max) = resolve_remap(settings, m);
-    let extend_on = matches_monitor_list(&settings.extend_minimum_displays, m);
-    if extend_on {
-        let bp = settings
-            .extend_minimum_breakpoints
-            .get(&m.key)
-            .or_else(|| settings.extend_minimum_breakpoints.get(&m.id))
-            .copied()
-            .unwrap_or(EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
-        let (hw_pct, gamma_pct) = split_extended_minimum(calibrated, bp);
-        (remap_to_hardware(hw_pct, min, max), Some(gamma_pct))
-    } else {
-        (remap_to_hardware(calibrated, min, max), None)
-    }
+    ui_to_hardware_targets(settings, m, ui_percent)
 }
 
 fn resolve_brightness_route(
@@ -1240,10 +1248,10 @@ fn resolve_brightness_route(
     ui_percent: u8,
 ) -> BrightnessRoute {
     let clamped = ui_percent.min(100);
-    if matches_monitor_list(&settings.sdr_as_main_slider, m) {
+    if m.is_hdr && matches_monitor_list(&settings.sdr_as_main_slider, m) {
         return BrightnessRoute::Sdr(clamped);
     }
-    if matches_monitor_list(&settings.gamma_as_main_slider, m) {
+    if !m.is_hdr && matches_monitor_list(&settings.gamma_as_main_slider, m) {
         return BrightnessRoute::Gamma(clamped);
     }
     if m.disabled || matches_monitor_list(&settings.disabled_ddc_displays, m) {
@@ -1330,10 +1338,12 @@ fn rollback_monitor_state(
     monitor_id: &str,
     monitors: &mut [MonitorInfo],
     confirmed_monitor_values: &HashMap<String, ConfirmedMonitorValues>,
-    last_brightness_target: &mut HashMap<String, (Instant, u8)>,
+    last_brightness_target: &mut HashMap<(String, BrightnessChannel), (Instant, u8)>,
     last_feature_target: &mut HashMap<(String, u8), (Instant, u8)>,
 ) -> bool {
-    let cleared_brightness = last_brightness_target.remove(monitor_id).is_some();
+    let prev_brightness_len = last_brightness_target.len();
+    last_brightness_target.retain(|(id, _), _| id != monitor_id);
+    let cleared_brightness = last_brightness_target.len() != prev_brightness_len;
     let prev_feature_len = last_feature_target.len();
     last_feature_target.retain(|(id, _), _| id != monitor_id);
     let cleared_feature = last_feature_target.len() != prev_feature_len;
@@ -1346,6 +1356,223 @@ fn rollback_monitor_state(
         reverted = true;
     }
     cleared_brightness || cleared_feature || reverted
+}
+
+/// Preserves prior software gamma / main-slider state across a fresh `IpcMessage::Monitors`
+/// enumeration, recomputes UI brightness via the unified inverse codec, and returns
+/// `(monitor_id, gamma_percent)` pairs for non-HDR displays that need active gamma dimming
+/// (`< 100`) restored via `SetGammaBrightness`.
+fn merge_refreshed_monitors(
+    prior: &[MonitorInfo],
+    list: &mut [MonitorInfo],
+    settings: &AppSettings,
+) -> Vec<(String, u8)> {
+    let mut gamma_restores = Vec::new();
+    for m in list.iter_mut() {
+        let prev = prior
+            .iter()
+            .find(|p| p.id == m.id || (!m.key.is_empty() && p.key == m.key));
+        if let Some(p) = prev {
+            if !m.is_hdr && m.gamma_brightness.is_none() {
+                m.gamma_brightness = p.gamma_brightness;
+            }
+            if uses_gamma_main_slider(m, settings) {
+                if let Some(g) = m.gamma_brightness {
+                    m.brightness = g;
+                } else {
+                    m.brightness = p.brightness;
+                }
+            }
+        }
+        if !uses_gamma_main_slider(m, settings) {
+            m.brightness = hardware_to_ui_brightness(settings, m, m.brightness, m.gamma_brightness);
+        }
+        if !m.is_hdr
+            && let Some(g) = m.gamma_brightness
+            && g < 100
+        {
+            gamma_restores.push((m.id.clone(), g));
+        }
+    }
+    gamma_restores
+}
+
+/// Applies a channel-typed `BrightnessUpdated` echo to `monitors` and `confirmed_monitor_values`,
+/// suppressing stale echoes per `(monitor_id, channel)` and inverting hardware/extended-minimum/
+/// calibration transforms only when the channel matches the active main slider mode.
+/// Returns `true` if visible panel/tooltip state changed.
+#[allow(clippy::too_many_arguments)]
+fn apply_brightness_echo(
+    id: &str,
+    value: u8,
+    raw: u32,
+    channel: BrightnessChannel,
+    is_dragging: bool,
+    settings: &AppSettings,
+    monitors: &mut [MonitorInfo],
+    confirmed_monitor_values: &mut HashMap<String, ConfirmedMonitorValues>,
+    last_brightness_target: &mut HashMap<(String, BrightnessChannel), (Instant, u8)>,
+) -> bool {
+    let target_key = (id.to_string(), channel);
+    let suppress = match last_brightness_target.get(&target_key).copied() {
+        Some((_, target)) if value == target => {
+            last_brightness_target.remove(&target_key);
+            false
+        }
+        Some((ts, _)) if ts.elapsed() < Duration::from_millis(1500) => true,
+        Some(_) => {
+            last_brightness_target.remove(&target_key);
+            false
+        }
+        None => false,
+    };
+
+    let Some(m) = monitors.iter_mut().find(|m| m.id == id) else {
+        return false;
+    };
+    let entry = confirmed_monitor_values
+        .entry(id.to_string())
+        .or_insert_with(|| ConfirmedMonitorValues::from_monitor(m));
+
+    match channel {
+        BrightnessChannel::Sdr => {
+            let nits = percent_to_sdr_nits(value);
+            entry.sdr_white_level_nits = Some(nits);
+            let sdr_is_main = uses_sdr_slider(m, settings);
+            if sdr_is_main {
+                entry.brightness = value;
+            }
+            if !is_dragging && !suppress {
+                m.sdr_white_level_nits = Some(nits);
+                if sdr_is_main {
+                    m.brightness = value;
+                }
+                true
+            } else {
+                false
+            }
+        }
+        BrightnessChannel::Gamma => {
+            entry.gamma_brightness = Some(value);
+            let gamma_is_main = uses_gamma_main_slider(m, settings);
+            let extend_active = resolve_extended_minimum_breakpoint(settings, m).is_some()
+                && !uses_sdr_slider(m, settings)
+                && !gamma_is_main;
+            let recomputed_ui = if gamma_is_main {
+                Some(value)
+            } else if extend_active {
+                let hw_pct =
+                    raw_to_percent_range(m.brightness_raw, m.brightness_min, m.brightness_max);
+                Some(hardware_to_ui_brightness(settings, m, hw_pct, Some(value)))
+            } else {
+                None
+            };
+            if let Some(ui_val) = recomputed_ui {
+                entry.brightness = ui_val;
+            }
+            if !is_dragging && !suppress {
+                m.gamma_brightness = Some(value);
+                if let Some(ui_val) = recomputed_ui {
+                    m.brightness = ui_val;
+                }
+                true
+            } else {
+                false
+            }
+        }
+        BrightnessChannel::Hardware => {
+            let hw_is_main = !uses_sdr_slider(m, settings) && !uses_gamma_main_slider(m, settings);
+            let ui_val = hardware_to_ui_brightness(settings, m, value, m.gamma_brightness);
+            entry.brightness_raw = raw;
+            if hw_is_main {
+                entry.brightness = ui_val;
+            }
+            if !is_dragging && !suppress {
+                m.brightness_raw = raw;
+                if hw_is_main {
+                    m.brightness = ui_val;
+                }
+                true
+            } else if !suppress {
+                m.brightness_raw = raw;
+                false
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Applies an external Windows OS brightness notification (`GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS`)
+/// to internal panel monitors without sending any IPC writes back to `tt-monitor`.
+/// Suppresses feedback loops when a recent outbound `Hardware` target matches `hw_percent`.
+fn apply_external_os_brightness(
+    hw_percent: u8,
+    settings: &AppSettings,
+    monitors: &mut [MonitorInfo],
+    confirmed_monitor_values: &mut HashMap<String, ConfirmedMonitorValues>,
+    last_brightness_target: &mut HashMap<(String, BrightnessChannel), (Instant, u8)>,
+) -> bool {
+    let clamped = hw_percent.min(100);
+    let mut changed = false;
+    for m in monitors.iter_mut() {
+        if !(m.is_internal || m.monitor_type == tt_core::MonitorType::Wmi) {
+            continue;
+        }
+        let target_key = (m.id.clone(), BrightnessChannel::Hardware);
+        if let Some((ts, target)) = last_brightness_target.get(&target_key).copied()
+            && ts.elapsed() < Duration::from_millis(1500)
+            && target == clamped
+        {
+            continue;
+        }
+        let ui_val = hardware_to_ui_brightness(settings, m, clamped, m.gamma_brightness);
+        let entry = confirmed_monitor_values
+            .entry(m.id.clone())
+            .or_insert_with(|| ConfirmedMonitorValues::from_monitor(m));
+        entry.brightness_raw = u32::from(clamped);
+        if !uses_sdr_slider(m, settings) && !uses_gamma_main_slider(m, settings) {
+            entry.brightness = ui_val;
+            if m.brightness != ui_val || m.brightness_raw != u32::from(clamped) {
+                m.brightness = ui_val;
+                m.brightness_raw = u32::from(clamped);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Selects eligible `(monitor_index, monitor_key, target_brightness)` pairs for startup restore
+/// or wake/hotplug auto-apply, respecting `skip_auto_apply_displays`, `disabled`, `ddc_quarantined`,
+/// `disabled_ddc_displays`, and `already_applied` deduplication.
+fn collect_auto_apply_targets(
+    monitors: &[MonitorInfo],
+    settings: &AppSettings,
+    known_displays: &BTreeMap<String, u8>,
+    already_applied: Option<&HashSet<String>>,
+) -> Vec<(usize, String, u8)> {
+    let mut targets = Vec::new();
+    for (idx, m) in monitors.iter().enumerate() {
+        if m.ddc_quarantined || matches_monitor_list(&settings.skip_auto_apply_displays, m) {
+            continue;
+        }
+        if !is_controllable_brightness_monitor(m, settings) {
+            continue;
+        }
+        let key = known_display_key(m).to_string();
+        if already_applied.is_some_and(|set| set.contains(&key)) {
+            continue;
+        }
+        let Some(saved) = lookup_known_brightness(known_displays, m) else {
+            continue;
+        };
+        if resolve_brightness_route(m, settings, saved) == BrightnessRoute::Blocked {
+            continue;
+        }
+        targets.push((idx, key, saved));
+    }
+    targets
 }
 
 fn build_ipc_error_banner_from_parts(
@@ -1562,6 +1789,10 @@ impl AppState {
         for (id, level) in saved {
             if let Some(idx) = self.monitors.iter().position(|m| &m.id == id)
                 && !self.monitors[idx].disabled
+                && !matches_monitor_list(
+                    &self.settings.skip_auto_apply_displays,
+                    &self.monitors[idx],
+                )
                 && self.dispatch_brightness_route(idx, *level, true)
             {
                 changed = true;
@@ -1718,8 +1949,26 @@ impl AppState {
         self.light_sensor_error_backoff_level = 0;
     }
 
+    fn record_known_brightness(&mut self, monitor_id: &str, ui_percent: u8) {
+        let Some(m) = self.monitors.iter().find(|m| m.id == monitor_id) else {
+            return;
+        };
+        let key = known_display_key(m).to_string();
+        let val = ui_percent.min(100);
+        if self.known_displays.get(&key).copied() != Some(val) {
+            self.known_displays.insert(key, val);
+            if let Some(writer) = self.known_displays_writer.as_ref() {
+                writer.schedule(self.known_displays.clone());
+            }
+        }
+    }
+
     fn record_manual_brightness_override(&mut self, monitor_id: &str) {
         self.idle_controller.on_manual_brightness_change();
+        if let Some(m) = self.monitors.iter().find(|m| m.id == monitor_id) {
+            let level = effective_level(m, &self.settings);
+            self.record_known_brightness(monitor_id, level);
+        }
         if !self.settings.light_sensor.enabled {
             return;
         }
@@ -1730,6 +1979,127 @@ impl AppState {
                 overridden_at: Instant::now(),
             },
         );
+    }
+
+    fn apply_power_source_profile(&mut self, source: PowerSource) -> Vec<DeferredAction> {
+        if self.is_automation_paused_now() || self.idle_controller.is_dimmed() {
+            return Vec::new();
+        }
+        let target = match source {
+            PowerSource::Ac if self.settings.ac_brightness_profile_enabled => {
+                self.settings.ac_brightness_level.min(100)
+            }
+            PowerSource::Battery if self.settings.battery_brightness_profile_enabled => {
+                self.settings.battery_brightness_level.min(100)
+            }
+            _ => return Vec::new(),
+        };
+        // Respect active light sensor when LightSensorWithScheduleFallback is selected.
+        if self.settings.light_sensor.enabled
+            && self.settings.automation_priority
+                == AutomationPriority::LightSensorWithScheduleFallback
+        {
+            return Vec::new();
+        }
+        let mut changed = false;
+        let now = Instant::now();
+        for idx in 0..self.monitors.len() {
+            let id = self.monitors[idx].id.clone();
+            if self.monitors[idx].ddc_quarantined
+                || matches_monitor_list(
+                    &self.settings.skip_auto_apply_displays,
+                    &self.monitors[idx],
+                )
+            {
+                continue;
+            }
+            if let Some(ov) = self.manual_sensor_overrides.get(&id)
+                && now.duration_since(ov.overridden_at) < Duration::from_secs(60)
+            {
+                continue;
+            }
+            if self.dispatch_brightness_route(idx, target, true) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.update_tray_tooltip();
+            vec![DeferredAction::RenderPanel, DeferredAction::RenderSettings]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn handle_external_brightness_change(&mut self, hw_percent: u8) -> Vec<DeferredAction> {
+        if apply_external_os_brightness(
+            hw_percent,
+            &self.settings,
+            &mut self.monitors,
+            &mut self.confirmed_monitor_values,
+            &mut self.last_brightness_target,
+        ) {
+            self.update_tray_tooltip();
+            vec![DeferredAction::RenderPanel, DeferredAction::RenderOverlay]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn apply_known_displays_restore(
+        &mut self,
+        from_auto_apply_window: bool,
+    ) -> Vec<DeferredAction> {
+        if self.is_automation_paused_now()
+            || self.idle_controller.is_dimmed()
+            || self.settings.light_sensor.enabled
+        {
+            return Vec::new();
+        }
+        let targets = if from_auto_apply_window {
+            let Some(win) = self.pending_auto_apply.as_ref() else {
+                return Vec::new();
+            };
+            if win.is_expired() {
+                self.pending_auto_apply = None;
+                return Vec::new();
+            }
+            collect_auto_apply_targets(
+                &self.monitors,
+                &self.settings,
+                &self.known_displays,
+                Some(&win.applied_keys),
+            )
+        } else {
+            collect_auto_apply_targets(&self.monitors, &self.settings, &self.known_displays, None)
+        };
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let mut changed = false;
+        for (idx, key, saved) in targets {
+            let already_at_target = self
+                .monitors
+                .get(idx)
+                .is_some_and(|m| effective_level(m, &self.settings) == saved);
+            if already_at_target {
+                if from_auto_apply_window && let Some(win) = self.pending_auto_apply.as_mut() {
+                    win.applied_keys.insert(key);
+                }
+                continue;
+            }
+            if self.dispatch_brightness_route(idx, saved, true) {
+                changed = true;
+                if from_auto_apply_window && let Some(win) = self.pending_auto_apply.as_mut() {
+                    win.applied_keys.insert(key);
+                }
+            }
+        }
+        if changed {
+            self.update_tray_tooltip();
+            vec![DeferredAction::RenderPanel, DeferredAction::RenderSettings]
+        } else {
+            Vec::new()
+        }
     }
 
     fn handle_lifecycle_event(&mut self, event: LifecycleEvent) -> Vec<DeferredAction> {
@@ -1755,6 +2125,7 @@ impl AppState {
             acts.push(DeferredAction::SyncTransitionTimer);
         }
         if directives.cancel_wake_retries {
+            self.pending_auto_apply = None;
             acts.push(DeferredAction::SyncWakeRetryTimer(None));
         } else if let Some(delay_ms) = directives.schedule_wake_retry_ms {
             acts.push(DeferredAction::SyncWakeRetryTimer(Some(delay_ms)));
@@ -1764,6 +2135,12 @@ impl AppState {
         }
         if directives.arm_wake_catchup {
             self.pending_wake_catchup = Some(Instant::now());
+        }
+        if directives.arm_auto_apply && self.settings.auto_apply_brightness {
+            self.pending_auto_apply = Some(AutoApplyWindow::new());
+        }
+        if let Some(source) = directives.apply_power_profile {
+            acts.extend(self.apply_power_source_profile(source));
         }
         if directives.trigger_refresh {
             self.refresh_or_reconnect(false);
@@ -2061,8 +2438,10 @@ impl AppState {
                 self.ensure_confirmed_snapshot(index);
                 if let Some(m) = self.monitors.get_mut(index) {
                     m.brightness = pct;
-                    m.sdr_white_level_nits = Some(tt_core::percent_to_sdr_nits(pct));
+                    m.sdr_white_level_nits = Some(percent_to_sdr_nits(pct));
                 }
+                self.last_brightness_target
+                    .insert((id.clone(), BrightnessChannel::Sdr), (Instant::now(), pct));
                 if send_ipc && let Some(ipc) = self.ipc.as_ref() {
                     ipc.set_sdr_white_level(id, pct);
                 }
@@ -2074,6 +2453,10 @@ impl AppState {
                     m.brightness = pct;
                     m.gamma_brightness = Some(pct);
                 }
+                self.last_brightness_target.insert(
+                    (id.clone(), BrightnessChannel::Gamma),
+                    (Instant::now(), pct),
+                );
                 if send_ipc && let Some(ipc) = self.ipc.as_ref() {
                     ipc.set_gamma_brightness(id, pct);
                 }
@@ -2084,9 +2467,17 @@ impl AppState {
                 let clamped = ui_percent.min(100);
                 if let Some(m) = self.monitors.get_mut(index) {
                     m.brightness = clamped;
+                    if let Some(g) = gamma {
+                        m.gamma_brightness = Some(g);
+                    }
                 }
+                let now = Instant::now();
                 self.last_brightness_target
-                    .insert(id.clone(), (Instant::now(), hw));
+                    .insert((id.clone(), BrightnessChannel::Hardware), (now, hw));
+                if let Some(g) = gamma {
+                    self.last_brightness_target
+                        .insert((id.clone(), BrightnessChannel::Gamma), (now, g));
+                }
                 if send_ipc && let Some(ipc) = self.ipc.as_ref() {
                     ipc.set_brightness(id.clone(), hw);
                     if let Some(g) = gamma {
@@ -2525,6 +2916,7 @@ impl AppState {
                         brushes,
                         &self.palette,
                         &visible,
+                        &self.settings,
                         width,
                         height,
                         classic,
@@ -2840,20 +3232,8 @@ impl AppState {
                     need_panel_repaint = true;
                 }
                 IpcMessage::Monitors(mut list) => {
-                    for m in &mut list {
-                        let (min, max) = resolve_remap(&self.settings, m);
-                        let mut ui = if (min, max) != (0, 100) {
-                            remap_from_hardware(m.brightness, min, max)
-                        } else {
-                            m.brightness
-                        };
-                        if let Some(pts) = resolve_calibration_points(&self.settings, m) {
-                            ui = get_calibrated_value(ui as f64, pts, true)
-                                .round()
-                                .clamp(0.0, 100.0) as u8;
-                        }
-                        m.brightness = ui;
-                    }
+                    let gamma_restores =
+                        merge_refreshed_monitors(&self.monitors, &mut list, &self.settings);
                     sort_monitors_for_settings(
                         &mut list,
                         self.settings.sort_by_windows_layout,
@@ -2865,6 +3245,14 @@ impl AppState {
                         .map(|m| (m.id.clone(), ConfirmedMonitorValues::from_monitor(m)))
                         .collect();
                     self.monitors = list;
+                    if let Some(ipc) = self.ipc.as_ref() {
+                        let now = Instant::now();
+                        for (id, g) in gamma_restores {
+                            self.last_brightness_target
+                                .insert((id.clone(), BrightnessChannel::Gamma), (now, g));
+                            ipc.set_gamma_brightness(id, g);
+                        }
+                    }
                     self.panel_layout_cache.invalidate();
                     self.settings_layout_cache.invalidate();
                     TASKBAR_RECT_CACHE.refresh();
@@ -2876,47 +3264,41 @@ impl AppState {
                         need_resize = true;
                     }
                 }
-                IpcMessage::BrightnessUpdated { id, value, raw } => {
+                IpcMessage::BrightnessUpdated {
+                    id,
+                    value,
+                    raw,
+                    channel,
+                } => {
                     let is_dragging =
                         self.panel_active_slider
                             .as_ref()
                             .is_some_and(|(drag_id, kind)| {
-                                *kind == SliderKind::Brightness && drag_id == &id
+                                drag_id == &id
+                                    && matches!(
+                                        (channel, kind),
+                                        (
+                                            BrightnessChannel::Hardware | BrightnessChannel::Gamma,
+                                            SliderKind::Brightness
+                                        ) | (
+                                            BrightnessChannel::Sdr,
+                                            SliderKind::Brightness | SliderKind::Sdr
+                                        )
+                                    )
                             });
-                    let suppress = match self.last_brightness_target.get(&id).copied() {
-                        Some((_, target)) if value == target => {
-                            self.last_brightness_target.remove(&id);
-                            false
-                        }
-                        Some((ts, _)) if ts.elapsed() < Duration::from_millis(1500) => true,
-                        Some(_) => {
-                            self.last_brightness_target.remove(&id);
-                            false
-                        }
-                        None => false,
-                    };
-                    let remap = self
-                        .monitors
-                        .iter()
-                        .find(|m| m.id == id)
-                        .map(|m| resolve_remap(&self.settings, m))
-                        .unwrap_or((0, 100));
-                    let ui_val = remap_from_hardware(value, remap.0, remap.1);
-                    if let Some(m) = self.monitors.iter_mut().find(|m| m.id == id) {
-                        let entry = self
-                            .confirmed_monitor_values
-                            .entry(id.clone())
-                            .or_insert_with(|| ConfirmedMonitorValues::from_monitor(m));
-                        entry.brightness = ui_val;
-                        entry.brightness_raw = raw;
-                        if !is_dragging && !suppress {
-                            m.brightness = ui_val;
-                            m.brightness_raw = raw;
-                            need_panel_repaint = true;
-                            need_tooltip = true;
-                        } else if !suppress {
-                            m.brightness_raw = raw;
-                        }
+                    if apply_brightness_echo(
+                        &id,
+                        value,
+                        raw,
+                        channel,
+                        is_dragging,
+                        &self.settings,
+                        &mut self.monitors,
+                        &mut self.confirmed_monitor_values,
+                        &mut self.last_brightness_target,
+                    ) {
+                        need_panel_repaint = true;
+                        need_tooltip = true;
                     }
                 }
                 IpcMessage::FeatureUpdated {
@@ -3032,14 +3414,32 @@ impl AppState {
 
         let mut actions = Vec::new();
         if got_monitors {
+            let cli_overrides_brightness = self
+                .pending_cli
+                .as_ref()
+                .is_some_and(|cli| cli.brightness.is_some() || cli.use_time);
             if !self.startup_schedule_checked {
                 self.startup_schedule_checked = true;
-                actions.extend(self.run_startup_schedule_check());
+                let sched_acts = self.run_startup_schedule_check();
+                let schedule_applied = !sched_acts.is_empty();
+                actions.extend(sched_acts);
+                if self.settings.apply_brightness_at_startup
+                    && !schedule_applied
+                    && !cli_overrides_brightness
+                {
+                    actions.extend(self.apply_known_displays_restore(false));
+                }
             }
+            let mut wake_schedule_applied = false;
             if let Some(since) = self.pending_wake_catchup.take()
                 && since.elapsed() <= WAKE_CATCHUP_TIMEOUT
             {
-                actions.extend(self.run_wake_catchup_check());
+                let wake_acts = self.run_wake_catchup_check();
+                wake_schedule_applied = !wake_acts.is_empty();
+                actions.extend(wake_acts);
+            }
+            if !wake_schedule_applied && self.pending_auto_apply.is_some() {
+                actions.extend(self.apply_known_displays_restore(true));
             }
             if let Some(cli) = self.pending_cli.take()
                 && let Ok(cli_acts) = self.apply_cli_command(&cli)
@@ -3369,6 +3769,10 @@ impl AppState {
         if self.take_ipc_send_slot(force_send)
             && let Some(ipc) = self.ipc.as_ref()
         {
+            self.last_brightness_target.insert(
+                (id.clone(), BrightnessChannel::Sdr),
+                (Instant::now(), clamped),
+            );
             ipc.set_sdr_white_level(id, clamped);
         }
         self.request_panel_repaint();
@@ -3395,7 +3799,7 @@ impl AppState {
         let idx = self.monitor_index_by_id(monitor_id)?;
         let m = self.monitors.get(idx)?;
         Some(match kind {
-            SliderKind::Brightness => m.brightness,
+            SliderKind::Brightness => effective_level(m, &self.settings),
             SliderKind::Contrast => m.contrast,
             SliderKind::Volume => m.volume,
             SliderKind::Sdr => m
@@ -5762,6 +6166,31 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         taskbar_scroll_full_label: pick("TT_TASKBAR_SCROLL_FULL_LABEL", "Taskbar"),
         invert_scroll_label: pick("TT_INVERT_SCROLL_LABEL", "Invert scroll direction"),
         disable_overlay_label: pick("SETTINGS_GENERAL_DIS_OVERLAY_TITLE", "Disable overlay"),
+        apply_brightness_startup_label: pick(
+            "SETTINGS_GENERAL_BRIGHTNESS_STARTUP_TITLE",
+            "Apply brightness at startup",
+        ),
+        auto_apply_brightness_label: pick(
+            "SETTINGS_GENERAL_AUTOBRIGHT_TITLE",
+            "Auto-apply brightness",
+        ),
+        skip_auto_apply_label: pick(
+            "SETTINGS_GENERAL_SKIP_APPLY_TITLE",
+            "Skip auto-apply to specific monitors",
+        ),
+        ac_profile_label: pick("TT_AC_PROFILE_LABEL", "Plugged in (AC) brightness profile"),
+        ac_level_label: pick("TT_AC_LEVEL_LABEL", "AC brightness (%)"),
+        battery_profile_label: pick(
+            "TT_BATTERY_PROFILE_LABEL",
+            "On battery brightness profile",
+        ),
+        battery_level_label: pick("TT_BATTERY_LEVEL_LABEL", "Battery brightness (%)"),
+        extend_min_bp_label: pick("TT_EXTEND_MIN_BP_LABEL", "Ext. min %"),
+        calibration_label: pick("TT_CALIBRATION_LABEL", "Calibration"),
+        cal_add_label: pick("TT_CAL_ADD_LABEL", "+ Point"),
+        cal_in_label: pick("TT_CAL_IN_LABEL", "In"),
+        cal_out_label: pick("TT_CAL_OUT_LABEL", "Out"),
+        cal_reset_label: pick("TT_CAL_RESET_LABEL", "Reset"),
         tray_middle_click_label: pick("TT_TRAY_MIDDLE_CLICK_LABEL", "Tray middle-click"),
         tray_middle_none_label: pick("TT_TRAY_MIDDLE_NONE_LABEL", "None"),
         tray_middle_toggle_label: pick("TT_TRAY_MIDDLE_TOGGLE_LABEL", "Toggle panel"),
@@ -5790,6 +6219,14 @@ fn build_panel_strings(catalog: &Catalog) -> PanelStrings {
         feat_power_desc: pick(
             "TT_FEAT_POWER_DESC",
             "Show per-monitor and footer power-off buttons",
+        ),
+        feat_check_current_title: pick(
+            "SETTINGS_FEATURES_CUR_BRIGHTNESS_TITLE",
+            "Check Current Values",
+        ),
+        feat_check_current_desc: pick(
+            "SETTINGS_FEATURES_CUR_BRIGHTNESS_DESC",
+            "Always get the latest values from the monitor when opening the brightness panel.",
         ),
         sun_sunrise_label: pick("TT_SUN_SUNRISE_LABEL", "Sunrise"),
         sun_sunset_label: pick("TT_SUN_SUNSET_LABEL", "Sunset"),
@@ -6731,7 +7168,7 @@ fn toggle_panel_action(state: &RefCell<AppState>) -> Vec<DeferredAction> {
         vec![DeferredAction::HidePanel]
     } else {
         if let Ok(s) = state.try_borrow() {
-            s.refresh_or_reconnect(false);
+            s.refresh_or_reconnect(s.settings.check_current_values);
         }
         vec![DeferredAction::ShowPanel { activate: true }]
     }
@@ -6853,6 +7290,9 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             last_brightness_target: HashMap::new(),
             last_feature_target: HashMap::new(),
             confirmed_monitor_values: HashMap::new(),
+            known_displays: load_known_displays(&storage_paths.known_displays_file()),
+            known_displays_writer: None,
+            pending_auto_apply: None,
             settings_tab: SettingsTab::General,
             settings_scroll_y: 0.0,
             settings_sidebar_scroll_y: 0.0,
@@ -7104,6 +7544,13 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
                 s.udp_server = Some(udp);
                 s.udp_rx = Some(rx);
             }
+            s.known_displays_writer = Some(KnownDisplaysWriter::spawn(
+                s.storage_paths.known_displays_file(),
+                Duration::from_millis(400),
+            ));
+            if let Some(power_status) = query_power_status() {
+                s.lifecycle.set_initial_power_source(power_status.source);
+            }
             s._power_guard = PowerNotificationGuard::register(panel_hwnd).ok();
             s._session_guard = SessionNotificationGuard::register(panel_hwnd).ok();
             s._device_guard = DeviceNotificationGuard::register_monitor_interface(panel_hwnd).ok();
@@ -7156,6 +7603,9 @@ pub fn run_gui(opts: LaunchOptions) -> windows::core::Result<()> {
             }
             if let Some(mut writer) = s.settings_writer.take() {
                 writer.flush_and_shutdown();
+            }
+            if let Some(mut kd_writer) = s.known_displays_writer.take() {
+                kd_writer.shutdown();
             }
             s.settings_save_rx = None;
             s.autolaunch_tx = None;
@@ -7876,7 +8326,7 @@ unsafe extern "system" fn panel_wnd_proc(
                             let _ = ReleaseCapture();
                             if let Some(mon_idx) = s.monitor_index_by_id(&monitor_id) {
                                 let current_val = s.monitors.get(mon_idx).map(|m| match kind {
-                                    SliderKind::Brightness => m.brightness,
+                                    SliderKind::Brightness => effective_level(m, &s.settings),
                                     SliderKind::Contrast => m.contrast,
                                     SliderKind::Volume => m.volume,
                                     SliderKind::Sdr => m
@@ -8300,6 +8750,14 @@ unsafe extern "system" fn panel_wnd_proc(
                                             Vec::new()
                                         }
                                     })
+                                    .unwrap_or_default();
+                                execute_actions(state, acts);
+                            }
+                            PowerEvent::ExternalBrightnessChanged(pct) => {
+                                let acts = state
+                                    .try_borrow_mut()
+                                    .ok()
+                                    .map(|mut s| s.handle_external_brightness_change(pct))
                                     .unwrap_or_default();
                                 execute_actions(state, acts);
                             }
@@ -9340,6 +9798,57 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
             }
             changed = true;
         }
+        SettingsHit::ToggleApplyBrightnessAtStartup => {
+            s.settings.apply_brightness_at_startup = !s.settings.apply_brightness_at_startup;
+            changed = true;
+        }
+        SettingsHit::ToggleAutoApplyBrightness => {
+            s.settings.auto_apply_brightness = !s.settings.auto_apply_brightness;
+            changed = true;
+        }
+        SettingsHit::ToggleSkipAutoApplyMonitor(i) => {
+            if let Some(m) = s.monitors.get(i).cloned() {
+                if s.settings
+                    .skip_auto_apply_displays
+                    .iter()
+                    .any(|k| k == &m.key || k == &m.id)
+                {
+                    s.settings
+                        .skip_auto_apply_displays
+                        .retain(|k| k != &m.key && k != &m.id);
+                } else {
+                    s.settings.skip_auto_apply_displays.push(m.key);
+                }
+                changed = true;
+            }
+        }
+        SettingsHit::ToggleAcBrightnessProfile => {
+            s.settings.ac_brightness_profile_enabled = !s.settings.ac_brightness_profile_enabled;
+            changed = true;
+        }
+        SettingsHit::AcBrightnessMinus => {
+            s.settings.ac_brightness_level = s.settings.ac_brightness_level.saturating_sub(5);
+            changed = true;
+        }
+        SettingsHit::AcBrightnessPlus => {
+            s.settings.ac_brightness_level = (s.settings.ac_brightness_level + 5).min(100);
+            changed = true;
+        }
+        SettingsHit::ToggleBatteryBrightnessProfile => {
+            s.settings.battery_brightness_profile_enabled =
+                !s.settings.battery_brightness_profile_enabled;
+            changed = true;
+        }
+        SettingsHit::BatteryBrightnessMinus => {
+            s.settings.battery_brightness_level =
+                s.settings.battery_brightness_level.saturating_sub(5);
+            changed = true;
+        }
+        SettingsHit::BatteryBrightnessPlus => {
+            s.settings.battery_brightness_level =
+                (s.settings.battery_brightness_level + 5).min(100);
+            changed = true;
+        }
         SettingsHit::TrayMiddleClickCycle => {
             s.settings.tray_middle_click_action = match s.settings.tray_middle_click_action {
                 TrayMiddleClickAction::None => TrayMiddleClickAction::TogglePanel,
@@ -9450,24 +9959,147 @@ fn activate_settings_hit(s: &mut AppState, hit: SettingsHit) -> Vec<DeferredActi
                 changed = true;
             }
         }
+        SettingsHit::MonitorExtMinBpMinus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned() {
+                let cur = tt_core::resolve_extended_minimum_breakpoint(&s.settings, &m)
+                    .unwrap_or(tt_core::EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
+                let next = cur
+                    .saturating_sub(5)
+                    .clamp(1, EXTENDED_MINIMUM_BREAKPOINT_MAX);
+                s.settings
+                    .extend_minimum_breakpoints
+                    .insert(m.key.clone(), next);
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorExtMinBpPlus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned() {
+                let cur = tt_core::resolve_extended_minimum_breakpoint(&s.settings, &m)
+                    .unwrap_or(tt_core::EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
+                let next = cur
+                    .saturating_add(5)
+                    .clamp(1, EXTENDED_MINIMUM_BREAKPOINT_MAX);
+                s.settings
+                    .extend_minimum_breakpoints
+                    .insert(m.key.clone(), next);
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorCalAdd(i) => {
+            if let Some(m) = s.monitors.get(i).cloned() {
+                let pts = s
+                    .settings
+                    .calibration_points
+                    .entry(m.key.clone())
+                    .or_default();
+                let next_val = match pts.len() {
+                    0 => 50.0,
+                    1 => 25.0,
+                    2 => 75.0,
+                    _ => ((pts.len() as f64 * 15.0) % 90.0 + 5.0).clamp(0.0, 100.0),
+                };
+                pts.push((next_val, next_val));
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorCalInputMinus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned()
+                && let Some(pts) = s.settings.calibration_points.get_mut(&m.key)
+                && let Some(last) = pts.last_mut()
+            {
+                last.0 = (last.0 - 5.0).clamp(0.0, 100.0);
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorCalInputPlus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned()
+                && let Some(pts) = s.settings.calibration_points.get_mut(&m.key)
+                && let Some(last) = pts.last_mut()
+            {
+                last.0 = (last.0 + 5.0).clamp(0.0, 100.0);
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorCalOutputMinus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned()
+                && let Some(pts) = s.settings.calibration_points.get_mut(&m.key)
+                && let Some(last) = pts.last_mut()
+            {
+                last.1 = (last.1 - 5.0).clamp(0.0, 100.0);
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorCalOutputPlus(i) => {
+            if let Some(m) = s.monitors.get(i).cloned()
+                && let Some(pts) = s.settings.calibration_points.get_mut(&m.key)
+                && let Some(last) = pts.last_mut()
+            {
+                last.1 = (last.1 + 5.0).clamp(0.0, 100.0);
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorCalRemove(i) => {
+            if let Some(m) = s.monitors.get(i).cloned()
+                && let Some(pts) = s.settings.calibration_points.get_mut(&m.key)
+                && pts.pop().is_some()
+            {
+                if pts.is_empty() {
+                    s.settings.calibration_points.remove(&m.key);
+                }
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
+        SettingsHit::MonitorCalReset(i) => {
+            if let Some(m) = s.monitors.get(i).cloned()
+                && s.settings.calibration_points.remove(&m.key).is_some()
+            {
+                let level = tt_core::effective_level(&m, &s.settings);
+                s.send_monitor_brightness(i, level);
+                changed = true;
+            }
+        }
         SettingsHit::ToggleFeatureContrast => {
             s.settings.enable_contrast = !s.settings.enable_contrast;
+            s.sync_worker_config();
             acts.push(DeferredAction::ResizePanelIfVisible);
             changed = true;
         }
         SettingsHit::ToggleFeatureVolume => {
             s.settings.enable_volume = !s.settings.enable_volume;
+            s.sync_worker_config();
             acts.push(DeferredAction::ResizePanelIfVisible);
             changed = true;
         }
         SettingsHit::ToggleFeatureInput => {
             s.settings.enable_input_switch = !s.settings.enable_input_switch;
+            s.sync_worker_config();
             acts.push(DeferredAction::ResizePanelIfVisible);
             changed = true;
         }
         SettingsHit::ToggleFeaturePower => {
             s.settings.enable_power = !s.settings.enable_power;
+            s.sync_worker_config();
             acts.push(DeferredAction::ResizePanelIfVisible);
+            changed = true;
+        }
+        SettingsHit::ToggleCheckCurrentValues => {
+            s.settings.check_current_values = !s.settings.check_current_values;
             changed = true;
         }
         SettingsHit::TimeRuleToggle(i) => {
@@ -10179,6 +10811,14 @@ fn apply_spinbutton_value_to_settings(
             settings.overlay_timeout_ms = snapped;
             true
         }
+        SettingsHit::AcBrightnessMinus | SettingsHit::AcBrightnessPlus => {
+            settings.ac_brightness_level = value.round().clamp(0.0, 100.0) as u8;
+            true
+        }
+        SettingsHit::BatteryBrightnessMinus | SettingsHit::BatteryBrightnessPlus => {
+            settings.battery_brightness_level = value.round().clamp(0.0, 100.0) as u8;
+            true
+        }
         SettingsHit::MonitorMinMinus(i) | SettingsHit::MonitorMinPlus(i) => {
             if let Some(m) = monitors.get(i) {
                 let (_, max) = resolve_remap(settings, m);
@@ -10194,6 +10834,39 @@ fn apply_spinbutton_value_to_settings(
                 let (min, _) = resolve_remap(settings, m);
                 let next_max = value.round().clamp(min as f64, 100.0) as u8;
                 set_monitor_remap(settings, &m.key, min, next_max);
+                true
+            } else {
+                false
+            }
+        }
+        SettingsHit::MonitorExtMinBpMinus(i) | SettingsHit::MonitorExtMinBpPlus(i) => {
+            if let Some(m) = monitors.get(i) {
+                let next = (value.round() as u8).clamp(1, EXTENDED_MINIMUM_BREAKPOINT_MAX);
+                settings
+                    .extend_minimum_breakpoints
+                    .insert(m.key.clone(), next);
+                true
+            } else {
+                false
+            }
+        }
+        SettingsHit::MonitorCalInputMinus(i) | SettingsHit::MonitorCalInputPlus(i) => {
+            if let Some(m) = monitors.get(i)
+                && let Some(pts) = settings.calibration_points.get_mut(&m.key)
+                && let Some(last) = pts.last_mut()
+            {
+                last.0 = value.clamp(0.0, 100.0);
+                true
+            } else {
+                false
+            }
+        }
+        SettingsHit::MonitorCalOutputMinus(i) | SettingsHit::MonitorCalOutputPlus(i) => {
+            if let Some(m) = monitors.get(i)
+                && let Some(pts) = settings.calibration_points.get_mut(&m.key)
+                && let Some(last) = pts.last_mut()
+            {
+                last.1 = value.clamp(0.0, 100.0);
                 true
             } else {
                 false
@@ -10323,8 +10996,18 @@ fn apply_settings_spinbutton_value(
         SettingsHit::MonitorMinMinus(i)
         | SettingsHit::MonitorMinPlus(i)
         | SettingsHit::MonitorMaxMinus(i)
-        | SettingsHit::MonitorMaxPlus(i) => {
-            if let Some(b) = s.monitors.get(i).map(|m| m.brightness) {
+        | SettingsHit::MonitorMaxPlus(i)
+        | SettingsHit::MonitorExtMinBpMinus(i)
+        | SettingsHit::MonitorExtMinBpPlus(i)
+        | SettingsHit::MonitorCalInputMinus(i)
+        | SettingsHit::MonitorCalInputPlus(i)
+        | SettingsHit::MonitorCalOutputMinus(i)
+        | SettingsHit::MonitorCalOutputPlus(i) => {
+            if let Some(b) = s
+                .monitors
+                .get(i)
+                .map(|m| tt_core::effective_level(m, &s.settings))
+            {
                 s.send_monitor_brightness(i, b);
             }
         }
@@ -13041,7 +13724,10 @@ mod tests {
         monitors[0].power_on = false;
         monitors[0].current_input = Some(0x11);
         let mut last_brightness_target = HashMap::new();
-        last_brightness_target.insert(mon_id.clone(), (Instant::now(), 90));
+        last_brightness_target.insert(
+            (mon_id.clone(), BrightnessChannel::Hardware),
+            (Instant::now(), 90),
+        );
         let mut last_feature_target = HashMap::new();
         last_feature_target.insert((mon_id.clone(), 0x12), (Instant::now(), 15));
         last_feature_target.insert((mon_id.clone(), 0x62), (Instant::now(), 80));
@@ -13053,7 +13739,9 @@ mod tests {
             &mut last_brightness_target,
             &mut last_feature_target,
         ));
-        assert!(!last_brightness_target.contains_key(&mon_id));
+        assert!(
+            !last_brightness_target.contains_key(&(mon_id.clone(), BrightnessChannel::Hardware))
+        );
         assert!(!last_feature_target.contains_key(&(mon_id.clone(), 0x12)));
         assert!(!last_feature_target.contains_key(&(mon_id.clone(), 0x62)));
         assert_eq!(monitors[0].brightness, 45);
@@ -13606,5 +14294,200 @@ mod tests {
         assert_eq!(effective_light_sensor_backoff_ms(1_000, 6), 60_000);
         assert_eq!(effective_light_sensor_backoff_ms(1_000, 16), 60_000);
         assert_eq!(effective_light_sensor_backoff_ms(1_000, 99), 60_000);
+    }
+
+    #[test]
+    fn hdr_sdr_route_requires_active_hdr_and_falls_back_to_hardware() {
+        let mut settings = AppSettings::default();
+        let mut mon = MonitorInfo::mock_monitors()[0].clone();
+        settings.sdr_as_main_slider.push(mon.key.clone());
+
+        mon.is_hdr = false;
+        assert!(matches!(
+            resolve_brightness_route(&mon, &settings, 60),
+            BrightnessRoute::Hardware { .. }
+        ));
+
+        mon.is_hdr = true;
+        assert_eq!(
+            resolve_brightness_route(&mon, &settings, 60),
+            BrightnessRoute::Sdr(60)
+        );
+    }
+
+    #[test]
+    fn apply_brightness_echo_preserves_extended_minimum_and_separates_channels() {
+        let mut settings = AppSettings::default();
+        let mut monitors = vec![MonitorInfo::mock_monitors()[0].clone()];
+        let mon_id = monitors[0].id.clone();
+        let mon_key = monitors[0].key.clone();
+        settings.extend_minimum_displays.push(mon_key.clone());
+        settings.extend_minimum_breakpoints.insert(mon_key, 25);
+        monitors[0].brightness = 15;
+        monitors[0].gamma_brightness = Some(60);
+
+        let mut confirmed = HashMap::new();
+        let mut targets = HashMap::new();
+        let now = Instant::now();
+
+        // Hardware echo 0 + Gamma echo 60 should keep UI brightness at 15.
+        assert!(apply_brightness_echo(
+            &mon_id,
+            0,
+            0,
+            BrightnessChannel::Hardware,
+            false,
+            &settings,
+            &mut monitors,
+            &mut confirmed,
+            &mut targets,
+        ));
+        assert_eq!(monitors[0].brightness, 15);
+
+        assert!(apply_brightness_echo(
+            &mon_id,
+            60,
+            60,
+            BrightnessChannel::Gamma,
+            false,
+            &settings,
+            &mut monitors,
+            &mut confirmed,
+            &mut targets,
+        ));
+        assert_eq!(monitors[0].gamma_brightness, Some(60));
+        assert_eq!(monitors[0].brightness, 15);
+
+        // Expanded SDR echo must update sdr_white_level_nits without overwriting m.brightness.
+        assert!(apply_brightness_echo(
+            &mon_id,
+            82,
+            408,
+            BrightnessChannel::Sdr,
+            false,
+            &settings,
+            &mut monitors,
+            &mut confirmed,
+            &mut targets,
+        ));
+        assert!(monitors[0].sdr_white_level_nits.is_some());
+        assert_eq!(monitors[0].brightness, 15);
+
+        // Pending Hardware target suppresses stale Hardware echo, but does NOT suppress Gamma echo.
+        targets.insert((mon_id.clone(), BrightnessChannel::Hardware), (now, 80));
+        assert!(!apply_brightness_echo(
+            &mon_id,
+            40,
+            40,
+            BrightnessChannel::Hardware,
+            false,
+            &settings,
+            &mut monitors,
+            &mut confirmed,
+            &mut targets,
+        ));
+        assert!(apply_brightness_echo(
+            &mon_id,
+            72,
+            72,
+            BrightnessChannel::Gamma,
+            false,
+            &settings,
+            &mut monitors,
+            &mut confirmed,
+            &mut targets,
+        ));
+        assert_eq!(monitors[0].gamma_brightness, Some(72));
+    }
+
+    #[test]
+    fn merge_refreshed_monitors_preserves_gamma_and_queues_non_hdr_restore() {
+        let mut settings = AppSettings::default();
+        let mut prev = MonitorInfo::mock_monitors();
+        prev[0].is_hdr = false;
+        prev[0].gamma_brightness = Some(60);
+        prev[1].is_hdr = true;
+        prev[1].gamma_brightness = Some(50);
+        settings.extend_minimum_displays.push(prev[0].key.clone());
+        settings
+            .extend_minimum_breakpoints
+            .insert(prev[0].key.clone(), 25);
+
+        let mut refreshed = MonitorInfo::mock_monitors();
+        refreshed[0].is_hdr = false;
+        refreshed[0].brightness = 0;
+        refreshed[0].gamma_brightness = None;
+        refreshed[1].is_hdr = true;
+        refreshed[1].brightness = 70;
+        refreshed[1].gamma_brightness = None;
+
+        let restores = merge_refreshed_monitors(&prev, &mut refreshed, &settings);
+        assert_eq!(refreshed[0].gamma_brightness, Some(60));
+        assert_eq!(refreshed[0].brightness, 15);
+        assert_eq!(refreshed[1].gamma_brightness, Some(50));
+        // Only the non-HDR display with gamma < 100 should be queued for gamma restore.
+        assert_eq!(restores, vec![(refreshed[0].id.clone(), 60)]);
+    }
+
+    #[test]
+    fn apply_external_os_brightness_updates_internal_without_touching_external() {
+        let settings = AppSettings::default();
+        let mut monitors = MonitorInfo::mock_monitors();
+        monitors[0].is_internal = true;
+        monitors[0].brightness = 40;
+        monitors[1].is_internal = false;
+        monitors[1].monitor_type = tt_core::MonitorType::DdcCi;
+        monitors[1].brightness = 75;
+        let mut confirmed = HashMap::new();
+        let mut targets = HashMap::new();
+
+        assert!(apply_external_os_brightness(
+            62,
+            &settings,
+            &mut monitors,
+            &mut confirmed,
+            &mut targets,
+        ));
+        assert_eq!(monitors[0].brightness, 62);
+        assert_eq!(monitors[1].brightness, 75);
+        assert_eq!(
+            confirmed.get(&monitors[0].id).map(|m| m.brightness),
+            Some(62)
+        );
+    }
+
+    #[test]
+    fn collect_auto_apply_targets_respects_skip_disabled_quarantine_and_dedup() {
+        let mut monitors = MonitorInfo::mock_monitors();
+        // Ensure 3 monitors for testing skip, quarantine, and eligible.
+        let mut m2 = monitors[1].clone();
+        m2.id = "mon-2".to_string();
+        m2.key = "KEY-2".to_string();
+        monitors.push(m2);
+
+        let mut settings = AppSettings::default();
+        settings
+            .skip_auto_apply_displays
+            .push(monitors[0].key.clone());
+        monitors[1].ddc_quarantined = true;
+
+        let mut known = std::collections::BTreeMap::new();
+        known.insert(tt_core::known_display_key(&monitors[0]).to_string(), 30);
+        known.insert(tt_core::known_display_key(&monitors[1]).to_string(), 40);
+        known.insert(tt_core::known_display_key(&monitors[2]).to_string(), 55);
+
+        let mut window = AutoApplyWindow::new();
+
+        let first =
+            collect_auto_apply_targets(&monitors, &settings, &known, Some(&window.applied_keys));
+        assert_eq!(first, vec![(2, "KEY-2".to_string(), 55)]);
+        for (_, key, _) in &first {
+            window.applied_keys.insert(key.clone());
+        }
+
+        // Second refresh in same wake window deduplicates already-applied monitor.
+        let second =
+            collect_auto_apply_targets(&monitors, &settings, &known, Some(&window.applied_keys));
+        assert!(second.is_empty());
     }
 }

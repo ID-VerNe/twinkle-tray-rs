@@ -513,6 +513,19 @@ pub struct PanelStrings {
     pub overlay_win11_label: Cow<'static, str>,
     pub overlay_classic_label: Cow<'static, str>,
     pub disable_overlay_label: Cow<'static, str>,
+    pub apply_brightness_startup_label: Cow<'static, str>,
+    pub auto_apply_brightness_label: Cow<'static, str>,
+    pub skip_auto_apply_label: Cow<'static, str>,
+    pub ac_profile_label: Cow<'static, str>,
+    pub ac_level_label: Cow<'static, str>,
+    pub battery_profile_label: Cow<'static, str>,
+    pub battery_level_label: Cow<'static, str>,
+    pub extend_min_bp_label: Cow<'static, str>,
+    pub calibration_label: Cow<'static, str>,
+    pub cal_add_label: Cow<'static, str>,
+    pub cal_in_label: Cow<'static, str>,
+    pub cal_out_label: Cow<'static, str>,
+    pub cal_reset_label: Cow<'static, str>,
     pub taskbar_auto_label: Cow<'static, str>,
     pub taskbar_bottom_label: Cow<'static, str>,
     pub taskbar_top_label: Cow<'static, str>,
@@ -545,6 +558,8 @@ pub struct PanelStrings {
     pub feat_input_desc: Cow<'static, str>,
     pub feat_power_title: Cow<'static, str>,
     pub feat_power_desc: Cow<'static, str>,
+    pub feat_check_current_title: Cow<'static, str>,
+    pub feat_check_current_desc: Cow<'static, str>,
     // Time / SunCalc
     pub sun_sunrise_label: Cow<'static, str>,
     pub sun_sunset_label: Cow<'static, str>,
@@ -750,6 +765,19 @@ impl Default for PanelStrings {
             overlay_win11_label: Cow::Borrowed("Win11"),
             overlay_classic_label: Cow::Borrowed("Classic"),
             disable_overlay_label: Cow::Borrowed("Disable overlay"),
+            apply_brightness_startup_label: Cow::Borrowed("Apply brightness at startup"),
+            auto_apply_brightness_label: Cow::Borrowed("Auto-apply brightness"),
+            skip_auto_apply_label: Cow::Borrowed("Skip auto-apply to specific monitors"),
+            ac_profile_label: Cow::Borrowed("Plugged in (AC) brightness profile"),
+            ac_level_label: Cow::Borrowed("AC brightness (%)"),
+            battery_profile_label: Cow::Borrowed("On battery brightness profile"),
+            battery_level_label: Cow::Borrowed("Battery brightness (%)"),
+            extend_min_bp_label: Cow::Borrowed("Ext. min %"),
+            calibration_label: Cow::Borrowed("Calibration"),
+            cal_add_label: Cow::Borrowed("+ Point"),
+            cal_in_label: Cow::Borrowed("In"),
+            cal_out_label: Cow::Borrowed("Out"),
+            cal_reset_label: Cow::Borrowed("Reset"),
             taskbar_auto_label: Cow::Borrowed("Auto"),
             taskbar_bottom_label: Cow::Borrowed("Bottom"),
             taskbar_top_label: Cow::Borrowed("Top"),
@@ -781,6 +809,10 @@ impl Default for PanelStrings {
             feat_input_desc: Cow::Borrowed("Show HDMI, DisplayPort, and USB-C input selector pills"),
             feat_power_title: Cow::Borrowed("Monitor Power"),
             feat_power_desc: Cow::Borrowed("Show per-monitor and footer power-off buttons"),
+            feat_check_current_title: Cow::Borrowed("Check Current Values"),
+            feat_check_current_desc: Cow::Borrowed(
+                "Always get the latest values from the monitor when opening the brightness panel.",
+            ),
             sun_sunrise_label: Cow::Borrowed("Sunrise"),
             sun_sunset_label: Cow::Borrowed("Sunset"),
             sun_golden_hour_label: Cow::Borrowed("Golden hr"),
@@ -1030,6 +1062,15 @@ pub enum SettingsHit {
     ToggleMock,
     ToggleInvertScroll,
     ToggleDisableOverlay,
+    ToggleApplyBrightnessAtStartup,
+    ToggleAutoApplyBrightness,
+    ToggleSkipAutoApplyMonitor(usize),
+    ToggleAcBrightnessProfile,
+    AcBrightnessMinus,
+    AcBrightnessPlus,
+    ToggleBatteryBrightnessProfile,
+    BatteryBrightnessMinus,
+    BatteryBrightnessPlus,
     TaskbarScrollOff,
     TaskbarScrollTrayOnly,
     TaskbarScrollFull,
@@ -1067,12 +1108,22 @@ pub enum SettingsHit {
     MonitorToggleHdrSdr(usize),
     MonitorToggleGamma(usize),
     MonitorToggleExtendMin(usize),
+    MonitorExtMinBpMinus(usize),
+    MonitorExtMinBpPlus(usize),
+    MonitorCalAdd(usize),
+    MonitorCalInputMinus(usize),
+    MonitorCalInputPlus(usize),
+    MonitorCalOutputMinus(usize),
+    MonitorCalOutputPlus(usize),
+    MonitorCalRemove(usize),
+    MonitorCalReset(usize),
     MonitorClearQuarantine(usize),
     // Features
     ToggleFeatureContrast,
     ToggleFeatureVolume,
     ToggleFeatureInput,
     ToggleFeaturePower,
+    ToggleCheckCurrentValues,
     // Time Adjustments
     TimeRuleTimeMinus(usize),
     TimeRuleEditTime(usize),
@@ -2392,6 +2443,15 @@ pub fn clamp_settings_focus(
         | SettingsHit::MonitorToggleHdrSdr(i)
         | SettingsHit::MonitorToggleGamma(i)
         | SettingsHit::MonitorToggleExtendMin(i)
+        | SettingsHit::MonitorExtMinBpMinus(i)
+        | SettingsHit::MonitorExtMinBpPlus(i)
+        | SettingsHit::MonitorCalAdd(i)
+        | SettingsHit::MonitorCalInputMinus(i)
+        | SettingsHit::MonitorCalInputPlus(i)
+        | SettingsHit::MonitorCalOutputMinus(i)
+        | SettingsHit::MonitorCalOutputPlus(i)
+        | SettingsHit::MonitorCalRemove(i)
+        | SettingsHit::MonitorCalReset(i)
         | SettingsHit::MonitorClearQuarantine(i) => {
             if !layout.monitor_cards.is_empty() {
                 let clamped = i.min(layout.monitor_cards.len() - 1);
@@ -2500,6 +2560,22 @@ pub struct MonitorCardLayout {
     pub toggle_hdr_sdr: D2D_RECT_F,
     pub toggle_gamma: D2D_RECT_F,
     pub toggle_extend_min: D2D_RECT_F,
+    pub ext_min_bp_label_rect: D2D_RECT_F,
+    pub ext_min_bp_minus: D2D_RECT_F,
+    pub ext_min_bp_val: D2D_RECT_F,
+    pub ext_min_bp_plus: D2D_RECT_F,
+    pub cal_label_rect: D2D_RECT_F,
+    pub cal_add_btn: D2D_RECT_F,
+    pub cal_in_label_rect: D2D_RECT_F,
+    pub cal_in_minus: D2D_RECT_F,
+    pub cal_in_val: D2D_RECT_F,
+    pub cal_in_plus: D2D_RECT_F,
+    pub cal_out_label_rect: D2D_RECT_F,
+    pub cal_out_minus: D2D_RECT_F,
+    pub cal_out_val: D2D_RECT_F,
+    pub cal_out_plus: D2D_RECT_F,
+    pub cal_remove_btn: D2D_RECT_F,
+    pub cal_reset_btn: D2D_RECT_F,
     pub quarantine_badge_rect: Option<D2D_RECT_F>,
     pub clear_quarantine_btn: Option<D2D_RECT_F>,
 }
@@ -2649,6 +2725,18 @@ pub struct SettingsLayout {
     pub toggle_mock: D2D_RECT_F,
     pub toggle_invert_scroll: D2D_RECT_F,
     pub toggle_disable_overlay: D2D_RECT_F,
+    pub toggle_apply_brightness_startup: D2D_RECT_F,
+    pub toggle_auto_apply_brightness: D2D_RECT_F,
+    pub skip_auto_apply_label_rect: Option<D2D_RECT_F>,
+    pub skip_auto_apply_btns: Vec<D2D_RECT_F>,
+    pub toggle_ac_profile: D2D_RECT_F,
+    pub ac_level_label_rect: D2D_RECT_F,
+    pub ac_level_minus: D2D_RECT_F,
+    pub ac_level_plus: D2D_RECT_F,
+    pub toggle_battery_profile: D2D_RECT_F,
+    pub battery_level_label_rect: D2D_RECT_F,
+    pub battery_level_minus: D2D_RECT_F,
+    pub battery_level_plus: D2D_RECT_F,
     pub taskbar_scroll_btns: [D2D_RECT_F; 3],
     pub tray_middle_click_btn: D2D_RECT_F,
     pub scroll_step_label_rect: D2D_RECT_F,
@@ -2677,6 +2765,7 @@ pub struct SettingsLayout {
     pub toggle_feat_volume: D2D_RECT_F,
     pub toggle_feat_input: D2D_RECT_F,
     pub toggle_feat_power: D2D_RECT_F,
+    pub toggle_feat_check_current: D2D_RECT_F,
     // Time Adjustments
     pub time_rows: Vec<TimeRuleRowLayout>,
     pub time_add_btn: D2D_RECT_F,
@@ -3370,7 +3459,70 @@ impl SettingsLayout {
         let mut toggle_invert_scroll = rect(toggle_left, gy, content_right, gy + toggle_h);
         gy += tog_step;
         let mut toggle_disable_overlay = rect(toggle_left, gy, content_right, gy + toggle_h);
-        gy += tog_step + 6.0;
+        gy += tog_step;
+        let mut toggle_apply_brightness_startup =
+            rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut toggle_auto_apply_brightness = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let (mut skip_auto_apply_label_rect, mut skip_auto_apply_btns) = if monitors_len > 0 {
+            let lbl_h = (20.0 * row_scale).round();
+            let lbl_r = rect(content_left, gy, content_right, gy + lbl_h);
+            let mut skip_flow =
+                FlowRow::new(content_left, content_right, lbl_r.bottom + 4.0, 6.0, 6.0);
+            let pill_w = (104.0 * (1.0 + (ts - 1.0) * 0.15)).round().min(content_w);
+            let mut btns = Vec::with_capacity(monitors_len);
+            for _ in 0..monitors_len {
+                btns.push(skip_flow.place(pill_w, ctrl_h));
+            }
+            gy = skip_flow.bottom() + 8.0;
+            (Some(lbl_r), btns)
+        } else {
+            (None, Vec::new())
+        };
+        let mut toggle_ac_profile = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let p_val_w = (44.0 * (1.0 + (ts - 1.0) * 0.25)).round();
+        let mut ac_level_plus = rect(
+            content_right - MIN_TARGET_SIZE_DIP,
+            gy,
+            content_right,
+            gy + ctrl_h,
+        );
+        let mut ac_level_minus = rect(
+            (ac_level_plus.left - p_val_w - MIN_TARGET_SIZE_DIP).max(content_left + 80.0),
+            gy,
+            (ac_level_plus.left - p_val_w).max(content_left + 80.0 + MIN_TARGET_SIZE_DIP),
+            gy + ctrl_h,
+        );
+        let mut ac_level_label_rect = rect(
+            content_left,
+            gy,
+            (ac_level_minus.left - 6.0).max(content_left + 20.0),
+            gy + ctrl_h,
+        );
+        gy += ctrl_h + 6.0;
+        let mut toggle_battery_profile = rect(toggle_left, gy, content_right, gy + toggle_h);
+        gy += tog_step;
+        let mut battery_level_plus = rect(
+            content_right - MIN_TARGET_SIZE_DIP,
+            gy,
+            content_right,
+            gy + ctrl_h,
+        );
+        let mut battery_level_minus = rect(
+            (battery_level_plus.left - p_val_w - MIN_TARGET_SIZE_DIP).max(content_left + 80.0),
+            gy,
+            (battery_level_plus.left - p_val_w).max(content_left + 80.0 + MIN_TARGET_SIZE_DIP),
+            gy + ctrl_h,
+        );
+        let mut battery_level_label_rect = rect(
+            content_left,
+            gy,
+            (battery_level_minus.left - 6.0).max(content_left + 20.0),
+            gy + ctrl_h,
+        );
+        gy += ctrl_h + 8.0;
 
         let step_h = ctrl_h;
         let (
@@ -3587,12 +3739,58 @@ impl SettingsLayout {
             let toggle_gamma = pill_flow.place(pill_w, pill_h);
             let toggle_extend_min = pill_flow.place(pill_w, pill_h);
 
+            let mut bp_flow = FlowRow::new(inner_l, inner_r, pill_flow.bottom() + 8.0, 8.0, 6.0);
+            let bp_lbl_w = (72.0 * (1.0 + (ts - 1.0) * 0.2)).round().min(inner_w);
+            let bp_val_w = (44.0 * (1.0 + (ts - 1.0) * 0.2)).round();
+            let bp_grp = bp_flow.place_group(
+                &[bp_lbl_w, MIN_TARGET_SIZE_DIP, bp_val_w, MIN_TARGET_SIZE_DIP],
+                FlowGroupSpec {
+                    inner_gap: 2.0,
+                    height: ctrl_h,
+                },
+            );
+
+            let mut cal_flow = FlowRow::new(inner_l, inner_r, bp_flow.bottom() + 6.0, 6.0, 6.0);
+            let cal_lbl_w = (96.0 * (1.0 + (ts - 1.0) * 0.2)).round().min(inner_w);
+            let cal_label_rect = cal_flow.place(cal_lbl_w, ctrl_h);
+            let cal_add_w = (62.0 * (1.0 + (ts - 1.0) * 0.15)).round().min(inner_w);
+            let cal_add_btn = cal_flow.place(cal_add_w, ctrl_h);
+            let cal_io_lbl_w = (26.0 * (1.0 + (ts - 1.0) * 0.2)).round();
+            let cal_io_val_w = (38.0 * (1.0 + (ts - 1.0) * 0.2)).round();
+            let cal_in_grp = cal_flow.place_group(
+                &[
+                    cal_io_lbl_w,
+                    MIN_TARGET_SIZE_DIP,
+                    cal_io_val_w,
+                    MIN_TARGET_SIZE_DIP,
+                ],
+                FlowGroupSpec {
+                    inner_gap: 2.0,
+                    height: ctrl_h,
+                },
+            );
+            let cal_out_grp = cal_flow.place_group(
+                &[
+                    cal_io_lbl_w,
+                    MIN_TARGET_SIZE_DIP,
+                    cal_io_val_w,
+                    MIN_TARGET_SIZE_DIP,
+                ],
+                FlowGroupSpec {
+                    inner_gap: 2.0,
+                    height: ctrl_h,
+                },
+            );
+            let cal_remove_btn = cal_flow.place(MIN_TARGET_SIZE_DIP, ctrl_h);
+            let cal_reset_w = (54.0 * (1.0 + (ts - 1.0) * 0.15)).round().min(inner_w);
+            let cal_reset_btn = cal_flow.place(cal_reset_w, ctrl_h);
+
             let is_quarantined = monitors_quarantined
                 .get(monitor_cards.len())
                 .copied()
                 .unwrap_or(false);
             let (quarantine_badge_rect, clear_quarantine_btn, card_bot) = if is_quarantined {
-                let q_top = pill_flow.bottom() + 8.0;
+                let q_top = cal_flow.bottom() + 8.0;
                 let q_h = if ts <= 1.001 {
                     MIN_TARGET_SIZE_DIP
                 } else {
@@ -3617,7 +3815,7 @@ impl SettingsLayout {
                     (Some(badge_r), Some(btn_r), btn_top + q_h + 10.0)
                 }
             } else {
-                (None, None, pill_flow.bottom() + 10.0)
+                (None, None, cal_flow.bottom() + 10.0)
             };
             let card = rect(content_left, card_top, content_right, card_bot);
             monitor_cards.push(MonitorCardLayout {
@@ -3643,6 +3841,22 @@ impl SettingsLayout {
                 toggle_hdr_sdr,
                 toggle_gamma,
                 toggle_extend_min,
+                ext_min_bp_label_rect: bp_grp[0],
+                ext_min_bp_minus: bp_grp[1],
+                ext_min_bp_val: bp_grp[2],
+                ext_min_bp_plus: bp_grp[3],
+                cal_label_rect,
+                cal_add_btn,
+                cal_in_label_rect: cal_in_grp[0],
+                cal_in_minus: cal_in_grp[1],
+                cal_in_val: cal_in_grp[2],
+                cal_in_plus: cal_in_grp[3],
+                cal_out_label_rect: cal_out_grp[0],
+                cal_out_minus: cal_out_grp[1],
+                cal_out_val: cal_out_grp[2],
+                cal_out_plus: cal_out_grp[3],
+                cal_remove_btn,
+                cal_reset_btn,
                 quarantine_badge_rect,
                 clear_quarantine_btn,
             });
@@ -3667,7 +3881,7 @@ impl SettingsLayout {
         } else {
             features_card_h + 8.0
         };
-        let total_features_h = 16.0 + feat_card_step * 4.0 + 12.0;
+        let total_features_h = 16.0 + feat_card_step * 5.0 + 12.0;
 
         // Time Adjustments tab (relative to y = 0.0)
         let mut ty = 12.0_f32;
@@ -4360,6 +4574,22 @@ impl SettingsLayout {
         shift_rect_y(&mut toggle_mock, gen_dy);
         shift_rect_y(&mut toggle_invert_scroll, gen_dy);
         shift_rect_y(&mut toggle_disable_overlay, gen_dy);
+        shift_rect_y(&mut toggle_apply_brightness_startup, gen_dy);
+        shift_rect_y(&mut toggle_auto_apply_brightness, gen_dy);
+        if let Some(r) = &mut skip_auto_apply_label_rect {
+            shift_rect_y(r, gen_dy);
+        }
+        for r in &mut skip_auto_apply_btns {
+            shift_rect_y(r, gen_dy);
+        }
+        shift_rect_y(&mut toggle_ac_profile, gen_dy);
+        shift_rect_y(&mut ac_level_label_rect, gen_dy);
+        shift_rect_y(&mut ac_level_minus, gen_dy);
+        shift_rect_y(&mut ac_level_plus, gen_dy);
+        shift_rect_y(&mut toggle_battery_profile, gen_dy);
+        shift_rect_y(&mut battery_level_label_rect, gen_dy);
+        shift_rect_y(&mut battery_level_minus, gen_dy);
+        shift_rect_y(&mut battery_level_plus, gen_dy);
         shift_rect_y(&mut scroll_step_label_rect, gen_dy);
         shift_rect_y(&mut scroll_minus, gen_dy);
         shift_rect_y(&mut scroll_plus, gen_dy);
@@ -4407,6 +4637,22 @@ impl SettingsLayout {
             shift_rect_y(&mut c.toggle_hdr_sdr, mon_dy);
             shift_rect_y(&mut c.toggle_gamma, mon_dy);
             shift_rect_y(&mut c.toggle_extend_min, mon_dy);
+            shift_rect_y(&mut c.ext_min_bp_label_rect, mon_dy);
+            shift_rect_y(&mut c.ext_min_bp_minus, mon_dy);
+            shift_rect_y(&mut c.ext_min_bp_val, mon_dy);
+            shift_rect_y(&mut c.ext_min_bp_plus, mon_dy);
+            shift_rect_y(&mut c.cal_label_rect, mon_dy);
+            shift_rect_y(&mut c.cal_add_btn, mon_dy);
+            shift_rect_y(&mut c.cal_in_label_rect, mon_dy);
+            shift_rect_y(&mut c.cal_in_minus, mon_dy);
+            shift_rect_y(&mut c.cal_in_val, mon_dy);
+            shift_rect_y(&mut c.cal_in_plus, mon_dy);
+            shift_rect_y(&mut c.cal_out_label_rect, mon_dy);
+            shift_rect_y(&mut c.cal_out_minus, mon_dy);
+            shift_rect_y(&mut c.cal_out_val, mon_dy);
+            shift_rect_y(&mut c.cal_out_plus, mon_dy);
+            shift_rect_y(&mut c.cal_remove_btn, mon_dy);
+            shift_rect_y(&mut c.cal_reset_btn, mon_dy);
             if let Some(r) = &mut c.quarantine_badge_rect {
                 shift_rect_y(r, mon_dy);
             }
@@ -4446,6 +4692,12 @@ impl SettingsLayout {
             fy0 + feat_card_step * 3.0 + feat_toggle_off,
             content_right,
             fy0 + feat_card_step * 3.0 + feat_toggle_off + toggle_h,
+        );
+        let mut toggle_feat_check_current = rect(
+            toggle_left,
+            fy0 + feat_card_step * 4.0 + feat_toggle_off,
+            content_right,
+            fy0 + feat_card_step * 4.0 + feat_toggle_off + toggle_h,
         );
 
         // Shift Time Adjustments controls by viewport.top - time_scroll
@@ -4662,6 +4914,20 @@ impl SettingsLayout {
             toggle_mock = m(toggle_mock);
             toggle_invert_scroll = m(toggle_invert_scroll);
             toggle_disable_overlay = m(toggle_disable_overlay);
+            toggle_apply_brightness_startup = m(toggle_apply_brightness_startup);
+            toggle_auto_apply_brightness = m(toggle_auto_apply_brightness);
+            skip_auto_apply_label_rect = skip_auto_apply_label_rect.map(m);
+            for r in &mut skip_auto_apply_btns {
+                *r = m(*r);
+            }
+            toggle_ac_profile = m(toggle_ac_profile);
+            ac_level_label_rect = m(ac_level_label_rect);
+            ac_level_minus = m(ac_level_minus);
+            ac_level_plus = m(ac_level_plus);
+            toggle_battery_profile = m(toggle_battery_profile);
+            battery_level_label_rect = m(battery_level_label_rect);
+            battery_level_minus = m(battery_level_minus);
+            battery_level_plus = m(battery_level_plus);
             for r in &mut taskbar_scroll_btns {
                 *r = m(*r);
             }
@@ -4708,6 +4974,22 @@ impl SettingsLayout {
                 c.toggle_hdr_sdr = m(c.toggle_hdr_sdr);
                 c.toggle_gamma = m(c.toggle_gamma);
                 c.toggle_extend_min = m(c.toggle_extend_min);
+                c.ext_min_bp_label_rect = m(c.ext_min_bp_label_rect);
+                c.ext_min_bp_minus = m(c.ext_min_bp_minus);
+                c.ext_min_bp_val = m(c.ext_min_bp_val);
+                c.ext_min_bp_plus = m(c.ext_min_bp_plus);
+                c.cal_label_rect = m(c.cal_label_rect);
+                c.cal_add_btn = m(c.cal_add_btn);
+                c.cal_in_label_rect = m(c.cal_in_label_rect);
+                c.cal_in_minus = m(c.cal_in_minus);
+                c.cal_in_val = m(c.cal_in_val);
+                c.cal_in_plus = m(c.cal_in_plus);
+                c.cal_out_label_rect = m(c.cal_out_label_rect);
+                c.cal_out_minus = m(c.cal_out_minus);
+                c.cal_out_val = m(c.cal_out_val);
+                c.cal_out_plus = m(c.cal_out_plus);
+                c.cal_remove_btn = m(c.cal_remove_btn);
+                c.cal_reset_btn = m(c.cal_reset_btn);
                 if let Some(r) = &mut c.quarantine_badge_rect {
                     *r = m(*r);
                 }
@@ -4719,6 +5001,7 @@ impl SettingsLayout {
             toggle_feat_volume = m(toggle_feat_volume);
             toggle_feat_input = m(toggle_feat_input);
             toggle_feat_power = m(toggle_feat_power);
+            toggle_feat_check_current = m(toggle_feat_check_current);
             for row in &mut time_rows {
                 row.row = m(row.row);
                 row.time_minus = m(row.time_minus);
@@ -4867,6 +5150,18 @@ impl SettingsLayout {
             toggle_mock,
             toggle_invert_scroll,
             toggle_disable_overlay,
+            toggle_apply_brightness_startup,
+            toggle_auto_apply_brightness,
+            skip_auto_apply_label_rect,
+            skip_auto_apply_btns,
+            toggle_ac_profile,
+            ac_level_label_rect,
+            ac_level_minus,
+            ac_level_plus,
+            toggle_battery_profile,
+            battery_level_label_rect,
+            battery_level_minus,
+            battery_level_plus,
             taskbar_scroll_btns,
             tray_middle_click_btn,
             scroll_step_label_rect,
@@ -4893,6 +5188,7 @@ impl SettingsLayout {
             toggle_feat_volume,
             toggle_feat_input,
             toggle_feat_power,
+            toggle_feat_check_current,
             time_rows,
             time_add_btn,
             lat_label_rect,
@@ -5068,6 +5364,35 @@ impl SettingsLayout {
                 if hit_rect(self.toggle_disable_overlay, x, y) {
                     return SettingsHit::ToggleDisableOverlay;
                 }
+                if hit_rect(self.toggle_apply_brightness_startup, x, y) {
+                    return SettingsHit::ToggleApplyBrightnessAtStartup;
+                }
+                if hit_rect(self.toggle_auto_apply_brightness, x, y) {
+                    return SettingsHit::ToggleAutoApplyBrightness;
+                }
+                for (i, r) in self.skip_auto_apply_btns.iter().enumerate() {
+                    if hit_rect(*r, x, y) {
+                        return SettingsHit::ToggleSkipAutoApplyMonitor(i);
+                    }
+                }
+                if hit_rect(self.toggle_ac_profile, x, y) {
+                    return SettingsHit::ToggleAcBrightnessProfile;
+                }
+                if hit_rect(self.ac_level_minus, x, y) {
+                    return SettingsHit::AcBrightnessMinus;
+                }
+                if hit_rect(self.ac_level_plus, x, y) {
+                    return SettingsHit::AcBrightnessPlus;
+                }
+                if hit_rect(self.toggle_battery_profile, x, y) {
+                    return SettingsHit::ToggleBatteryBrightnessProfile;
+                }
+                if hit_rect(self.battery_level_minus, x, y) {
+                    return SettingsHit::BatteryBrightnessMinus;
+                }
+                if hit_rect(self.battery_level_plus, x, y) {
+                    return SettingsHit::BatteryBrightnessPlus;
+                }
                 if hit_rect(self.taskbar_scroll_btns[0], x, y) {
                     return SettingsHit::TaskbarScrollOff;
                 }
@@ -5168,6 +5493,33 @@ impl SettingsLayout {
                     if hit_rect(c.toggle_extend_min, x, y) {
                         return SettingsHit::MonitorToggleExtendMin(i);
                     }
+                    if hit_rect(c.ext_min_bp_minus, x, y) {
+                        return SettingsHit::MonitorExtMinBpMinus(i);
+                    }
+                    if hit_rect(c.ext_min_bp_plus, x, y) {
+                        return SettingsHit::MonitorExtMinBpPlus(i);
+                    }
+                    if hit_rect(c.cal_add_btn, x, y) {
+                        return SettingsHit::MonitorCalAdd(i);
+                    }
+                    if hit_rect(c.cal_in_minus, x, y) {
+                        return SettingsHit::MonitorCalInputMinus(i);
+                    }
+                    if hit_rect(c.cal_in_plus, x, y) {
+                        return SettingsHit::MonitorCalInputPlus(i);
+                    }
+                    if hit_rect(c.cal_out_minus, x, y) {
+                        return SettingsHit::MonitorCalOutputMinus(i);
+                    }
+                    if hit_rect(c.cal_out_plus, x, y) {
+                        return SettingsHit::MonitorCalOutputPlus(i);
+                    }
+                    if hit_rect(c.cal_remove_btn, x, y) {
+                        return SettingsHit::MonitorCalRemove(i);
+                    }
+                    if hit_rect(c.cal_reset_btn, x, y) {
+                        return SettingsHit::MonitorCalReset(i);
+                    }
                     if let Some(r) = c.clear_quarantine_btn
                         && hit_rect(r, x, y)
                     {
@@ -5190,6 +5542,9 @@ impl SettingsLayout {
                 }
                 if hit_rect(self.toggle_feat_power, x, y) {
                     return SettingsHit::ToggleFeaturePower;
+                }
+                if hit_rect(self.toggle_feat_check_current, x, y) {
+                    return SettingsHit::ToggleCheckCurrentValues;
                 }
             }
             SettingsTab::TimeAdjustments => {
@@ -5488,6 +5843,33 @@ impl SettingsLayout {
                     self.toggle_disable_overlay,
                 ));
                 items.push((
+                    SettingsHit::ToggleApplyBrightnessAtStartup,
+                    self.toggle_apply_brightness_startup,
+                ));
+                items.push((
+                    SettingsHit::ToggleAutoApplyBrightness,
+                    self.toggle_auto_apply_brightness,
+                ));
+                for (i, r) in self.skip_auto_apply_btns.iter().enumerate() {
+                    items.push((SettingsHit::ToggleSkipAutoApplyMonitor(i), *r));
+                }
+                items.push((
+                    SettingsHit::ToggleAcBrightnessProfile,
+                    self.toggle_ac_profile,
+                ));
+                items.push((
+                    SettingsHit::AcBrightnessMinus,
+                    union_rects_pair(self.ac_level_minus, self.ac_level_plus),
+                ));
+                items.push((
+                    SettingsHit::ToggleBatteryBrightnessProfile,
+                    self.toggle_battery_profile,
+                ));
+                items.push((
+                    SettingsHit::BatteryBrightnessMinus,
+                    union_rects_pair(self.battery_level_minus, self.battery_level_plus),
+                ));
+                items.push((
                     SettingsHit::ScrollMinus,
                     union_rects_pair(self.scroll_minus, self.scroll_plus),
                 ));
@@ -5543,6 +5925,25 @@ impl SettingsLayout {
                         SettingsHit::MonitorToggleExtendMin(i),
                         card.toggle_extend_min,
                     ));
+                    items.push((
+                        SettingsHit::MonitorExtMinBpMinus(i),
+                        union_rects_triple(
+                            card.ext_min_bp_minus,
+                            card.ext_min_bp_val,
+                            card.ext_min_bp_plus,
+                        ),
+                    ));
+                    items.push((SettingsHit::MonitorCalAdd(i), card.cal_add_btn));
+                    items.push((
+                        SettingsHit::MonitorCalInputMinus(i),
+                        union_rects_triple(card.cal_in_minus, card.cal_in_val, card.cal_in_plus),
+                    ));
+                    items.push((
+                        SettingsHit::MonitorCalOutputMinus(i),
+                        union_rects_triple(card.cal_out_minus, card.cal_out_val, card.cal_out_plus),
+                    ));
+                    items.push((SettingsHit::MonitorCalRemove(i), card.cal_remove_btn));
+                    items.push((SettingsHit::MonitorCalReset(i), card.cal_reset_btn));
                     if let Some(r) = card.clear_quarantine_btn {
                         items.push((SettingsHit::MonitorClearQuarantine(i), r));
                     }
@@ -5556,6 +5957,10 @@ impl SettingsLayout {
                 items.push((SettingsHit::ToggleFeatureVolume, self.toggle_feat_volume));
                 items.push((SettingsHit::ToggleFeatureInput, self.toggle_feat_input));
                 items.push((SettingsHit::ToggleFeaturePower, self.toggle_feat_power));
+                items.push((
+                    SettingsHit::ToggleCheckCurrentValues,
+                    self.toggle_feat_check_current,
+                ));
             }
             SettingsTab::TimeAdjustments => {
                 for (i, row) in self.time_rows.iter().enumerate() {
@@ -7603,11 +8008,7 @@ fn draw_monitor_row(
         let is_drag = state
             .active_slider
             .is_some_and(|(id, kind)| id == row.monitor_id && kind == SliderKind::Brightness);
-        let main_value = if uses_gamma_slider(monitor, state.settings) {
-            monitor.gamma_brightness.unwrap_or(monitor.brightness)
-        } else {
-            monitor.brightness
-        };
+        let main_value = tt_core::effective_level(monitor, state.settings);
         draw_fluent_slider(
             rt,
             brushes,
@@ -8041,13 +8442,15 @@ pub fn draw_overlay(
     brushes: &mut BrushCache,
     palette: &Palette,
     monitors: &[MonitorInfo],
+    settings: &AppSettings,
     width: f32,
     height: f32,
     classic: bool,
     text_scale: f32,
 ) {
     draw_overlay_with_rtl(
-        rt, res, brushes, palette, monitors, width, height, classic, res.is_rtl, text_scale,
+        rt, res, brushes, palette, monitors, settings, width, height, classic, res.is_rtl,
+        text_scale,
     );
 }
 
@@ -8058,6 +8461,7 @@ pub fn draw_overlay_with_rtl(
     brushes: &mut BrushCache,
     palette: &Palette,
     monitors: &[MonitorInfo],
+    settings: &AppSettings,
     width: f32,
     height: f32,
     classic: bool,
@@ -8121,8 +8525,9 @@ pub fn draw_overlay_with_rtl(
                 };
                 draw_vector_icon(rt, res, col.icon_center, 6.5, icon, &sec_brush);
 
+                let level = tt_core::effective_level(m, settings);
                 rt.FillRectangle(&col.track_rect, &track_brush);
-                let fill = col.fill_rect(m.brightness);
+                let fill = col.fill_rect(level);
                 if fill.bottom > fill.top {
                     rt.FillRectangle(&fill, &fill_brush);
                 }
@@ -8130,7 +8535,7 @@ pub fn draw_overlay_with_rtl(
                 draw_text(
                     rt,
                     res,
-                    &format!("{}", m.brightness),
+                    &format!("{}", level),
                     &res.fmt_overlay_val_center,
                     &col.value_rect,
                     &text_brush,
@@ -8163,7 +8568,8 @@ pub fn draw_overlay_with_rtl(
                 width,
                 is_rtl,
             );
-            let t = (m.brightness as f32 / 100.0).clamp(0.0, 1.0);
+            let level = tt_core::effective_level(m, settings);
+            let t = (level as f32 / 100.0).clamp(0.0, 1.0);
             let fill_r = if is_rtl {
                 let fx = bar_r.right - (bar_r.right - bar_r.left) * t;
                 rect(fx, bar_r.top, bar_r.right, bar_r.bottom)
@@ -8188,7 +8594,7 @@ pub fn draw_overlay_with_rtl(
             draw_text(
                 rt,
                 res,
-                &format!("{}", m.brightness),
+                &format!("{}", level),
                 &res.fmt_overlay_val,
                 &val_rect,
                 &text_brush,
@@ -9186,6 +9592,30 @@ unsafe fn draw_tab_general(
                 state.settings.disable_overlay,
                 SettingsHit::ToggleDisableOverlay,
             ),
+            (
+                s.apply_brightness_startup_label.as_ref(),
+                layout.toggle_apply_brightness_startup,
+                state.settings.apply_brightness_at_startup,
+                SettingsHit::ToggleApplyBrightnessAtStartup,
+            ),
+            (
+                s.auto_apply_brightness_label.as_ref(),
+                layout.toggle_auto_apply_brightness,
+                state.settings.auto_apply_brightness,
+                SettingsHit::ToggleAutoApplyBrightness,
+            ),
+            (
+                s.ac_profile_label.as_ref(),
+                layout.toggle_ac_profile,
+                state.settings.ac_brightness_profile_enabled,
+                SettingsHit::ToggleAcBrightnessProfile,
+            ),
+            (
+                s.battery_profile_label.as_ref(),
+                layout.toggle_battery_profile,
+                state.settings.battery_brightness_profile_enabled,
+                SettingsHit::ToggleBatteryBrightnessProfile,
+            ),
         ];
         for (label, tr, on, hit) in toggles {
             draw_text(
@@ -9198,6 +9628,95 @@ unsafe fn draw_tab_general(
             );
             draw_toggle(rt, brushes, palette, tr, on, state.hovered == hit);
         }
+
+        if let Some(skip_lbl_r) = layout.skip_auto_apply_label_rect {
+            draw_text(
+                rt,
+                res,
+                &s.skip_auto_apply_label,
+                &res.fmt_caption,
+                &skip_lbl_r,
+                muted_brush,
+            );
+            for (i, r) in layout.skip_auto_apply_btns.iter().enumerate() {
+                if let Some(m) = state.monitors.get(i) {
+                    let name = state
+                        .settings
+                        .custom_names
+                        .get(&m.key)
+                        .map(String::as_str)
+                        .unwrap_or(&m.name);
+                    let skipped = state
+                        .settings
+                        .skip_auto_apply_displays
+                        .iter()
+                        .any(|k| k == &m.key || k == &m.id);
+                    draw_segment_button_ex(
+                        rt,
+                        res,
+                        brushes,
+                        palette,
+                        *r,
+                        name,
+                        skipped,
+                        state.hovered == SettingsHit::ToggleSkipAutoApplyMonitor(i),
+                        state.pressed == SettingsHit::ToggleSkipAutoApplyMonitor(i),
+                    );
+                }
+            }
+        }
+
+        draw_text(
+            rt,
+            res,
+            &s.ac_level_label,
+            &res.fmt_body,
+            &layout.ac_level_label_rect,
+            text_brush,
+        );
+        let ac_val = format!("{}%", state.settings.ac_brightness_level);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.ac_level_minus,
+                val_rect: stepper_val_rect(layout.ac_level_minus, layout.ac_level_plus),
+                plus_rect: layout.ac_level_plus,
+                value: &ac_val,
+                val_fmt: &res.fmt_button,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::AcBrightnessMinus,
+                plus_hovered: state.hovered == SettingsHit::AcBrightnessPlus,
+            },
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.battery_level_label,
+            &res.fmt_body,
+            &layout.battery_level_label_rect,
+            text_brush,
+        );
+        let bat_val = format!("{}%", state.settings.battery_brightness_level);
+        draw_stepper_control(
+            rt,
+            res,
+            brushes,
+            palette,
+            &StepperSpec {
+                minus_rect: layout.battery_level_minus,
+                val_rect: stepper_val_rect(layout.battery_level_minus, layout.battery_level_plus),
+                plus_rect: layout.battery_level_plus,
+                value: &bat_val,
+                val_fmt: &res.fmt_button,
+                val_brush: text_brush,
+                minus_hovered: state.hovered == SettingsHit::BatteryBrightnessMinus,
+                plus_hovered: state.hovered == SettingsHit::BatteryBrightnessPlus,
+            },
+        );
 
         draw_text(
             rt,
@@ -9767,6 +10286,133 @@ unsafe fn draw_tab_monitors(
                 state.hovered == SettingsHit::MonitorToggleExtendMin(i),
                 state.pressed == SettingsHit::MonitorToggleExtendMin(i),
             );
+            let bp_pct = tt_core::resolve_extended_minimum_breakpoint(state.settings, m)
+                .unwrap_or(tt_core::EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
+            let bp_val = format!("{bp_pct}%");
+            draw_text(
+                rt,
+                res,
+                &s.extend_min_bp_label,
+                &res.fmt_caption,
+                &card_l.ext_min_bp_label_rect,
+                muted_brush,
+            );
+            draw_stepper_control(
+                rt,
+                res,
+                brushes,
+                palette,
+                &StepperSpec {
+                    minus_rect: card_l.ext_min_bp_minus,
+                    val_rect: card_l.ext_min_bp_val,
+                    plus_rect: card_l.ext_min_bp_plus,
+                    value: &bp_val,
+                    val_fmt: &res.fmt_button,
+                    val_brush: text_brush,
+                    minus_hovered: state.hovered == SettingsHit::MonitorExtMinBpMinus(i),
+                    plus_hovered: state.hovered == SettingsHit::MonitorExtMinBpPlus(i),
+                },
+            );
+            let cal_pts = state.settings.calibration_points.get(&m.key);
+            let cal_count = cal_pts.map(|v| v.len()).unwrap_or(0);
+            let cal_summary = if cal_count == 0 {
+                format!("{}: 0", s.calibration_label)
+            } else {
+                format!("{}: {cal_count}", s.calibration_label)
+            };
+            draw_text(
+                rt,
+                res,
+                &cal_summary,
+                &res.fmt_caption,
+                &card_l.cal_label_rect,
+                muted_brush,
+            );
+            draw_segment_button_ex(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.cal_add_btn,
+                &s.cal_add_label,
+                false,
+                state.hovered == SettingsHit::MonitorCalAdd(i),
+                state.pressed == SettingsHit::MonitorCalAdd(i),
+            );
+            let (cal_in_str, cal_out_str) = cal_pts
+                .and_then(|v| v.last())
+                .map(|p| (format!("{:.0}", p.0), format!("{:.0}", p.1)))
+                .unwrap_or_else(|| ("--".to_string(), "--".to_string()));
+            draw_text(
+                rt,
+                res,
+                &s.cal_in_label,
+                &res.fmt_caption,
+                &card_l.cal_in_label_rect,
+                muted_brush,
+            );
+            draw_stepper_control(
+                rt,
+                res,
+                brushes,
+                palette,
+                &StepperSpec {
+                    minus_rect: card_l.cal_in_minus,
+                    val_rect: card_l.cal_in_val,
+                    plus_rect: card_l.cal_in_plus,
+                    value: &cal_in_str,
+                    val_fmt: &res.fmt_button,
+                    val_brush: text_brush,
+                    minus_hovered: state.hovered == SettingsHit::MonitorCalInputMinus(i),
+                    plus_hovered: state.hovered == SettingsHit::MonitorCalInputPlus(i),
+                },
+            );
+            draw_text(
+                rt,
+                res,
+                &s.cal_out_label,
+                &res.fmt_caption,
+                &card_l.cal_out_label_rect,
+                muted_brush,
+            );
+            draw_stepper_control(
+                rt,
+                res,
+                brushes,
+                palette,
+                &StepperSpec {
+                    minus_rect: card_l.cal_out_minus,
+                    val_rect: card_l.cal_out_val,
+                    plus_rect: card_l.cal_out_plus,
+                    value: &cal_out_str,
+                    val_fmt: &res.fmt_button,
+                    val_brush: text_brush,
+                    minus_hovered: state.hovered == SettingsHit::MonitorCalOutputMinus(i),
+                    plus_hovered: state.hovered == SettingsHit::MonitorCalOutputPlus(i),
+                },
+            );
+            draw_segment_button_ex(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.cal_remove_btn,
+                "−",
+                false,
+                state.hovered == SettingsHit::MonitorCalRemove(i),
+                state.pressed == SettingsHit::MonitorCalRemove(i),
+            );
+            draw_segment_button_ex(
+                rt,
+                res,
+                brushes,
+                palette,
+                card_l.cal_reset_btn,
+                &s.cal_reset_label,
+                false,
+                state.hovered == SettingsHit::MonitorCalReset(i),
+                state.pressed == SettingsHit::MonitorCalReset(i),
+            );
             if m.ddc_quarantined {
                 if let Some(q_badge) = card_l.quarantine_badge_rect {
                     let fill = D2D1_COLOR_F {
@@ -9915,6 +10561,13 @@ unsafe fn draw_tab_features(
                 layout.toggle_feat_power,
                 state.settings.enable_power,
                 SettingsHit::ToggleFeaturePower,
+            ),
+            (
+                s.feat_check_current_title.as_ref(),
+                s.feat_check_current_desc.as_ref(),
+                layout.toggle_feat_check_current,
+                state.settings.check_current_values,
+                SettingsHit::ToggleCheckCurrentValues,
             ),
         ];
         let ts = layout.text_scale.clamp(1.0, 2.25);

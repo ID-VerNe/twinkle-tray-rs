@@ -22,6 +22,23 @@ pub enum DisplayState {
     Unknown,
 }
 
+/// Active system power source reported by Windows power notifications / `GetSystemPowerStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    #[default]
+    Unknown,
+}
+
+/// Snapshot of system power status from `GetSystemPowerStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PowerStatus {
+    pub source: PowerSource,
+    pub battery_percent: Option<u8>,
+    pub battery_saver: bool,
+}
+
 /// High-level power/display events decoded from Win32 window messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEvent {
@@ -30,6 +47,27 @@ pub enum PowerEvent {
     ResumeSuspend,
     LidStateChanged(LidState),
     DisplayStateChanged(DisplayState),
+    PowerSourceChanged(PowerSource),
+    ExternalBrightnessChanged(u8),
+}
+
+/// Pure helper decoding `GUID_ACDC_POWER_SOURCE` `DWORD` payload into [`PowerSource`].
+/// Matches Windows `PoAc` (0), `PoDc` (1), and `PoHot` (2).
+pub const fn decode_acdc_power_source(data: u32) -> PowerSource {
+    match data {
+        0 => PowerSource::Ac,
+        1 | 2 => PowerSource::Battery,
+        _ => PowerSource::Unknown,
+    }
+}
+
+/// Pure helper decoding `GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS` `DWORD` payload into `0..=100`.
+pub const fn decode_external_brightness(data: u32) -> u8 {
+    if data > 100 {
+        100
+    } else {
+        data as u8
+    }
 }
 
 /// Windows session state transitions decoded from `WM_WTSSESSION_CHANGE`.
@@ -71,18 +109,21 @@ pub struct LifecycleActions {
     pub cancel_wake_retries: bool,
     pub schedule_wake_retry_ms: Option<u32>,
     pub arm_wake_catchup: bool,
+    pub arm_auto_apply: bool,
+    pub apply_power_profile: Option<PowerSource>,
     pub trigger_refresh: bool,
     pub reset_idle_dimming: bool,
 }
 
 /// Pure, cross-platform state machine tracking Modern Standby, sleep, session lock/RDP,
-/// and bounded wake/hotplug refresh retries.
+/// power source transitions, and bounded wake/hotplug refresh retries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LifecycleState {
     suspended: bool,
     display_off: bool,
     session_locked: bool,
     session_disconnected: bool,
+    power_source: PowerSource,
     wake_retry_step: Option<usize>,
 }
 
@@ -105,6 +146,14 @@ impl LifecycleState {
 
     pub fn is_session_disconnected(&self) -> bool {
         self.session_disconnected
+    }
+
+    pub fn power_source(&self) -> PowerSource {
+        self.power_source
+    }
+
+    pub fn set_initial_power_source(&mut self, source: PowerSource) {
+        self.power_source = source;
     }
 
     pub fn has_pending_wake_retries(&self) -> bool {
@@ -164,6 +213,7 @@ impl LifecycleState {
                 self.suspended = false;
                 self.display_off = false;
                 actions.trigger_refresh = true;
+                actions.arm_auto_apply = true;
                 self.schedule_retries(&mut actions);
                 if check_time_after_sleep {
                     actions.arm_wake_catchup = true;
@@ -181,14 +231,32 @@ impl LifecycleState {
                 self.suspended = false;
                 if woke {
                     actions.trigger_refresh = true;
+                    actions.arm_auto_apply = true;
                     self.schedule_retries(&mut actions);
                     if check_time_after_sleep {
                         actions.arm_wake_catchup = true;
                     }
                 }
             }
-            LifecycleEvent::DisplayChange
-            | LifecycleEvent::Device(DeviceEvent::MonitorArrived | DeviceEvent::MonitorRemoved) => {
+            LifecycleEvent::Power(PowerEvent::PowerSourceChanged(source)) => {
+                let changed = source != PowerSource::Unknown && self.power_source != source;
+                if source != PowerSource::Unknown {
+                    self.power_source = source;
+                }
+                if changed && !self.is_automation_paused(disable_on_lock_screen) {
+                    actions.apply_power_profile = Some(source);
+                    actions.trigger_refresh = true;
+                    self.schedule_retries(&mut actions);
+                }
+            }
+            LifecycleEvent::DisplayChange | LifecycleEvent::Device(DeviceEvent::MonitorArrived) => {
+                if !self.suspended && !self.display_off && !self.session_disconnected {
+                    actions.trigger_refresh = true;
+                    actions.arm_auto_apply = true;
+                    self.schedule_retries(&mut actions);
+                }
+            }
+            LifecycleEvent::Device(DeviceEvent::MonitorRemoved) => {
                 if !self.suspended && !self.display_off && !self.session_disconnected {
                     actions.trigger_refresh = true;
                     self.schedule_retries(&mut actions);
@@ -196,7 +264,8 @@ impl LifecycleState {
             }
             LifecycleEvent::Power(
                 PowerEvent::DisplayStateChanged(DisplayState::Dimmed | DisplayState::Unknown)
-                | PowerEvent::LidStateChanged(_),
+                | PowerEvent::LidStateChanged(_)
+                | PowerEvent::ExternalBrightnessChanged(_),
             ) => {}
             LifecycleEvent::Session(SessionEvent::Locked) => {
                 self.session_locked = true;
@@ -210,6 +279,7 @@ impl LifecycleState {
                 self.session_locked = false;
                 if !self.suspended && !self.display_off && !self.session_disconnected {
                     actions.trigger_refresh = true;
+                    actions.arm_auto_apply = true;
                     self.schedule_retries(&mut actions);
                 }
             }
@@ -604,8 +674,8 @@ mod win32 {
     use windows::core::{Error, GUID};
     use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::System::Power::{
-        RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
-        POWERBROADCAST_SETTING,
+        GetSystemPowerStatus, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+        HPOWERNOTIFY, POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS,
     };
     use windows::Win32::System::RemoteDesktop::{
         WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
@@ -615,10 +685,10 @@ mod win32 {
     use windows::Win32::UI::WindowsAndMessaging::{
         RegisterDeviceNotificationW, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
         DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
-        DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, HDEVNOTIFY, PBT_APMRESUMEAUTOMATIC,
-        PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, WTS_CONSOLE_CONNECT,
-        WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
-        WTS_SESSION_UNLOCK,
+        DEV_BROADCAST_DEVICEINTERFACE_W, DEV_BROADCAST_HDR, HDEVNOTIFY, PBT_APMPOWERSTATUSCHANGE,
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
+        WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
+        WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
     // Standard Windows power setting and device interface GUIDs (from winnt.h / poclass.h / ntddvdeo.h)
@@ -626,6 +696,9 @@ mod win32 {
         GUID::from_u128(0xBA3E0F4D_B817_4094_A2D1_D56379E6A0F3);
     const GUID_CONSOLE_DISPLAY_STATE: GUID =
         GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
+    const GUID_ACDC_POWER_SOURCE: GUID = GUID::from_u128(0x5D3E9A59_E9D5_4B00_A6BD_FF34FF516548);
+    const GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS: GUID =
+        GUID::from_u128(0xADED5E82_B909_4619_9949_F5D71DAC0BCB);
     const GUID_DEVINTERFACE_MONITOR: GUID = GUID::from_u128(0xE6F07B5F_EE97_4A90_B076_33F57BF4EAA7);
 
     /// RAII guard for Win32 `RegisterPowerSettingNotification` handles.
@@ -634,10 +707,16 @@ mod win32 {
     }
 
     impl PowerNotificationGuard {
-        /// Register lid-switch and console display state notifications for `hwnd`.
+        /// Register lid-switch, console display state, AC/DC power source, and
+        /// current monitor brightness notifications for `hwnd`.
         pub fn register(hwnd: HWND) -> Result<Self, Error> {
-            let mut handles = Vec::with_capacity(2);
-            for guid in [GUID_LIDSWITCH_STATE_CHANGE, GUID_CONSOLE_DISPLAY_STATE] {
+            let mut handles = Vec::with_capacity(4);
+            for guid in [
+                GUID_LIDSWITCH_STATE_CHANGE,
+                GUID_CONSOLE_DISPLAY_STATE,
+                GUID_ACDC_POWER_SOURCE,
+                GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
+            ] {
                 let handle = unsafe {
                     RegisterPowerSettingNotification(hwnd, &guid, DEVICE_NOTIFY_WINDOW_HANDLE)?
                 };
@@ -753,12 +832,39 @@ mod win32 {
         }
     }
 
+    /// Queries current AC/battery power status via Win32 `GetSystemPowerStatus`.
+    pub fn query_power_status() -> Option<PowerStatus> {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        unsafe {
+            GetSystemPowerStatus(&mut status).ok()?;
+        }
+        let source = match status.ACLineStatus {
+            0 => PowerSource::Battery,
+            1 => PowerSource::Ac,
+            _ => PowerSource::Unknown,
+        };
+        let battery_percent = if status.BatteryLifePercent <= 100 {
+            Some(status.BatteryLifePercent)
+        } else {
+            None
+        };
+        let battery_saver = (status.SystemStatusFlag & 1) != 0;
+        Some(PowerStatus {
+            source,
+            battery_percent,
+            battery_saver,
+        })
+    }
+
     /// Decode a `WM_POWERBROADCAST` message into a [`PowerEvent`].
     pub fn decode_power_broadcast(wparam: usize, lparam: isize) -> Option<PowerEvent> {
         match wparam as u32 {
             PBT_APMSUSPEND => Some(PowerEvent::Suspend),
             PBT_APMRESUMEAUTOMATIC => Some(PowerEvent::ResumeAutomatic),
             PBT_APMRESUMESUSPEND => Some(PowerEvent::ResumeSuspend),
+            PBT_APMPOWERSTATUSCHANGE => {
+                query_power_status().map(|st| PowerEvent::PowerSourceChanged(st.source))
+            }
             PBT_POWERSETTINGCHANGE if lparam != 0 => unsafe {
                 let setting = &*(lparam as *const POWERBROADCAST_SETTING);
                 if setting.DataLength < 4 {
@@ -785,6 +891,14 @@ mod win32 {
                         _ => DisplayState::Unknown,
                     };
                     Some(PowerEvent::DisplayStateChanged(state))
+                } else if setting.PowerSetting == GUID_ACDC_POWER_SOURCE {
+                    Some(PowerEvent::PowerSourceChanged(decode_acdc_power_source(
+                        data,
+                    )))
+                } else if setting.PowerSetting == GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS {
+                    Some(PowerEvent::ExternalBrightnessChanged(
+                        decode_external_brightness(data),
+                    ))
                 } else {
                     None
                 }
@@ -1025,8 +1139,8 @@ mod win32 {
 #[cfg(windows)]
 pub use win32::{
     decode_device_change, decode_power_broadcast, decode_session_change, query_fullscreen_active,
-    query_idle_duration_ms, query_windows_location, DeviceNotificationGuard, MediaPlaybackMonitor,
-    PowerNotificationGuard, SessionNotificationGuard,
+    query_idle_duration_ms, query_power_status, query_windows_location, DeviceNotificationGuard,
+    MediaPlaybackMonitor, PowerNotificationGuard, SessionNotificationGuard,
 };
 
 #[cfg(test)]
@@ -1509,5 +1623,108 @@ mod tests {
         assert!(!is_fullscreen_notification_state(5)); // QUNS_ACCEPTS_NOTIFICATIONS
         assert!(!is_fullscreen_notification_state(6)); // QUNS_QUIET_TIME
         assert!(!is_fullscreen_notification_state(7)); // QUNS_APP
+    }
+
+    #[test]
+    fn decode_acdc_and_external_brightness_helpers_cover_bounds() {
+        assert_eq!(decode_acdc_power_source(0), PowerSource::Ac);
+        assert_eq!(decode_acdc_power_source(1), PowerSource::Battery);
+        assert_eq!(decode_acdc_power_source(2), PowerSource::Battery);
+        assert_eq!(decode_acdc_power_source(99), PowerSource::Unknown);
+
+        assert_eq!(decode_external_brightness(0), 0);
+        assert_eq!(decode_external_brightness(65), 65);
+        assert_eq!(decode_external_brightness(100), 100);
+        assert_eq!(decode_external_brightness(255), 100);
+    }
+
+    #[test]
+    fn lifecycle_handles_power_source_transitions_and_respects_pause() {
+        let mut state = LifecycleState::new();
+        state.set_initial_power_source(PowerSource::Ac);
+        assert_eq!(state.power_source(), PowerSource::Ac);
+
+        // Duplicate AC notification is a no-op.
+        let dup = state.handle_event(
+            LifecycleEvent::Power(PowerEvent::PowerSourceChanged(PowerSource::Ac)),
+            true,
+            true,
+        );
+        assert_eq!(dup.apply_power_profile, None);
+        assert!(!dup.trigger_refresh);
+
+        // Transition AC -> Battery emits profile directive, refresh, and wake retries.
+        let to_batt = state.handle_event(
+            LifecycleEvent::Power(PowerEvent::PowerSourceChanged(PowerSource::Battery)),
+            true,
+            true,
+        );
+        assert_eq!(state.power_source(), PowerSource::Battery);
+        assert_eq!(to_batt.apply_power_profile, Some(PowerSource::Battery));
+        assert!(to_batt.trigger_refresh);
+        assert_eq!(
+            to_batt.schedule_wake_retry_ms,
+            Some(WAKE_RETRY_DELAYS_MS[0])
+        );
+
+        // While suspended, power source state still updates but profile/refresh are suppressed.
+        let _ = state.handle_event(LifecycleEvent::Power(PowerEvent::Suspend), true, true);
+        let while_suspended = state.handle_event(
+            LifecycleEvent::Power(PowerEvent::PowerSourceChanged(PowerSource::Ac)),
+            true,
+            true,
+        );
+        assert_eq!(state.power_source(), PowerSource::Ac);
+        assert_eq!(while_suspended.apply_power_profile, None);
+        assert!(!while_suspended.trigger_refresh);
+    }
+
+    #[test]
+    fn lifecycle_arms_auto_apply_on_wake_display_on_unlock_display_change_and_arrival() {
+        let mut state = LifecycleState::new();
+
+        // Suspend -> Resume arms auto_apply.
+        let _ = state.handle_event(LifecycleEvent::Power(PowerEvent::Suspend), true, false);
+        let resume = state.handle_event(
+            LifecycleEvent::Power(PowerEvent::ResumeAutomatic),
+            true,
+            false,
+        );
+        assert!(resume.arm_auto_apply);
+
+        // Display Off -> Display On arms auto_apply.
+        let _ = state.handle_event(
+            LifecycleEvent::Power(PowerEvent::DisplayStateChanged(DisplayState::Off)),
+            true,
+            false,
+        );
+        let disp_on = state.handle_event(
+            LifecycleEvent::Power(PowerEvent::DisplayStateChanged(DisplayState::On)),
+            true,
+            false,
+        );
+        assert!(disp_on.arm_auto_apply);
+
+        // Lock -> Unlock arms auto_apply.
+        let _ = state.handle_event(LifecycleEvent::Session(SessionEvent::Locked), true, false);
+        let unlock =
+            state.handle_event(LifecycleEvent::Session(SessionEvent::Unlocked), true, false);
+        assert!(unlock.arm_auto_apply);
+
+        // DisplayChange and MonitorArrived arm auto_apply; MonitorRemoved does not.
+        let dc = state.handle_event(LifecycleEvent::DisplayChange, true, false);
+        assert!(dc.arm_auto_apply);
+        let arrived = state.handle_event(
+            LifecycleEvent::Device(DeviceEvent::MonitorArrived),
+            true,
+            false,
+        );
+        assert!(arrived.arm_auto_apply);
+        let removed = state.handle_event(
+            LifecycleEvent::Device(DeviceEvent::MonitorRemoved),
+            true,
+            false,
+        );
+        assert!(!removed.arm_auto_apply);
     }
 }

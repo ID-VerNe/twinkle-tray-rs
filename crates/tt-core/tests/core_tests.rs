@@ -93,6 +93,19 @@ fn protocol_json_lines_roundtrip() {
             id: "DISPLAY\\TEST\\1".to_string(),
             value: 80,
             raw: 160,
+            channel: tt_core::BrightnessChannel::Hardware,
+        },
+        Response::BrightnessUpdated {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            value: 60,
+            raw: 320,
+            channel: tt_core::BrightnessChannel::Sdr,
+        },
+        Response::BrightnessUpdated {
+            id: "DISPLAY\\TEST\\1".to_string(),
+            value: 45,
+            raw: 45,
+            channel: tt_core::BrightnessChannel::Gamma,
         },
         Response::FeatureUpdated {
             id: "DISPLAY\\TEST\\1".to_string(),
@@ -1371,4 +1384,192 @@ fn monitor_info_ddc_quarantined_defaults_false_and_roundtrips() {
     };
     let rt: MonitorInfo = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
     assert!(rt.ddc_quarantined);
+}
+
+#[test]
+fn brightness_updated_channel_defaults_to_hardware_for_legacy_json() {
+    let legacy = r#"{"brightness_updated":{"id":"M1","value":55,"raw":55}}"#;
+    let decoded: Response = decode_json_line(legacy).unwrap();
+    assert_eq!(
+        decoded,
+        Response::BrightnessUpdated {
+            id: "M1".to_string(),
+            value: 55,
+            raw: 55,
+            channel: tt_core::BrightnessChannel::Hardware,
+        }
+    );
+}
+
+#[test]
+fn unified_brightness_codec_roundtrip_extended_minimum_remap_and_calibration() {
+    let mut m = MonitorInfo {
+        id: "M1".to_string(),
+        key: "KEY1".to_string(),
+        ..Default::default()
+    };
+    let mut settings = AppSettings::default();
+    settings.extend_minimum_displays.push("KEY1".to_string());
+    settings
+        .extend_minimum_breakpoints
+        .insert("KEY1".to_string(), 30);
+
+    // Pure extended minimum: 0%, below bp (15%), at bp (30%), above bp (65%), 100%
+    for ui in [0u8, 15, 30, 65, 100] {
+        let (hw, gamma) = tt_core::ui_to_hardware_targets(&settings, &m, ui);
+        let recovered = tt_core::hardware_to_ui_brightness(&settings, &m, hw, gamma);
+        assert_eq!(
+            recovered, ui,
+            "extended-minimum roundtrip failed for ui={ui} (hw={hw}, gamma={gamma:?})"
+        );
+    }
+
+    // Specific example from spec: 15% with 30% breakpoint -> hw=0, gamma=60 -> recovers 15%
+    assert_eq!(
+        tt_core::ui_to_hardware_targets(&settings, &m, 15),
+        (0, Some(60))
+    );
+    assert_eq!(
+        tt_core::hardware_to_ui_brightness(&settings, &m, 0, Some(60)),
+        15
+    );
+
+    // Combined calibration + extended minimum + hardware remap
+    settings.remaps.insert("KEY1".to_string(), (20, 80));
+    settings
+        .calibration_points
+        .insert("KEY1".to_string(), vec![(50.0, 30.0)]);
+    m.brightness = 50;
+    for ui in [0u8, 25, 50, 75, 100] {
+        let (hw, gamma) = tt_core::ui_to_hardware_targets(&settings, &m, ui);
+        let recovered = tt_core::hardware_to_ui_brightness(&settings, &m, hw, gamma);
+        assert!(
+            recovered.abs_diff(ui) <= 1,
+            "combined roundtrip drifted for ui={ui}: hw={hw}, gamma={gamma:?}, recovered={recovered}"
+        );
+    }
+}
+
+#[test]
+fn effective_level_and_linked_delta_include_ddc_disabled_gamma_and_sdr_monitors() {
+    let mut settings = AppSettings::default();
+    let m_gamma = MonitorInfo {
+        id: "mon-gamma".to_string(),
+        key: "key-gamma".to_string(),
+        disabled: true,
+        is_hdr: false,
+        brightness: 100,
+        gamma_brightness: Some(60),
+        ..Default::default()
+    };
+    let m_sdr = MonitorInfo {
+        id: "mon-sdr".to_string(),
+        key: "key-sdr".to_string(),
+        disabled: true,
+        is_hdr: true,
+        brightness: 100,
+        sdr_white_level_nits: Some(tt_core::percent_to_sdr_nits(40)),
+        ..Default::default()
+    };
+    let m_disabled_plain = MonitorInfo {
+        id: "mon-dead".to_string(),
+        key: "key-dead".to_string(),
+        disabled: true,
+        brightness: 50,
+        ..Default::default()
+    };
+
+    settings.gamma_as_main_slider.push("key-gamma".to_string());
+    settings.sdr_as_main_slider.push("key-sdr".to_string());
+
+    assert_eq!(effective_level(&m_gamma, &settings), 60);
+    assert_eq!(effective_level(&m_sdr, &settings), 40);
+    assert!(tt_core::is_visible_brightness_monitor(&m_gamma, &settings));
+    assert!(tt_core::is_visible_brightness_monitor(&m_sdr, &settings));
+    assert!(!tt_core::is_visible_brightness_monitor(
+        &m_disabled_plain,
+        &settings
+    ));
+    assert_eq!(
+        tt_core::average_tray_brightness(
+            &[m_gamma.clone(), m_sdr.clone(), m_disabled_plain.clone()],
+            &settings
+        ),
+        Some(50)
+    );
+
+    let unlinked = apply_linked_delta_with_anchor(
+        &[m_gamma.clone(), m_sdr.clone(), m_disabled_plain.clone()],
+        &settings,
+        10,
+        false,
+        None,
+    );
+    assert_eq!(
+        unlinked,
+        vec![("mon-gamma".to_string(), 70), ("mon-sdr".to_string(), 50)]
+    );
+
+    let linked = apply_linked_delta_with_anchor(
+        &[m_gamma, m_sdr, m_disabled_plain],
+        &settings,
+        -10,
+        true,
+        Some("mon-gamma"),
+    );
+    assert_eq!(
+        linked,
+        vec![("mon-gamma".to_string(), 50), ("mon-sdr".to_string(), 50)]
+    );
+}
+
+#[test]
+fn settings_wave3_power_sync_and_auto_apply_defaults_and_roundtrip() {
+    let defaults = AppSettings::default();
+    assert!(!defaults.check_current_values);
+    assert!(!defaults.apply_brightness_at_startup);
+    assert!(defaults.auto_apply_brightness);
+    assert!(defaults.skip_auto_apply_displays.is_empty());
+    assert!(!defaults.ac_brightness_profile_enabled);
+    assert_eq!(defaults.ac_brightness_level, 80);
+    assert!(!defaults.battery_brightness_profile_enabled);
+    assert_eq!(defaults.battery_brightness_level, 40);
+
+    // Legacy JSON without new fields loads with backward-compatible defaults.
+    let legacy = tt_core::parse_settings_json(r#"{"panel_width":400}"#).unwrap();
+    assert!(!legacy.check_current_values);
+    assert!(!legacy.apply_brightness_at_startup);
+    assert!(legacy.auto_apply_brightness);
+    assert!(legacy.skip_auto_apply_displays.is_empty());
+    assert!(!legacy.ac_brightness_profile_enabled);
+    assert_eq!(legacy.ac_brightness_level, 80);
+    assert!(!legacy.battery_brightness_profile_enabled);
+    assert_eq!(legacy.battery_brightness_level, 40);
+
+    // Round-trip customized values and WorkerConfig secondary feature flags.
+    let custom = AppSettings {
+        check_current_values: true,
+        apply_brightness_at_startup: true,
+        auto_apply_brightness: false,
+        skip_auto_apply_displays: vec!["MON_KEY_1".to_string()],
+        ac_brightness_profile_enabled: true,
+        ac_brightness_level: 90,
+        battery_brightness_profile_enabled: true,
+        battery_brightness_level: 35,
+        enable_contrast: false,
+        enable_volume: true,
+        enable_input_switch: false,
+        enable_power: false,
+        ..Default::default()
+    };
+
+    let json = serde_json::to_string(&custom).unwrap();
+    let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, custom);
+
+    let wcfg = WorkerConfig::from_settings(&custom, false);
+    assert!(!wcfg.enable_contrast);
+    assert!(wcfg.enable_volume);
+    assert!(!wcfg.enable_input_switch);
+    assert!(!wcfg.enable_power);
 }

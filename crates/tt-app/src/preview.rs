@@ -267,6 +267,7 @@ unsafe fn render_overlay_inner(
                 &mut brushes,
                 &palette,
                 &monitors,
+                &settings,
                 width,
                 height,
                 classic,

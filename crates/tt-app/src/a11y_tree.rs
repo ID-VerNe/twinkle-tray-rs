@@ -412,8 +412,13 @@ pub const fn canonical_settings_focus_hit(hit: SettingsHit) -> SettingsHit {
     match hit {
         SettingsHit::ScrollPlus => SettingsHit::ScrollMinus,
         SettingsHit::OverlayTimeoutPlus => SettingsHit::OverlayTimeoutMinus,
+        SettingsHit::AcBrightnessPlus => SettingsHit::AcBrightnessMinus,
+        SettingsHit::BatteryBrightnessPlus => SettingsHit::BatteryBrightnessMinus,
         SettingsHit::MonitorMinPlus(i) => SettingsHit::MonitorMinMinus(i),
         SettingsHit::MonitorMaxPlus(i) => SettingsHit::MonitorMaxMinus(i),
+        SettingsHit::MonitorExtMinBpPlus(i) => SettingsHit::MonitorExtMinBpMinus(i),
+        SettingsHit::MonitorCalInputPlus(i) => SettingsHit::MonitorCalInputMinus(i),
+        SettingsHit::MonitorCalOutputPlus(i) => SettingsHit::MonitorCalOutputMinus(i),
         SettingsHit::TimeRuleTimePlus(i) => SettingsHit::TimeRuleTimeMinus(i),
         SettingsHit::TimeRuleBrightPlus(i) => SettingsHit::TimeRuleBrightMinus(i),
         SettingsHit::TimeRuleMonitorPlus(i, m) => SettingsHit::TimeRuleMonitorMinus(i, m),
@@ -437,8 +442,13 @@ pub const fn stepper_plus_for_minus(hit: SettingsHit) -> Option<SettingsHit> {
     match hit {
         SettingsHit::ScrollMinus => Some(SettingsHit::ScrollPlus),
         SettingsHit::OverlayTimeoutMinus => Some(SettingsHit::OverlayTimeoutPlus),
+        SettingsHit::AcBrightnessMinus => Some(SettingsHit::AcBrightnessPlus),
+        SettingsHit::BatteryBrightnessMinus => Some(SettingsHit::BatteryBrightnessPlus),
         SettingsHit::MonitorMinMinus(i) => Some(SettingsHit::MonitorMinPlus(i)),
         SettingsHit::MonitorMaxMinus(i) => Some(SettingsHit::MonitorMaxPlus(i)),
+        SettingsHit::MonitorExtMinBpMinus(i) => Some(SettingsHit::MonitorExtMinBpPlus(i)),
+        SettingsHit::MonitorCalInputMinus(i) => Some(SettingsHit::MonitorCalInputPlus(i)),
+        SettingsHit::MonitorCalOutputMinus(i) => Some(SettingsHit::MonitorCalOutputPlus(i)),
         SettingsHit::TimeRuleTimeMinus(i) => Some(SettingsHit::TimeRuleTimePlus(i)),
         SettingsHit::TimeRuleBrightMinus(i) => Some(SettingsHit::TimeRuleBrightPlus(i)),
         SettingsHit::TimeRuleMonitorMinus(i, m) => Some(SettingsHit::TimeRuleMonitorPlus(i, m)),
@@ -686,6 +696,24 @@ fn stepper_spec_for_minus(
                 settings.overlay_timeout_ms as f64 / 1000.0
             )),
         }),
+        SettingsHit::AcBrightnessMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::AcBrightnessPlus,
+            label: s.ac_level_label.to_string(),
+            value: settings.ac_brightness_level as f64,
+            min: 0.0,
+            max: 100.0,
+            step: 5.0,
+            value_text: Some(format!("{}%", settings.ac_brightness_level)),
+        }),
+        SettingsHit::BatteryBrightnessMinus => Some(StepperSpec {
+            plus_hit: SettingsHit::BatteryBrightnessPlus,
+            label: s.battery_level_label.to_string(),
+            value: settings.battery_brightness_level as f64,
+            min: 0.0,
+            max: 100.0,
+            step: 5.0,
+            value_text: Some(format!("{}%", settings.battery_brightness_level)),
+        }),
         SettingsHit::MonitorMinMinus(i) => {
             let (min, max) = monitors
                 .get(i)
@@ -714,6 +742,60 @@ fn stepper_spec_for_minus(
                 max: 100.0,
                 step: 5.0,
                 value_text: None,
+            })
+        }
+        SettingsHit::MonitorExtMinBpMinus(i) => {
+            let bp = monitors
+                .get(i)
+                .and_then(|m| tt_core::resolve_extended_minimum_breakpoint(settings, m))
+                .unwrap_or(tt_core::EXTENDED_MINIMUM_BREAKPOINT_DEFAULT);
+            Some(StepperSpec {
+                plus_hit: SettingsHit::MonitorExtMinBpPlus(i),
+                label: format!("{} {}", mon_name(i), s.extend_min_bp_label),
+                value: bp as f64,
+                min: 1.0,
+                max: tt_core::EXTENDED_MINIMUM_BREAKPOINT_MAX as f64,
+                step: 5.0,
+                value_text: Some(format!("{bp}%")),
+            })
+        }
+        SettingsHit::MonitorCalInputMinus(i) => {
+            let val = monitors
+                .get(i)
+                .and_then(|m| settings.calibration_points.get(&m.key))
+                .and_then(|pts| pts.last())
+                .map(|p| p.0)
+                .unwrap_or(50.0);
+            Some(StepperSpec {
+                plus_hit: SettingsHit::MonitorCalInputPlus(i),
+                label: format!("{} {} {}", mon_name(i), s.calibration_label, s.cal_in_label),
+                value: val,
+                min: 0.0,
+                max: 100.0,
+                step: 5.0,
+                value_text: Some(format!("{val:.0}")),
+            })
+        }
+        SettingsHit::MonitorCalOutputMinus(i) => {
+            let val = monitors
+                .get(i)
+                .and_then(|m| settings.calibration_points.get(&m.key))
+                .and_then(|pts| pts.last())
+                .map(|p| p.1)
+                .unwrap_or(50.0);
+            Some(StepperSpec {
+                plus_hit: SettingsHit::MonitorCalOutputPlus(i),
+                label: format!(
+                    "{} {} {}",
+                    mon_name(i),
+                    s.calibration_label,
+                    s.cal_out_label
+                ),
+                value: val,
+                min: 0.0,
+                max: 100.0,
+                step: 5.0,
+                value_text: Some(format!("{val:.0}")),
             })
         }
         SettingsHit::TimeRuleTimeMinus(i) => {
@@ -1223,7 +1305,9 @@ pub fn build_panel_tree_update(
                 hit,
                 format!("{mon_name} {}", strings.brightness_label),
                 row.brightness_slider.hit,
-                monitor.map(|m| m.brightness as f64).unwrap_or(0.0),
+                monitor
+                    .map(|m| tt_core::effective_level(m, settings) as f64)
+                    .unwrap_or(0.0),
                 locked,
                 &mut group_children,
             );
@@ -1918,6 +2002,68 @@ fn describe_settings_hit(
             Some(settings.disable_overlay),
             None,
         ),
+        SettingsHit::ToggleApplyBrightnessAtStartup => (
+            Role::Switch,
+            s.apply_brightness_startup_label.to_string(),
+            Some(settings.apply_brightness_at_startup),
+            None,
+        ),
+        SettingsHit::ToggleAutoApplyBrightness => (
+            Role::Switch,
+            s.auto_apply_brightness_label.to_string(),
+            Some(settings.auto_apply_brightness),
+            None,
+        ),
+        SettingsHit::ToggleSkipAutoApplyMonitor(i) => {
+            let on = monitors.get(i).is_some_and(|m| {
+                settings
+                    .skip_auto_apply_displays
+                    .iter()
+                    .any(|k| k == &m.key || k == &m.id)
+            });
+            (
+                Role::Switch,
+                format!("{} {}", s.skip_auto_apply_label, mon_name(i)),
+                Some(on),
+                None,
+            )
+        }
+        SettingsHit::ToggleAcBrightnessProfile => (
+            Role::Switch,
+            s.ac_profile_label.to_string(),
+            Some(settings.ac_brightness_profile_enabled),
+            None,
+        ),
+        SettingsHit::AcBrightnessMinus => (
+            Role::Button,
+            format!("{} {}", s.decrease_label, s.ac_level_label),
+            None,
+            None,
+        ),
+        SettingsHit::AcBrightnessPlus => (
+            Role::Button,
+            format!("{} {}", s.increase_label, s.ac_level_label),
+            None,
+            None,
+        ),
+        SettingsHit::ToggleBatteryBrightnessProfile => (
+            Role::Switch,
+            s.battery_profile_label.to_string(),
+            Some(settings.battery_brightness_profile_enabled),
+            None,
+        ),
+        SettingsHit::BatteryBrightnessMinus => (
+            Role::Button,
+            format!("{} {}", s.decrease_label, s.battery_level_label),
+            None,
+            None,
+        ),
+        SettingsHit::BatteryBrightnessPlus => (
+            Role::Button,
+            format!("{} {}", s.increase_label, s.battery_level_label),
+            None,
+            None,
+        ),
         SettingsHit::ToggleSortByWindowsLayout => (
             Role::Switch,
             s.sort_by_layout_label.to_string(),
@@ -2070,6 +2216,104 @@ fn describe_settings_hit(
                 None,
             )
         }
+        SettingsHit::MonitorExtMinBpMinus(i) => (
+            Role::Button,
+            format!(
+                "{} {} {}",
+                mon_name(i),
+                s.decrease_label,
+                s.extend_min_bp_label
+            ),
+            None,
+            None,
+        ),
+        SettingsHit::MonitorExtMinBpPlus(i) => (
+            Role::Button,
+            format!(
+                "{} {} {}",
+                mon_name(i),
+                s.increase_label,
+                s.extend_min_bp_label
+            ),
+            None,
+            None,
+        ),
+        SettingsHit::MonitorCalAdd(i) => (
+            Role::Button,
+            format!(
+                "{} {} {}",
+                mon_name(i),
+                s.calibration_label,
+                s.cal_add_label
+            ),
+            None,
+            None,
+        ),
+        SettingsHit::MonitorCalInputMinus(i) => (
+            Role::Button,
+            format!(
+                "{} {} {} {}",
+                mon_name(i),
+                s.decrease_label,
+                s.calibration_label,
+                s.cal_in_label
+            ),
+            None,
+            None,
+        ),
+        SettingsHit::MonitorCalInputPlus(i) => (
+            Role::Button,
+            format!(
+                "{} {} {} {}",
+                mon_name(i),
+                s.increase_label,
+                s.calibration_label,
+                s.cal_in_label
+            ),
+            None,
+            None,
+        ),
+        SettingsHit::MonitorCalOutputMinus(i) => (
+            Role::Button,
+            format!(
+                "{} {} {} {}",
+                mon_name(i),
+                s.decrease_label,
+                s.calibration_label,
+                s.cal_out_label
+            ),
+            None,
+            None,
+        ),
+        SettingsHit::MonitorCalOutputPlus(i) => (
+            Role::Button,
+            format!(
+                "{} {} {} {}",
+                mon_name(i),
+                s.increase_label,
+                s.calibration_label,
+                s.cal_out_label
+            ),
+            None,
+            None,
+        ),
+        SettingsHit::MonitorCalRemove(i) => (
+            Role::Button,
+            format!("{} {} remove", mon_name(i), s.calibration_label),
+            None,
+            None,
+        ),
+        SettingsHit::MonitorCalReset(i) => (
+            Role::Button,
+            format!(
+                "{} {} {}",
+                mon_name(i),
+                s.calibration_label,
+                s.cal_reset_label
+            ),
+            None,
+            None,
+        ),
         SettingsHit::MonitorClearQuarantine(i) => (
             Role::Button,
             format!("{} {}", mon_name(i), s.reenable_ddc_label),
@@ -2098,6 +2342,12 @@ fn describe_settings_hit(
             Role::Switch,
             s.feat_power_title.to_string(),
             Some(settings.enable_power),
+            None,
+        ),
+        SettingsHit::ToggleCheckCurrentValues => (
+            Role::Switch,
+            s.feat_check_current_title.to_string(),
+            Some(settings.check_current_values),
             None,
         ),
         SettingsHit::TimeRuleTimeMinus(i) => (
@@ -2602,7 +2852,13 @@ pub fn build_overlay_tree_update(
     } else {
         monitors
             .iter()
-            .map(|m| format!("{}: {}%", display_name_for(m, settings), m.brightness))
+            .map(|m| {
+                format!(
+                    "{}: {}%",
+                    display_name_for(m, settings),
+                    tt_core::effective_level(m, settings)
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -3891,5 +4147,116 @@ mod tests {
             assert_eq!(alert.live(), Some(Live::Assertive));
             assert_eq!(alert.label(), Some(format_sensor_error(err, &strings)));
         }
+    }
+
+    #[test]
+    fn wave3_settings_controls_are_exposed_in_uia_and_focus_order() {
+        let monitors = MonitorInfo::mock_monitors();
+        let settings = AppSettings::default();
+        let strings = PanelStrings::default();
+        let ctx = SettingsA11yContext::default();
+
+        // General tab: startup restore, auto-apply, skip monitor, AC/Battery profiles.
+        let gen_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::General,
+            monitors.len(),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (gen_u, gen_map) = build_settings_tree_update(
+            &gen_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &ctx,
+            &strings,
+            96.0,
+        );
+        for hit in [
+            SettingsHit::ToggleApplyBrightnessAtStartup,
+            SettingsHit::ToggleAutoApplyBrightness,
+            SettingsHit::ToggleSkipAutoApplyMonitor(0),
+            SettingsHit::ToggleAcBrightnessProfile,
+            SettingsHit::AcBrightnessMinus,
+            SettingsHit::ToggleBatteryBrightnessProfile,
+            SettingsHit::BatteryBrightnessMinus,
+        ] {
+            let id = settings_hit_node_id(hit);
+            assert!(
+                gen_map.contains_key(&id),
+                "missing General a11y node {hit:?}"
+            );
+            let _ = find_node(&gen_u, id);
+        }
+
+        // Monitors tab: extended-minimum breakpoint and calibration controls.
+        let mon_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Monitors,
+            monitors.len(),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (mon_u, mon_map) = build_settings_tree_update(
+            &mon_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &ctx,
+            &strings,
+            96.0,
+        );
+        for hit in [
+            SettingsHit::MonitorExtMinBpMinus(0),
+            SettingsHit::MonitorCalAdd(0),
+            SettingsHit::MonitorCalInputMinus(0),
+            SettingsHit::MonitorCalOutputMinus(0),
+            SettingsHit::MonitorCalRemove(0),
+            SettingsHit::MonitorCalReset(0),
+        ] {
+            let id = settings_hit_node_id(hit);
+            assert!(
+                mon_map.contains_key(&id),
+                "missing Monitor a11y node {hit:?}"
+            );
+            let _ = find_node(&mon_u, id);
+        }
+
+        // Features tab: Check Current Values toggle.
+        let feat_layout = SettingsLayout::compute(
+            SETTINGS_WIDTH_DIP,
+            SETTINGS_HEIGHT_DIP,
+            SettingsTab::Features,
+            monitors.len(),
+            0,
+            0,
+            &[],
+            0.0,
+            false,
+            false,
+        );
+        let (feat_u, feat_map) = build_settings_tree_update(
+            &feat_layout,
+            &settings,
+            &monitors,
+            SettingsHit::None,
+            &ctx,
+            &strings,
+            96.0,
+        );
+        let check_id = settings_hit_node_id(SettingsHit::ToggleCheckCurrentValues);
+        assert!(feat_map.contains_key(&check_id));
+        assert_eq!(find_node(&feat_u, check_id).role(), Role::Switch);
     }
 }
