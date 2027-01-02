@@ -72,6 +72,7 @@ pub struct LifecycleActions {
     pub schedule_wake_retry_ms: Option<u32>,
     pub arm_wake_catchup: bool,
     pub trigger_refresh: bool,
+    pub reset_idle_dimming: bool,
 }
 
 /// Pure, cross-platform state machine tracking Modern Standby, sleep, session lock/RDP,
@@ -156,6 +157,7 @@ impl LifecycleState {
             LifecycleEvent::Power(PowerEvent::Suspend) => {
                 self.suspended = true;
                 actions.cancel_transitions = true;
+                actions.reset_idle_dimming = true;
                 self.cancel_retries(&mut actions);
             }
             LifecycleEvent::Power(PowerEvent::ResumeAutomatic | PowerEvent::ResumeSuspend) => {
@@ -170,6 +172,7 @@ impl LifecycleState {
             LifecycleEvent::Power(PowerEvent::DisplayStateChanged(DisplayState::Off)) => {
                 self.display_off = true;
                 actions.cancel_transitions = true;
+                actions.reset_idle_dimming = true;
                 self.cancel_retries(&mut actions);
             }
             LifecycleEvent::Power(PowerEvent::DisplayStateChanged(DisplayState::On)) => {
@@ -199,6 +202,7 @@ impl LifecycleState {
                 self.session_locked = true;
                 if disable_on_lock_screen {
                     actions.cancel_transitions = true;
+                    actions.reset_idle_dimming = true;
                 }
                 self.cancel_retries(&mut actions);
             }
@@ -214,6 +218,7 @@ impl LifecycleState {
             ) => {
                 self.session_disconnected = true;
                 actions.cancel_transitions = true;
+                actions.reset_idle_dimming = true;
                 self.cancel_retries(&mut actions);
             }
             LifecycleEvent::Session(
@@ -308,8 +313,9 @@ impl IdleTracker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdleDimmingAction {
     None,
-    /// Dim all active displays to the configured idle brightness level (`0..=100`).
-    DimTo(u8),
+    /// Dim only the listed `(monitor_id, target_brightness)` displays (`0..=100`)
+    /// whose current brightness exceeded `idle_brightness`.
+    DimMonitors(Vec<(String, u8)>),
     /// Restore previously captured `(monitor_id, brightness)` levels upon exiting idle.
     Restore(Vec<(String, u8)>),
 }
@@ -321,6 +327,7 @@ pub struct IdleDimmingController {
     tracker: IdleTracker,
     dimmed: bool,
     saved_brightness: BTreeMap<String, u8>,
+    blocked_baseline_ms: Option<u32>,
 }
 
 impl Default for IdleDimmingController {
@@ -335,6 +342,7 @@ impl IdleDimmingController {
             tracker: IdleTracker::new(0),
             dimmed: false,
             saved_brightness: BTreeMap::new(),
+            blocked_baseline_ms: None,
         }
     }
 
@@ -348,15 +356,36 @@ impl IdleDimmingController {
         &self.saved_brightness
     }
 
+    /// Clears all idle dimming state, snapshots, and media/fullscreen block baselines
+    /// (for example on suspend, display-off, lock-pause, or when a schedule rule applies).
+    pub fn reset(&mut self) {
+        self.dimmed = false;
+        self.saved_brightness.clear();
+        self.tracker.reset();
+        self.blocked_baseline_ms = None;
+    }
+
+    /// Consumes and returns the saved pre-idle brightness snapshot if currently dimmed,
+    /// resetting controller state so graceful shutdown can restore monitors once.
+    pub fn take_restore_snapshot(&mut self) -> Vec<(String, u8)> {
+        if !self.dimmed {
+            return Vec::new();
+        }
+        self.dimmed = false;
+        self.tracker.reset();
+        self.blocked_baseline_ms = None;
+        std::mem::take(&mut self.saved_brightness)
+            .into_iter()
+            .collect()
+    }
+
     /// Exits idle-dimmed state cleanly when the user manually adjusts brightness
     /// while dimmed, discarding the stale snapshot so the user's new brightness is preserved.
     pub fn on_manual_brightness_change(&mut self) -> bool {
         if !self.dimmed {
             return false;
         }
-        self.dimmed = false;
-        self.saved_brightness.clear();
-        self.tracker.reset();
+        self.reset();
         true
     }
 
@@ -372,6 +401,7 @@ impl IdleDimmingController {
         idle_brightness: u8,
     ) -> IdleDimmingAction {
         if !enabled {
+            self.blocked_baseline_ms = None;
             self.tracker.reset();
             if self.dimmed {
                 self.dimmed = false;
@@ -386,29 +416,55 @@ impl IdleDimmingController {
         let threshold_ms = timeout_minutes.max(1).saturating_mul(60_000);
         self.tracker.set_threshold_ms(threshold_ms);
 
-        // If blocked (fullscreen/media) while not yet dimmed, suppress entering idle.
+        // If blocked (fullscreen/media) while not yet dimmed, record the current idle
+        // duration as a baseline so displays wait a full timeout after unblocking.
         if blocked && !self.dimmed {
+            self.blocked_baseline_ms = Some(idle_duration_ms);
             self.tracker.reset();
             return IdleDimmingAction::None;
         }
 
-        match self.tracker.update(idle_duration_ms) {
+        let effective_idle_ms = if let Some(baseline) = self.blocked_baseline_ms {
+            if idle_duration_ms < baseline {
+                // Real user input lowered idle_duration_ms (or 32-bit tick wrapped);
+                // clear the stale baseline and measure directly from idle_duration_ms.
+                self.blocked_baseline_ms = None;
+                idle_duration_ms
+            } else {
+                idle_duration_ms.saturating_sub(baseline)
+            }
+        } else {
+            idle_duration_ms
+        };
+
+        match self.tracker.update(effective_idle_ms) {
             Some(IdleTransition::EnteredIdle) => {
                 if blocked || self.dimmed {
                     return IdleDimmingAction::None;
                 }
+                let target = idle_brightness.min(100);
                 self.saved_brightness.clear();
+                let mut to_dim = Vec::new();
                 for (id, level) in current_monitors {
-                    self.saved_brightness.insert(id.clone(), (*level).min(100));
+                    let cur = (*level).min(100);
+                    if cur > target {
+                        self.saved_brightness.insert(id.clone(), cur);
+                        to_dim.push((id.clone(), target));
+                    }
+                }
+                if to_dim.is_empty() {
+                    return IdleDimmingAction::None;
                 }
                 self.dimmed = true;
-                IdleDimmingAction::DimTo(idle_brightness.min(100))
+                self.blocked_baseline_ms = None;
+                IdleDimmingAction::DimMonitors(to_dim)
             }
             Some(IdleTransition::ExitedIdle) => {
                 if !self.dimmed {
                     return IdleDimmingAction::None;
                 }
                 self.dimmed = false;
+                self.blocked_baseline_ms = None;
                 let restore: Vec<(String, u8)> = std::mem::take(&mut self.saved_brightness)
                     .into_iter()
                     .collect();
@@ -416,6 +472,121 @@ impl IdleDimmingController {
             }
             None => IdleDimmingAction::None,
         }
+    }
+}
+
+/// Platform-independent condvar polling worker used by `MediaPlaybackMonitor`.
+#[cfg(any(windows, test))]
+struct MediaPollWorker {
+    playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(windows, test))]
+impl MediaPollWorker {
+    fn run_poll_loop<F>(
+        interval: std::time::Duration,
+        playing: &std::sync::atomic::AtomicBool,
+        stop: &(std::sync::Mutex<bool>, std::sync::Condvar),
+        mut probe: F,
+    ) where
+        F: FnMut() -> bool,
+    {
+        use std::sync::atomic::Ordering;
+
+        let (lock, cv) = stop;
+        loop {
+            {
+                let Ok(stopped) = lock.lock() else {
+                    break;
+                };
+                if *stopped {
+                    break;
+                }
+            }
+
+            let active = probe();
+            playing.store(active, Ordering::Relaxed);
+
+            let Ok(guard) = lock.lock() else {
+                break;
+            };
+            if *guard {
+                break;
+            }
+            let Ok((guard, _)) = cv.wait_timeout(guard, interval) else {
+                break;
+            };
+            if *guard {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn start_with_probe<F>(interval: std::time::Duration, probe: F) -> Self
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        Self::start_with_runner(move |playing, stop| {
+            Self::run_poll_loop(interval, playing, stop, probe);
+        })
+    }
+
+    fn start_with_runner<R>(runner: R) -> Self
+    where
+        R: FnOnce(&std::sync::atomic::AtomicBool, &(std::sync::Mutex<bool>, std::sync::Condvar))
+            + Send
+            + 'static,
+    {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let playing = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let playing_bg = Arc::clone(&playing);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::Builder::new()
+            .name("tt-media-poller".into())
+            .spawn(move || {
+                runner(&playing_bg, &stop_bg);
+            })
+            .ok();
+
+        Self {
+            playing,
+            stop,
+            handle,
+        }
+    }
+
+    fn is_media_playing(&self) -> bool {
+        self.playing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn signal_stop(&self) {
+        let (lock, cv) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cv.notify_all();
+        }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.signal_stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for MediaPollWorker {
+    fn drop(&mut self) {
+        self.signal_stop();
+        // Intentionally do not join on Drop so UI-thread teardown never blocks.
     }
 }
 
@@ -716,109 +887,137 @@ mod win32 {
         }
     }
 
-    /// Queries Windows audio sessions on the default multimedia render endpoint
-    /// and returns `true` if any audio session is currently active (playing media).
-    /// Intended to be called from a background thread, never on the UI thread.
-    fn query_active_audio_session() -> bool {
-        use windows::Win32::Media::Audio::{
-            eMultimedia, eRender, AudioSessionStateActive, IAudioSessionManager2,
-            IMMDeviceEnumerator, MMDeviceEnumerator,
-        };
-        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    /// Stateful WASAPI audio-session probe caching `IMMDeviceEnumerator`, the default
+    /// render endpoint ID, and `IAudioSessionManager2` on the dedicated MTA thread.
+    /// Must be dropped before `CoUninitialize()` runs.
+    struct WasapiAudioSessionProbe {
+        enumerator: Option<windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+        endpoint_id: Option<String>,
+        session_manager: Option<windows::Win32::Media::Audio::IAudioSessionManager2>,
+    }
 
-        unsafe {
-            let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            else {
-                return false;
+    impl WasapiAudioSessionProbe {
+        fn new() -> Self {
+            Self {
+                enumerator: None,
+                endpoint_id: None,
+                session_manager: None,
+            }
+        }
+
+        fn invalidate_endpoint(&mut self) {
+            self.session_manager = None;
+            self.endpoint_id = None;
+        }
+
+        fn invalidate_all(&mut self) {
+            self.invalidate_endpoint();
+            self.enumerator = None;
+        }
+
+        unsafe fn read_endpoint_id(
+            device: &windows::Win32::Media::Audio::IMMDevice,
+        ) -> windows::core::Result<String> {
+            use windows::Win32::System::Com::CoTaskMemFree;
+
+            let raw_id = unsafe { device.GetId()? };
+            let id = unsafe { raw_id.to_string() }.unwrap_or_default();
+            unsafe {
+                CoTaskMemFree(Some(raw_id.0.cast()));
+            }
+            Ok(id)
+        }
+
+        unsafe fn try_query_once(&mut self) -> windows::core::Result<bool> {
+            use windows::Win32::Media::Audio::{
+                eMultimedia, eRender, AudioSessionStateActive, IAudioSessionManager2,
+                IMMDeviceEnumerator, MMDeviceEnumerator,
             };
-            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-                return false;
-            };
-            let Ok(manager): windows::core::Result<IAudioSessionManager2> =
-                device.Activate(CLSCTX_ALL, None)
-            else {
-                return false;
-            };
-            let Ok(session_enum) = manager.GetSessionEnumerator() else {
-                return false;
-            };
-            let Ok(count) = session_enum.GetCount() else {
-                return false;
-            };
+            use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+            if self.enumerator.is_none() {
+                let enumerator: IMMDeviceEnumerator =
+                    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+                self.enumerator = Some(enumerator);
+            }
+            let enumerator = self.enumerator.as_ref().expect("enumerator initialized");
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)? };
+            let current_id = unsafe { Self::read_endpoint_id(&device)? };
+
+            if self.session_manager.is_none()
+                || self.endpoint_id.as_deref() != Some(current_id.as_str())
+            {
+                let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None)? };
+                self.endpoint_id = Some(current_id);
+                self.session_manager = Some(manager);
+            }
+
+            let manager = self
+                .session_manager
+                .as_ref()
+                .expect("session manager initialized");
+            let session_enum = unsafe { manager.GetSessionEnumerator()? };
+            let count = unsafe { session_enum.GetCount()? };
             for i in 0..count {
-                if let Ok(session) = session_enum.GetSession(i)
-                    && let Ok(state) = session.GetState()
+                if let Ok(session) = unsafe { session_enum.GetSession(i) }
+                    && let Ok(state) = unsafe { session.GetState() }
                     && state == AudioSessionStateActive
                 {
-                    return true;
+                    return Ok(true);
                 }
             }
-            false
+            Ok(false)
+        }
+
+        /// Queries whether any audio session on the default multimedia render endpoint
+        /// is currently active, recovering once on endpoint change or COM/RPC error.
+        unsafe fn query_active(&mut self) -> bool {
+            if let Ok(active) = unsafe { self.try_query_once() } {
+                return active;
+            }
+            self.invalidate_all();
+            unsafe { self.try_query_once() }.unwrap_or(false)
         }
     }
 
     /// Non-blocking background poller caching whether Windows reports active media playback.
     /// Safe to query from the Win32 UI message loop without stalling.
     pub struct MediaPlaybackMonitor {
-        playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
+        worker: MediaPollWorker,
     }
 
     impl MediaPlaybackMonitor {
         pub fn start() -> Self {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            use std::sync::Arc;
             use std::time::Duration;
             use windows::Win32::System::Com::{
                 CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
             };
 
-            let playing = Arc::new(AtomicBool::new(false));
-            let stop = Arc::new(AtomicBool::new(false));
-            let playing_bg = Arc::clone(&playing);
-            let stop_bg = Arc::clone(&stop);
+            let worker = MediaPollWorker::start_with_runner(|playing, stop| unsafe {
+                let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let should_uninit = hr.is_ok();
+                {
+                    let mut probe = WasapiAudioSessionProbe::new();
+                    MediaPollWorker::run_poll_loop(Duration::from_secs(2), playing, stop, || {
+                        probe.query_active()
+                    });
+                    // `probe` and all cached COM interfaces drop here before CoUninitialize().
+                }
+                if should_uninit {
+                    CoUninitialize();
+                }
+            });
 
-            let handle = std::thread::Builder::new()
-                .name("tt-media-poller".into())
-                .spawn(move || unsafe {
-                    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    let should_uninit = hr.is_ok();
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        let active = query_active_audio_session();
-                        playing_bg.store(active, Ordering::Relaxed);
-                        for _ in 0..20 {
-                            if stop_bg.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                    if should_uninit {
-                        CoUninitialize();
-                    }
-                })
-                .ok();
-
-            Self {
-                playing,
-                stop,
-                handle,
-            }
+            Self { worker }
         }
 
         pub fn is_media_playing(&self) -> bool {
-            self.playing.load(std::sync::atomic::Ordering::Relaxed)
+            self.worker.is_media_playing()
         }
-    }
 
-    impl Drop for MediaPlaybackMonitor {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
+        /// Signals the poller to exit and joins the background thread synchronously.
+        pub fn stop_and_join(&mut self) {
+            self.worker.stop_and_join();
         }
     }
 }
@@ -1016,7 +1215,7 @@ mod tests {
         // Crosses 5-minute threshold -> dims and snapshots pre-idle levels
         assert_eq!(
             ctrl.poll(300_000, true, 5, false, &monitors, 10),
-            IdleDimmingAction::DimTo(10)
+            IdleDimmingAction::DimMonitors(vec![("m1".to_string(), 10), ("m2".to_string(), 10)])
         );
         assert!(ctrl.is_dimmed());
         assert_eq!(ctrl.saved_snapshot().get("m1"), Some(&80));
@@ -1042,19 +1241,224 @@ mod tests {
         let mut ctrl = IdleDimmingController::new();
         let monitors = vec![("m1".to_string(), 70)];
 
-        // Exceeds timeout, but blocked by fullscreen or media
+        // Exceeds timeout, but blocked by fullscreen or media -> records 900_000ms baseline
         assert_eq!(
             ctrl.poll(900_000, true, 5, true, &monitors, 15),
             IdleDimmingAction::None
         );
         assert!(!ctrl.is_dimmed());
 
-        // Unblocked while still idle -> enters idle
+        // Immediately after unblocking (only 5s elapsed since baseline), must NOT dim yet
         assert_eq!(
             ctrl.poll(905_000, true, 5, false, &monitors, 15),
-            IdleDimmingAction::DimTo(15)
+            IdleDimmingAction::None
+        );
+        assert!(!ctrl.is_dimmed());
+
+        // Just before full 5-minute post-block window -> still not dimmed
+        assert_eq!(
+            ctrl.poll(1_199_999, true, 5, false, &monitors, 15),
+            IdleDimmingAction::None
+        );
+        assert!(!ctrl.is_dimmed());
+
+        // Full 5-minute window elapsed after unblocking -> enters idle and dims
+        assert_eq!(
+            ctrl.poll(1_200_000, true, 5, false, &monitors, 15),
+            IdleDimmingAction::DimMonitors(vec![("m1".to_string(), 15)])
         );
         assert!(ctrl.is_dimmed());
+    }
+
+    #[test]
+    fn idle_dimming_controller_new_user_input_clears_media_block_baseline() {
+        let mut ctrl = IdleDimmingController::new();
+        let monitors = vec![("m1".to_string(), 75)];
+
+        // Blocked at 900_000ms
+        assert_eq!(
+            ctrl.poll(900_000, true, 5, true, &monitors, 10),
+            IdleDimmingAction::None
+        );
+
+        // Unblocked, then user moves mouse so idle_duration_ms drops to 500ms -> clears baseline
+        assert_eq!(
+            ctrl.poll(500, true, 5, false, &monitors, 10),
+            IdleDimmingAction::None
+        );
+        assert_eq!(
+            ctrl.poll(299_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::None
+        );
+        assert_eq!(
+            ctrl.poll(300_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::DimMonitors(vec![("m1".to_string(), 10)])
+        );
+        assert!(ctrl.is_dimmed());
+    }
+
+    #[test]
+    fn idle_dimming_controller_skips_monitors_already_at_or_below_idle_brightness() {
+        let mut ctrl = IdleDimmingController::new();
+        let mixed = vec![
+            ("bright".to_string(), 60),
+            ("equal".to_string(), 10),
+            ("dim".to_string(), 5),
+        ];
+
+        assert_eq!(
+            ctrl.poll(300_000, true, 5, false, &mixed, 10),
+            IdleDimmingAction::DimMonitors(vec![("bright".to_string(), 10)])
+        );
+        assert!(ctrl.is_dimmed());
+        assert_eq!(ctrl.saved_snapshot().len(), 1);
+        assert_eq!(ctrl.saved_snapshot().get("bright"), Some(&60));
+        assert!(!ctrl.saved_snapshot().contains_key("equal"));
+        assert!(!ctrl.saved_snapshot().contains_key("dim"));
+
+        // When all monitors are already <= idle_brightness, stay undimmed and return None
+        let mut ctrl2 = IdleDimmingController::new();
+        let all_dim = vec![("m1".to_string(), 5), ("m2".to_string(), 10)];
+        assert_eq!(
+            ctrl2.poll(300_000, true, 5, false, &all_dim, 10),
+            IdleDimmingAction::None
+        );
+        assert!(!ctrl2.is_dimmed());
+        assert!(ctrl2.saved_snapshot().is_empty());
+    }
+
+    #[test]
+    fn idle_dimming_controller_reset_and_take_restore_snapshot() {
+        let mut ctrl = IdleDimmingController::new();
+        let monitors = vec![("m1".to_string(), 80)];
+
+        assert_eq!(
+            ctrl.poll(300_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::DimMonitors(vec![("m1".to_string(), 10)])
+        );
+        assert!(ctrl.is_dimmed());
+
+        // Reset clears dimmed state and prevents stale Restore on subsequent poll
+        ctrl.reset();
+        assert!(!ctrl.is_dimmed());
+        assert!(ctrl.saved_snapshot().is_empty());
+        assert_eq!(
+            ctrl.poll(100, true, 5, false, &monitors, 10),
+            IdleDimmingAction::None
+        );
+
+        // Dim again and take restore snapshot once for graceful shutdown
+        assert_eq!(
+            ctrl.poll(300_000, true, 5, false, &monitors, 10),
+            IdleDimmingAction::DimMonitors(vec![("m1".to_string(), 10)])
+        );
+        assert_eq!(ctrl.take_restore_snapshot(), vec![("m1".to_string(), 80)]);
+        assert!(!ctrl.is_dimmed());
+        assert!(ctrl.take_restore_snapshot().is_empty());
+    }
+
+    #[test]
+    fn lifecycle_sets_reset_idle_dimming_on_pause_events() {
+        let mut state = LifecycleState::new();
+        assert!(
+            state
+                .handle_event(LifecycleEvent::Power(PowerEvent::Suspend), true, true)
+                .reset_idle_dimming
+        );
+
+        let mut state = LifecycleState::new();
+        assert!(
+            state
+                .handle_event(
+                    LifecycleEvent::Power(PowerEvent::DisplayStateChanged(DisplayState::Off)),
+                    true,
+                    true,
+                )
+                .reset_idle_dimming
+        );
+
+        let mut state = LifecycleState::new();
+        assert!(
+            state
+                .handle_event(
+                    LifecycleEvent::Session(SessionEvent::ConsoleDisconnected),
+                    false,
+                    true,
+                )
+                .reset_idle_dimming
+        );
+
+        let mut state = LifecycleState::new();
+        assert!(
+            state
+                .handle_event(
+                    LifecycleEvent::Session(SessionEvent::RemoteDisconnected),
+                    false,
+                    true,
+                )
+                .reset_idle_dimming
+        );
+
+        let mut state = LifecycleState::new();
+        assert!(
+            state
+                .handle_event(LifecycleEvent::Session(SessionEvent::Locked), true, true)
+                .reset_idle_dimming
+        );
+
+        let mut state = LifecycleState::new();
+        assert!(
+            !state
+                .handle_event(LifecycleEvent::Session(SessionEvent::Locked), false, true)
+                .reset_idle_dimming
+        );
+    }
+
+    #[test]
+    fn media_poll_worker_condvar_cadence_stop_and_non_blocking_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let (first_tx, first_rx) = mpsc::channel::<()>();
+        let mut worker = MediaPollWorker::start_with_probe(Duration::from_secs(60), move || {
+            let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let _ = first_tx.send(());
+            }
+            true
+        });
+
+        first_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first probe should run promptly");
+        // Wait briefly to confirm no intermediate 100ms wakeups trigger additional probes
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(worker.is_media_playing());
+
+        // stop_and_join wakes immediately despite 60s poll interval
+        let t0 = Instant::now();
+        worker.stop_and_join();
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // Dropping a worker with a slow in-flight probe does not block the caller
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let slow_worker = MediaPollWorker::start_with_probe(Duration::from_secs(60), move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            false
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("slow probe should start");
+        let drop_t0 = Instant::now();
+        drop(slow_worker);
+        assert!(drop_t0.elapsed() < Duration::from_millis(100));
+        let _ = release_tx.send(());
     }
 
     #[test]
@@ -1064,7 +1468,7 @@ mod tests {
 
         assert_eq!(
             ctrl.poll(300_000, true, 5, false, &monitors, 10),
-            IdleDimmingAction::DimTo(10)
+            IdleDimmingAction::DimMonitors(vec![("m1".to_string(), 10)])
         );
         assert!(ctrl.is_dimmed());
 
@@ -1087,7 +1491,7 @@ mod tests {
 
         assert_eq!(
             ctrl.poll(300_000, true, 5, false, &monitors, 10),
-            IdleDimmingAction::DimTo(10)
+            IdleDimmingAction::DimMonitors(vec![("m1".to_string(), 10)])
         );
         assert_eq!(
             ctrl.poll(305_000, false, 5, false, &monitors, 10),

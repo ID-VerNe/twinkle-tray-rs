@@ -1083,6 +1083,7 @@ pub enum SettingsHit {
     TimeRuleMonitorsToggle(usize),
     TimeRuleMonitorMinus(usize, usize),
     TimeRuleMonitorPlus(usize, usize),
+    TimeRuleMonitorReset(usize, usize),
     TimeRuleToggle(usize),
     TimeRuleRemove(usize),
     TimeRuleAdd,
@@ -2406,6 +2407,7 @@ pub fn clamp_settings_focus(
         | SettingsHit::TimeRuleMonitorsToggle(i)
         | SettingsHit::TimeRuleMonitorMinus(i, _)
         | SettingsHit::TimeRuleMonitorPlus(i, _)
+        | SettingsHit::TimeRuleMonitorReset(i, _)
         | SettingsHit::TimeRuleToggle(i)
         | SettingsHit::TimeRuleRemove(i) => {
             if !layout.time_rows.is_empty() {
@@ -2508,6 +2510,7 @@ pub struct TimeRuleMonitorRowLayout {
     pub minus: D2D_RECT_F,
     pub val: D2D_RECT_F,
     pub plus: D2D_RECT_F,
+    pub reset: Option<D2D_RECT_F>,
 }
 
 #[derive(Debug, Clone)]
@@ -2698,6 +2701,7 @@ pub struct SettingsLayout {
     pub time_wake_window_label_rect: D2D_RECT_F,
     pub time_wake_window_minus: D2D_RECT_F,
     pub time_wake_window_plus: D2D_RECT_F,
+    pub time_wake_window_enabled: bool,
     pub time_priority_label_rect: D2D_RECT_F,
     pub time_priority_hint_rect: D2D_RECT_F,
     pub time_priority_btn: D2D_RECT_F,
@@ -2705,6 +2709,7 @@ pub struct SettingsLayout {
     pub time_idle_title_rect: D2D_RECT_F,
     pub time_idle_enable_label_rect: D2D_RECT_F,
     pub time_idle_enable_toggle: D2D_RECT_F,
+    pub time_idle_controls_enabled: bool,
     pub time_idle_timeout_label_rect: D2D_RECT_F,
     pub time_idle_timeout_minus: D2D_RECT_F,
     pub time_idle_timeout_plus: D2D_RECT_F,
@@ -2948,6 +2953,53 @@ impl SettingsLayout {
         monitors_quarantined: &[bool],
         rules_len: usize,
         expanded_time_rules: &[bool],
+        hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
+        scroll_y: f32,
+        sidebar_scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
+    ) -> Self {
+        Self::compute_with_time_flags(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            monitors_empty_reason,
+            monitors_quarantined,
+            rules_len,
+            expanded_time_rules,
+            &[],
+            true,
+            true,
+            hotkeys_len,
+            hotkey_conflicts,
+            scroll_y,
+            sidebar_scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+            text_scale,
+            is_rtl,
+            language_dropdown_open,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_time_flags(
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        monitors_empty_reason: Option<EmptyDisplayReason>,
+        monitors_quarantined: &[bool],
+        rules_len: usize,
+        expanded_time_rules: &[bool],
+        time_rule_monitor_overrides: &[bool],
+        time_wake_window_enabled: bool,
+        time_idle_controls_enabled: bool,
         hotkeys_len: usize,
         hotkey_conflicts: &[bool],
         scroll_y: f32,
@@ -3660,8 +3712,15 @@ impl SettingsLayout {
             if expanded && monitors_len > 0 {
                 let m_step = (ctrl_h + 6.0).round();
                 let mut my = cur_bot + 4.0;
-                for _ in 0..monitors_len {
-                    let m_plus = rect(inner_r - MIN_TARGET_SIZE_DIP, my, inner_r, my + ctrl_h);
+                for m_idx in 0..monitors_len {
+                    let has_override = time_rule_monitor_overrides
+                        .get(rule_idx * monitors_len + m_idx)
+                        .copied()
+                        .unwrap_or(false);
+                    let m_reset_slot =
+                        rect(inner_r - MIN_TARGET_SIZE_DIP, my, inner_r, my + ctrl_h);
+                    let m_plus_r = m_reset_slot.left - 4.0;
+                    let m_plus = rect(m_plus_r - MIN_TARGET_SIZE_DIP, my, m_plus_r, my + ctrl_h);
                     let m_val_w = (46.0 * (1.0 + (ts - 1.0) * 0.15)).round();
                     let m_val = rect(m_plus.left - m_val_w, my, m_plus.left, my + ctrl_h);
                     let m_minus = rect(
@@ -3681,6 +3740,7 @@ impl SettingsLayout {
                         minus: m_minus,
                         val: m_val,
                         plus: m_plus,
+                        reset: has_override.then_some(m_reset_slot),
                     });
                     my += m_step;
                 }
@@ -3850,10 +3910,19 @@ impl SettingsLayout {
             (time_wake_window_minus.left - 8.0).max(opt_inner_l + 20.0),
             oy + ctrl_h,
         );
-        oy += ctrl_h + 10.0;
+        oy += ctrl_h + 6.0;
+
+        let mut time_pause_fs_toggle = rect(opt_inner_r - toggle_w, oy, opt_inner_r, oy + toggle_h);
+        let mut time_pause_fs_label_rect = rect(
+            opt_inner_l,
+            oy,
+            (time_pause_fs_toggle.left - 8.0).max(opt_inner_l + 20.0),
+            oy + opt_row_h,
+        );
+        oy += opt_row_h + 10.0;
         let mut time_options_card = rect(content_left, opt_top, content_right, oy);
 
-        // Idle Detection & Fullscreen Pause card
+        // Idle Detection card
         let idle_top = time_options_card.bottom + 10.0;
         let mut iy = idle_top + 10.0;
         let mut time_idle_title_rect = rect(opt_inner_l, iy, opt_inner_r, iy + 22.0 * row_scale);
@@ -3924,15 +3993,6 @@ impl SettingsLayout {
             opt_inner_l,
             iy,
             (time_idle_media_toggle.left - 8.0).max(opt_inner_l + 20.0),
-            iy + opt_row_h,
-        );
-        iy += opt_row_h + 6.0;
-
-        let mut time_pause_fs_toggle = rect(opt_inner_r - toggle_w, iy, opt_inner_r, iy + toggle_h);
-        let mut time_pause_fs_label_rect = rect(
-            opt_inner_l,
-            iy,
-            (time_pause_fs_toggle.left - 8.0).max(opt_inner_l + 20.0),
             iy + opt_row_h,
         );
         iy += opt_row_h + 10.0;
@@ -4412,6 +4472,9 @@ impl SettingsLayout {
                 shift_rect_y(&mut mr.minus, time_dy);
                 shift_rect_y(&mut mr.val, time_dy);
                 shift_rect_y(&mut mr.plus, time_dy);
+                if let Some(r) = &mut mr.reset {
+                    shift_rect_y(r, time_dy);
+                }
             }
         }
         shift_rect_y(&mut time_add_btn, time_dy);
@@ -4673,6 +4736,7 @@ impl SettingsLayout {
                     mr.minus = m(mr.minus);
                     mr.val = m(mr.val);
                     mr.plus = m(mr.plus);
+                    mr.reset = mr.reset.map(m);
                 }
             }
             time_add_btn = m(time_add_btn);
@@ -4852,6 +4916,7 @@ impl SettingsLayout {
             time_wake_window_label_rect,
             time_wake_window_minus,
             time_wake_window_plus,
+            time_wake_window_enabled,
             time_priority_label_rect,
             time_priority_hint_rect,
             time_priority_btn,
@@ -4859,6 +4924,7 @@ impl SettingsLayout {
             time_idle_title_rect,
             time_idle_enable_label_rect,
             time_idle_enable_toggle,
+            time_idle_controls_enabled,
             time_idle_timeout_label_rect,
             time_idle_timeout_minus,
             time_idle_timeout_plus,
@@ -5165,6 +5231,11 @@ impl SettingsLayout {
                         if hit_rect(mr.plus, x, y) {
                             return SettingsHit::TimeRuleMonitorPlus(i, m_idx);
                         }
+                        if let Some(reset_r) = mr.reset
+                            && hit_rect(reset_r, x, y)
+                        {
+                            return SettingsHit::TimeRuleMonitorReset(i, m_idx);
+                        }
                     }
                 }
                 if hit_rect(self.time_add_btn, x, y) {
@@ -5200,38 +5271,42 @@ impl SettingsLayout {
                 if hit_rect(self.time_wake_toggle, x, y) {
                     return SettingsHit::TimeToggleWakeCatchup;
                 }
-                if hit_rect(self.time_wake_window_minus, x, y) {
-                    return SettingsHit::TimeWakeWindowMinus;
-                }
-                if hit_rect(self.time_wake_window_plus, x, y) {
-                    return SettingsHit::TimeWakeWindowPlus;
+                if self.time_wake_window_enabled {
+                    if hit_rect(self.time_wake_window_minus, x, y) {
+                        return SettingsHit::TimeWakeWindowMinus;
+                    }
+                    if hit_rect(self.time_wake_window_plus, x, y) {
+                        return SettingsHit::TimeWakeWindowPlus;
+                    }
                 }
                 if hit_rect(self.time_priority_btn, x, y) {
                     return SettingsHit::TimePriorityCycle;
                 }
+                if hit_rect(self.time_pause_fs_toggle, x, y) {
+                    return SettingsHit::TimeTogglePauseFullscreen;
+                }
                 if hit_rect(self.time_idle_enable_toggle, x, y) {
                     return SettingsHit::TimeToggleIdleDetection;
                 }
-                if hit_rect(self.time_idle_timeout_minus, x, y) {
-                    return SettingsHit::TimeIdleTimeoutMinus;
-                }
-                if hit_rect(self.time_idle_timeout_plus, x, y) {
-                    return SettingsHit::TimeIdleTimeoutPlus;
-                }
-                if hit_rect(self.time_idle_bright_minus, x, y) {
-                    return SettingsHit::TimeIdleBrightnessMinus;
-                }
-                if hit_rect(self.time_idle_bright_plus, x, y) {
-                    return SettingsHit::TimeIdleBrightnessPlus;
-                }
-                if hit_rect(self.time_idle_fs_toggle, x, y) {
-                    return SettingsHit::TimeToggleIdleBlockFullscreen;
-                }
-                if hit_rect(self.time_idle_media_toggle, x, y) {
-                    return SettingsHit::TimeToggleIdleBlockMedia;
-                }
-                if hit_rect(self.time_pause_fs_toggle, x, y) {
-                    return SettingsHit::TimeTogglePauseFullscreen;
+                if self.time_idle_controls_enabled {
+                    if hit_rect(self.time_idle_timeout_minus, x, y) {
+                        return SettingsHit::TimeIdleTimeoutMinus;
+                    }
+                    if hit_rect(self.time_idle_timeout_plus, x, y) {
+                        return SettingsHit::TimeIdleTimeoutPlus;
+                    }
+                    if hit_rect(self.time_idle_bright_minus, x, y) {
+                        return SettingsHit::TimeIdleBrightnessMinus;
+                    }
+                    if hit_rect(self.time_idle_bright_plus, x, y) {
+                        return SettingsHit::TimeIdleBrightnessPlus;
+                    }
+                    if hit_rect(self.time_idle_fs_toggle, x, y) {
+                        return SettingsHit::TimeToggleIdleBlockFullscreen;
+                    }
+                    if hit_rect(self.time_idle_media_toggle, x, y) {
+                        return SettingsHit::TimeToggleIdleBlockMedia;
+                    }
                 }
             }
             SettingsTab::Hotkeys => {
@@ -5508,6 +5583,9 @@ impl SettingsLayout {
                             SettingsHit::TimeRuleMonitorMinus(i, m_idx),
                             union_rects_triple(mr.minus, mr.val, mr.plus),
                         ));
+                        if let Some(reset_r) = mr.reset {
+                            items.push((SettingsHit::TimeRuleMonitorReset(i, m_idx), reset_r));
+                        }
                     }
                 }
                 items.push((SettingsHit::TimeRuleAdd, self.time_add_btn));
@@ -5528,34 +5606,38 @@ impl SettingsLayout {
                     self.time_startup_toggle,
                 ));
                 items.push((SettingsHit::TimeToggleWakeCatchup, self.time_wake_toggle));
+                if self.time_wake_window_enabled && settings.check_time_at_startup_after_sleep {
+                    items.push((
+                        SettingsHit::TimeWakeWindowMinus,
+                        union_rects_pair(self.time_wake_window_minus, self.time_wake_window_plus),
+                    ));
+                }
                 items.push((
-                    SettingsHit::TimeWakeWindowMinus,
-                    union_rects_pair(self.time_wake_window_minus, self.time_wake_window_plus),
+                    SettingsHit::TimeTogglePauseFullscreen,
+                    self.time_pause_fs_toggle,
                 ));
                 items.push((
                     SettingsHit::TimeToggleIdleDetection,
                     self.time_idle_enable_toggle,
                 ));
-                items.push((
-                    SettingsHit::TimeIdleTimeoutMinus,
-                    union_rects_pair(self.time_idle_timeout_minus, self.time_idle_timeout_plus),
-                ));
-                items.push((
-                    SettingsHit::TimeIdleBrightnessMinus,
-                    union_rects_pair(self.time_idle_bright_minus, self.time_idle_bright_plus),
-                ));
-                items.push((
-                    SettingsHit::TimeToggleIdleBlockFullscreen,
-                    self.time_idle_fs_toggle,
-                ));
-                items.push((
-                    SettingsHit::TimeToggleIdleBlockMedia,
-                    self.time_idle_media_toggle,
-                ));
-                items.push((
-                    SettingsHit::TimeTogglePauseFullscreen,
-                    self.time_pause_fs_toggle,
-                ));
+                if self.time_idle_controls_enabled && settings.idle_detection_enabled {
+                    items.push((
+                        SettingsHit::TimeIdleTimeoutMinus,
+                        union_rects_pair(self.time_idle_timeout_minus, self.time_idle_timeout_plus),
+                    ));
+                    items.push((
+                        SettingsHit::TimeIdleBrightnessMinus,
+                        union_rects_pair(self.time_idle_bright_minus, self.time_idle_bright_plus),
+                    ));
+                    items.push((
+                        SettingsHit::TimeToggleIdleBlockFullscreen,
+                        self.time_idle_fs_toggle,
+                    ));
+                    items.push((
+                        SettingsHit::TimeToggleIdleBlockMedia,
+                        self.time_idle_media_toggle,
+                    ));
+                }
             }
             SettingsTab::Hotkeys => {
                 items.push((
@@ -5646,6 +5728,9 @@ pub struct SettingsLayoutKey {
     pub monitors_quarantined_hash: u64,
     pub rules_len: usize,
     pub expanded_time_rules_hash: u64,
+    pub time_rule_monitor_overrides_hash: u64,
+    pub time_wake_window_enabled: bool,
+    pub time_idle_controls_enabled: bool,
     pub hotkeys_len: usize,
     pub hotkey_conflicts_hash: u64,
     pub scroll_y_bits: u32,
@@ -5659,7 +5744,7 @@ pub struct SettingsLayoutKey {
 
 impl SettingsLayoutKey {
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_monitor_flags(
+    pub fn new_with_time_flags(
         width: f32,
         height: f32,
         active_tab: SettingsTab,
@@ -5668,6 +5753,9 @@ impl SettingsLayoutKey {
         monitors_quarantined: &[bool],
         rules_len: usize,
         expanded_time_rules: &[bool],
+        time_rule_monitor_overrides: &[bool],
+        time_wake_window_enabled: bool,
+        time_idle_controls_enabled: bool,
         hotkeys_len: usize,
         hotkey_conflicts: &[bool],
         scroll_y: f32,
@@ -5687,6 +5775,9 @@ impl SettingsLayoutKey {
             monitors_quarantined_hash: hash_bool_slice(monitors_quarantined),
             rules_len,
             expanded_time_rules_hash: hash_bool_slice(expanded_time_rules),
+            time_rule_monitor_overrides_hash: hash_bool_slice(time_rule_monitor_overrides),
+            time_wake_window_enabled,
+            time_idle_controls_enabled,
             hotkeys_len,
             hotkey_conflicts_hash: hash_bool_slice(hotkey_conflicts),
             scroll_y_bits: scroll_y.to_bits(),
@@ -5915,6 +6006,7 @@ impl SettingsLayoutCache {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_compute_with_monitor_flags(
         &mut self,
@@ -5936,7 +6028,7 @@ impl SettingsLayoutCache {
         is_rtl: bool,
         language_dropdown_open: bool,
     ) -> &SettingsLayout {
-        let key = SettingsLayoutKey::new_with_monitor_flags(
+        self.get_or_compute_with_time_flags(
             width,
             height,
             active_tab,
@@ -5945,6 +6037,57 @@ impl SettingsLayoutCache {
             monitors_quarantined,
             rules_len,
             expanded_time_rules,
+            &[],
+            true,
+            true,
+            hotkeys_len,
+            hotkey_conflicts,
+            scroll_y,
+            sidebar_scroll_y,
+            reset_confirm_pending,
+            has_warning_banner,
+            text_scale,
+            is_rtl,
+            language_dropdown_open,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_compute_with_time_flags(
+        &mut self,
+        width: f32,
+        height: f32,
+        active_tab: SettingsTab,
+        monitors_len: usize,
+        monitors_empty_reason: Option<EmptyDisplayReason>,
+        monitors_quarantined: &[bool],
+        rules_len: usize,
+        expanded_time_rules: &[bool],
+        time_rule_monitor_overrides: &[bool],
+        time_wake_window_enabled: bool,
+        time_idle_controls_enabled: bool,
+        hotkeys_len: usize,
+        hotkey_conflicts: &[bool],
+        scroll_y: f32,
+        sidebar_scroll_y: f32,
+        reset_confirm_pending: bool,
+        has_warning_banner: bool,
+        text_scale: f32,
+        is_rtl: bool,
+        language_dropdown_open: bool,
+    ) -> &SettingsLayout {
+        let key = SettingsLayoutKey::new_with_time_flags(
+            width,
+            height,
+            active_tab,
+            monitors_len,
+            monitors_empty_reason,
+            monitors_quarantined,
+            rules_len,
+            expanded_time_rules,
+            time_rule_monitor_overrides,
+            time_wake_window_enabled,
+            time_idle_controls_enabled,
             hotkeys_len,
             hotkey_conflicts,
             scroll_y,
@@ -5957,7 +6100,7 @@ impl SettingsLayoutCache {
         );
         let hit = self.cached.as_ref().is_some_and(|(k, _)| *k == key);
         if !hit {
-            let layout = SettingsLayout::compute_with_monitor_flags(
+            let layout = SettingsLayout::compute_with_time_flags(
                 width,
                 height,
                 active_tab,
@@ -5966,6 +6109,9 @@ impl SettingsLayoutCache {
                 monitors_quarantined,
                 rules_len,
                 expanded_time_rules,
+                time_rule_monitor_overrides,
+                time_wake_window_enabled,
+                time_idle_controls_enabled,
                 hotkeys_len,
                 hotkey_conflicts,
                 scroll_y,
@@ -8119,6 +8265,53 @@ fn stepper_val_rect(minus: D2D_RECT_F, plus: D2D_RECT_F) -> D2D_RECT_F {
     )
 }
 
+unsafe fn draw_stepper_control_enabled(
+    rt: &ID2D1RenderTarget,
+    res: &RenderResources,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    spec: &StepperSpec<'_>,
+    enabled: bool,
+) {
+    unsafe {
+        if enabled {
+            draw_stepper_control(rt, res, brushes, palette, spec);
+            return;
+        }
+        let disabled_bg = with_alpha(palette.button_bg, 0.45);
+        let disabled_border = with_alpha(palette.button_border, 0.45);
+        let disabled_fg = with_alpha(palette.text_muted, 0.7);
+        for (r, label) in [(spec.minus_rect, "−"), (spec.plus_rect, "+")] {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            if let Some(b) = brushes.get(rt, disabled_bg) {
+                rt.FillRoundedRectangle(&rr, &b);
+            }
+            if let Some(border) = brushes.get(rt, disabled_border) {
+                rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            }
+            if let Some(fg) = brushes.get(rt, disabled_fg) {
+                draw_text(rt, res, label, &res.fmt_button, &r, &fg);
+            }
+        }
+        if let Some(fg) = brushes.get(rt, disabled_fg) {
+            draw_text(rt, res, spec.value, spec.val_fmt, &spec.val_rect, &fg);
+        } else {
+            draw_text(
+                rt,
+                res,
+                spec.value,
+                spec.val_fmt,
+                &spec.val_rect,
+                spec.val_brush,
+            );
+        }
+    }
+}
+
 unsafe fn draw_stepper_control(
     rt: &ID2D1RenderTarget,
     res: &RenderResources,
@@ -9972,6 +10165,19 @@ unsafe fn draw_tab_time(
                             plus_hovered: state.hovered == SettingsHit::TimeRuleMonitorPlus(i, mi),
                         },
                     );
+                    if let Some(reset_r) = mrow.reset {
+                        draw_segment_button_ex(
+                            rt,
+                            res,
+                            brushes,
+                            palette,
+                            reset_r,
+                            "↺",
+                            false,
+                            state.hovered == SettingsHit::TimeRuleMonitorReset(i, mi),
+                            state.pressed == SettingsHit::TimeRuleMonitorReset(i, mi),
+                        );
+                    }
                 }
             }
         }
@@ -10134,16 +10340,21 @@ unsafe fn draw_tab_time(
             state.hovered == SettingsHit::TimeToggleWakeCatchup,
         );
 
+        let wake_win_enabled = state.settings.check_time_at_startup_after_sleep;
         draw_text(
             rt,
             res,
             &s.time_wake_window_label,
             &res.fmt_caption,
             &layout.time_wake_window_label_rect,
-            sec_brush,
+            if wake_win_enabled {
+                sec_brush
+            } else {
+                muted_brush
+            },
         );
         let wake_win_val = format!("{}m", state.settings.wake_catchup_window_minutes);
-        draw_stepper_control(
+        draw_stepper_control_enabled(
             rt,
             res,
             brushes,
@@ -10157,10 +10368,33 @@ unsafe fn draw_tab_time(
                 plus_rect: layout.time_wake_window_plus,
                 value: &wake_win_val,
                 val_fmt: &res.fmt_badge,
-                val_brush: text_brush,
-                minus_hovered: state.hovered == SettingsHit::TimeWakeWindowMinus,
-                plus_hovered: state.hovered == SettingsHit::TimeWakeWindowPlus,
+                val_brush: if wake_win_enabled {
+                    text_brush
+                } else {
+                    muted_brush
+                },
+                minus_hovered: wake_win_enabled
+                    && state.hovered == SettingsHit::TimeWakeWindowMinus,
+                plus_hovered: wake_win_enabled && state.hovered == SettingsHit::TimeWakeWindowPlus,
             },
+            wake_win_enabled,
+        );
+
+        draw_text(
+            rt,
+            res,
+            &s.time_pause_fs_label,
+            &res.fmt_caption,
+            &layout.time_pause_fs_label_rect,
+            sec_brush,
+        );
+        draw_toggle(
+            rt,
+            brushes,
+            palette,
+            layout.time_pause_fs_toggle,
+            state.settings.pause_automation_in_fullscreen,
+            state.hovered == SettingsHit::TimeTogglePauseFullscreen,
         );
 
         let prio_lbl = match state.settings.automation_priority {
@@ -10202,7 +10436,9 @@ unsafe fn draw_tab_time(
             state.pressed == SettingsHit::TimePriorityCycle,
         );
 
-        // Idle Detection & Fullscreen Pause card
+        // Idle Detection card
+        let idle_enabled = state.settings.idle_detection_enabled;
+        let idle_label_brush = if idle_enabled { sec_brush } else { muted_brush };
         draw_card_bg(rt, brushes, palette, layout.time_idle_card);
         draw_text(
             rt,
@@ -10225,7 +10461,7 @@ unsafe fn draw_tab_time(
             brushes,
             palette,
             layout.time_idle_enable_toggle,
-            state.settings.idle_detection_enabled,
+            idle_enabled,
             state.hovered == SettingsHit::TimeToggleIdleDetection,
         );
 
@@ -10235,10 +10471,10 @@ unsafe fn draw_tab_time(
             &s.time_idle_timeout_label,
             &res.fmt_caption,
             &layout.time_idle_timeout_label_rect,
-            sec_brush,
+            idle_label_brush,
         );
         let idle_timeout_val = format!("{}m", state.settings.idle_timeout_minutes);
-        draw_stepper_control(
+        draw_stepper_control_enabled(
             rt,
             res,
             brushes,
@@ -10252,10 +10488,15 @@ unsafe fn draw_tab_time(
                 plus_rect: layout.time_idle_timeout_plus,
                 value: &idle_timeout_val,
                 val_fmt: &res.fmt_badge,
-                val_brush: text_brush,
-                minus_hovered: state.hovered == SettingsHit::TimeIdleTimeoutMinus,
-                plus_hovered: state.hovered == SettingsHit::TimeIdleTimeoutPlus,
+                val_brush: if idle_enabled {
+                    text_brush
+                } else {
+                    muted_brush
+                },
+                minus_hovered: idle_enabled && state.hovered == SettingsHit::TimeIdleTimeoutMinus,
+                plus_hovered: idle_enabled && state.hovered == SettingsHit::TimeIdleTimeoutPlus,
             },
+            idle_enabled,
         );
 
         draw_text(
@@ -10264,10 +10505,10 @@ unsafe fn draw_tab_time(
             &s.time_idle_bright_label,
             &res.fmt_caption,
             &layout.time_idle_bright_label_rect,
-            sec_brush,
+            idle_label_brush,
         );
         let idle_bright_val = format!("{}%", state.settings.idle_brightness);
-        draw_stepper_control(
+        draw_stepper_control_enabled(
             rt,
             res,
             brushes,
@@ -10281,10 +10522,16 @@ unsafe fn draw_tab_time(
                 plus_rect: layout.time_idle_bright_plus,
                 value: &idle_bright_val,
                 val_fmt: &res.fmt_badge,
-                val_brush: text_brush,
-                minus_hovered: state.hovered == SettingsHit::TimeIdleBrightnessMinus,
-                plus_hovered: state.hovered == SettingsHit::TimeIdleBrightnessPlus,
+                val_brush: if idle_enabled {
+                    text_brush
+                } else {
+                    muted_brush
+                },
+                minus_hovered: idle_enabled
+                    && state.hovered == SettingsHit::TimeIdleBrightnessMinus,
+                plus_hovered: idle_enabled && state.hovered == SettingsHit::TimeIdleBrightnessPlus,
             },
+            idle_enabled,
         );
 
         draw_text(
@@ -10293,15 +10540,16 @@ unsafe fn draw_tab_time(
             &s.time_idle_fs_label,
             &res.fmt_caption,
             &layout.time_idle_fs_label_rect,
-            sec_brush,
+            idle_label_brush,
         );
-        draw_toggle(
+        draw_toggle_enabled(
             rt,
             brushes,
             palette,
             layout.time_idle_fs_toggle,
             state.settings.idle_block_fullscreen,
-            state.hovered == SettingsHit::TimeToggleIdleBlockFullscreen,
+            idle_enabled && state.hovered == SettingsHit::TimeToggleIdleBlockFullscreen,
+            idle_enabled,
         );
 
         draw_text(
@@ -10310,32 +10558,16 @@ unsafe fn draw_tab_time(
             &s.time_idle_media_label,
             &res.fmt_caption,
             &layout.time_idle_media_label_rect,
-            sec_brush,
+            idle_label_brush,
         );
-        draw_toggle(
+        draw_toggle_enabled(
             rt,
             brushes,
             palette,
             layout.time_idle_media_toggle,
             state.settings.idle_block_media,
-            state.hovered == SettingsHit::TimeToggleIdleBlockMedia,
-        );
-
-        draw_text(
-            rt,
-            res,
-            &s.time_pause_fs_label,
-            &res.fmt_caption,
-            &layout.time_pause_fs_label_rect,
-            sec_brush,
-        );
-        draw_toggle(
-            rt,
-            brushes,
-            palette,
-            layout.time_pause_fs_toggle,
-            state.settings.pause_automation_in_fullscreen,
-            state.hovered == SettingsHit::TimeTogglePauseFullscreen,
+            idle_enabled && state.hovered == SettingsHit::TimeToggleIdleBlockMedia,
+            idle_enabled,
         );
 
         rt.PopAxisAlignedClip();
@@ -11965,6 +12197,63 @@ fn draw_danger_button(
         };
         if let Some(t) = brushes.get(rt, fg) {
             draw_text(rt, res, label, &res.fmt_button, &r, &t);
+        }
+    }
+}
+
+fn draw_toggle_enabled(
+    rt: &ID2D1RenderTarget,
+    brushes: &mut BrushCache,
+    palette: &Palette,
+    r: D2D_RECT_F,
+    on: bool,
+    hovered: bool,
+    enabled: bool,
+) {
+    if enabled {
+        draw_toggle(rt, brushes, palette, r, on, hovered);
+        return;
+    }
+    unsafe {
+        let radius = (r.bottom - r.top) * 0.5;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        if on {
+            if let Some(b) = brushes.get(rt, with_alpha(palette.accent_fill, 0.35)) {
+                rt.FillRoundedRectangle(&rr, &b);
+            }
+            if let Some(kb) = brushes.get(rt, with_alpha(palette.on_accent_fg, 0.6)) {
+                let knob = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: r.right - radius,
+                        y: r.top + radius,
+                    },
+                    radiusX: 5.8,
+                    radiusY: 5.8,
+                };
+                rt.FillEllipse(&knob, &kb);
+            }
+        } else {
+            if let Some(b) = brushes.get(rt, with_alpha(palette.toggle_off_bg, 0.5)) {
+                rt.FillRoundedRectangle(&rr, &b);
+            }
+            if let Some(border) = brushes.get(rt, with_alpha(palette.toggle_off_border, 0.45)) {
+                rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            }
+            if let Some(kb) = brushes.get(rt, with_alpha(palette.text_muted, 0.55)) {
+                let knob = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: r.left + radius,
+                        y: r.top + radius,
+                    },
+                    radiusX: 5.8,
+                    radiusY: 5.8,
+                };
+                rt.FillEllipse(&knob, &kb);
+            }
         }
     }
 }
@@ -14726,5 +15015,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn time_tab_override_reset_and_disabled_controls_gating() {
+        let mut settings = AppSettings::default();
+        settings.adjustment_times.push(tt_core::AdjustmentTimeRule {
+            time: "21:00".to_string(),
+            brightness: 50,
+            enabled: true,
+            ..Default::default()
+        });
+        settings.check_time_at_startup_after_sleep = false;
+        settings.idle_detection_enabled = false;
+
+        let layout = SettingsLayout::compute_with_time_flags(
+            800.0,
+            1200.0,
+            SettingsTab::TimeAdjustments,
+            2,
+            None,
+            &[],
+            1,
+            &[true],
+            &[true, false],
+            settings.check_time_at_startup_after_sleep,
+            settings.idle_detection_enabled,
+            0,
+            &[],
+            0.0,
+            0.0,
+            false,
+            false,
+            1.0,
+            false,
+            false,
+        );
+
+        // Monitor 0 has an override -> reset button present and hit-testable; Monitor 1 does not.
+        let m0 = &layout.time_rows[0].monitor_rows[0];
+        let m1 = &layout.time_rows[0].monitor_rows[1];
+        let reset_r = m0.reset.expect("overridden monitor should have reset rect");
+        assert!(m1.reset.is_none());
+        assert_eq!(
+            layout.hit_test(
+                (reset_r.left + reset_r.right) * 0.5,
+                (reset_r.top + reset_r.bottom) * 0.5,
+            ),
+            SettingsHit::TimeRuleMonitorReset(0, 0)
+        );
+
+        // Pause in Fullscreen toggle sits inside time_options_card, not time_idle_card.
+        assert!(layout.time_pause_fs_toggle.top >= layout.time_options_card.top);
+        assert!(layout.time_pause_fs_toggle.bottom <= layout.time_options_card.bottom);
+        assert!(layout.time_pause_fs_toggle.bottom < layout.time_idle_card.top);
+
+        // Disabled wake window and idle sub-controls must not hit-test or appear in focus_order.
+        let center = |r: D2D_RECT_F| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5);
+        for r in [
+            layout.time_wake_window_minus,
+            layout.time_wake_window_plus,
+            layout.time_idle_timeout_minus,
+            layout.time_idle_timeout_plus,
+            layout.time_idle_bright_minus,
+            layout.time_idle_bright_plus,
+            layout.time_idle_fs_toggle,
+            layout.time_idle_media_toggle,
+        ] {
+            let (cx, cy) = center(r);
+            assert_eq!(layout.hit_test(cx, cy), SettingsHit::None);
+        }
+        let order = layout.focus_order(&settings);
+        assert!(order
+            .iter()
+            .any(|(h, _)| *h == SettingsHit::TimeRuleMonitorReset(0, 0)));
+        assert!(!order.iter().any(|(h, _)| matches!(
+            h,
+            SettingsHit::TimeWakeWindowMinus
+                | SettingsHit::TimeIdleTimeoutMinus
+                | SettingsHit::TimeIdleBrightnessMinus
+                | SettingsHit::TimeToggleIdleBlockFullscreen
+                | SettingsHit::TimeToggleIdleBlockMedia
+        )));
     }
 }

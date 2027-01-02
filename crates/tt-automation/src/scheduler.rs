@@ -136,7 +136,10 @@ pub struct ResolvedEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LerpResult {
     Linked(u8),
-    Individual(BTreeMap<String, u8>),
+    Individual {
+        linked: u8,
+        monitors: BTreeMap<String, u8>,
+    },
 }
 
 /// Single step in a smooth brightness transition.
@@ -156,7 +159,7 @@ pub struct TickOptions {
     pub user_idle_dimmed: bool,
 }
 
-/// Action returned by [`TimeScheduler::evaluate_tick`].
+/// Action returned by [`TimeScheduler::evaluate_tick_with_tz`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledAction {
     pub event: ResolvedEvent,
@@ -349,31 +352,6 @@ impl TimeScheduler {
         }
     }
 
-    /// Sort `config.adjustment_times` in place by resolved time without mutating `event.time`.
-    /// Unavailable solar events are placed at the end (matching `#1299`).
-    pub fn sort_adjustment_times_with<F>(&mut self, sun_times: &SunTimes, offset_for_utc_ms: F)
-    where
-        F: Fn(i64) -> i32,
-    {
-        if self.config.adjustment_times.is_empty() {
-            return;
-        }
-        let mut keyed: Vec<(i32, usize, AdjustmentEvent)> = self
-            .config
-            .adjustment_times
-            .drain(..)
-            .enumerate()
-            .map(|(idx, ev)| {
-                let mins =
-                    Self::get_adjustment_minutes_with_times(&ev, sun_times, &offset_for_utc_ms)
-                        .unwrap_or(i32::MAX);
-                (mins, idx, ev)
-            })
-            .collect();
-        keyed.sort_by_key(|(mins, idx, _)| (*mins, *idx));
-        self.config.adjustment_times = keyed.into_iter().map(|(_, _, ev)| ev).collect();
-    }
-
     /// Scan `events` once without cloning, resolving `current` (with overnight wraparound to
     /// the latest rule of the day between `00:00` and the first morning rule) and `next`
     /// (wrapping to the earliest rule of the day).
@@ -457,103 +435,43 @@ impl TimeScheduler {
         let now_rel = (adj_now - current.1) as f64;
         let percent = (1.0 - ((span - now_rel) / span)).clamp(0.0, 1.0);
 
+        let linked = lerp_f64(
+            current.0.brightness as f64,
+            next.0.brightness as f64,
+            percent,
+        )
+        .round()
+        .clamp(0.0, 100.0) as u8;
+
         if individual_displays {
-            let mut out = BTreeMap::new();
-            for (key, next_val) in &next.0.monitors {
-                if let Some(&cur_val) = current.0.monitors.get(key)
-                    && cur_val >= 0
-                    && *next_val >= 0
-                {
-                    let v = lerp_f64(cur_val as f64, *next_val as f64, percent)
+            let mut monitors = BTreeMap::new();
+            for key in current.0.monitors.keys().chain(next.0.monitors.keys()) {
+                if monitors.contains_key(key) {
+                    continue;
+                }
+                let cur_val = current
+                    .0
+                    .monitors
+                    .get(key)
+                    .copied()
+                    .unwrap_or(current.0.brightness as i16);
+                let next_val = next
+                    .0
+                    .monitors
+                    .get(key)
+                    .copied()
+                    .unwrap_or(next.0.brightness as i16);
+                if cur_val >= 0 && next_val >= 0 {
+                    let v = lerp_f64(cur_val as f64, next_val as f64, percent)
                         .round()
                         .clamp(0.0, 100.0) as u8;
-                    out.insert(key.clone(), v);
+                    monitors.insert(key.clone(), v);
                 }
             }
-            Some(LerpResult::Individual(out))
+            Some(LerpResult::Individual { linked, monitors })
         } else {
-            let v = lerp_f64(
-                current.0.brightness as f64,
-                next.0.brightness as f64,
-                percent,
-            )
-            .round()
-            .clamp(0.0, 100.0) as u8;
-            Some(LerpResult::Linked(v))
+            Some(LerpResult::Linked(linked))
         }
-    }
-
-    /// Get the currently active adjustment event at `snapshot` using caller-provided `SunTimes`.
-    /// Between `00:00` and the earliest scheduled event, wraps around to the latest valid rule.
-    pub fn get_current_event_with<F>(
-        &self,
-        snapshot: &LocalTimeSnapshot,
-        sun_times: &SunTimes,
-        offset_for_utc_ms: F,
-    ) -> Option<ResolvedEvent>
-    where
-        F: Fn(i64) -> i32,
-    {
-        let scan = Self::scan_events_with(
-            &self.config.adjustment_times,
-            snapshot,
-            sun_times,
-            &offset_for_utc_ms,
-        );
-        scan.current.map(|(event, minutes)| ResolvedEvent {
-            event: event.clone(),
-            minutes,
-        })
-    }
-
-    /// Get the next scheduled adjustment event after the current event (wrapping to earliest).
-    pub fn get_next_event_with<F>(
-        &self,
-        snapshot: &LocalTimeSnapshot,
-        sun_times: &SunTimes,
-        offset_for_utc_ms: F,
-    ) -> Option<ResolvedEvent>
-    where
-        F: Fn(i64) -> i32,
-    {
-        let scan = Self::scan_events_with(
-            &self.config.adjustment_times,
-            snapshot,
-            sun_times,
-            &offset_for_utc_ms,
-        );
-        scan.current?;
-        scan.next.map(|(event, minutes)| ResolvedEvent {
-            event: event.clone(),
-            minutes,
-        })
-    }
-
-    /// Compute the interpolated brightness between the current and next valid event.
-    /// Returns `None` if there is fewer than 2 valid distinct-time events.
-    pub fn get_current_lerp_with<F>(
-        &self,
-        snapshot: &LocalTimeSnapshot,
-        sun_times: &SunTimes,
-        offset_for_utc_ms: F,
-    ) -> Option<LerpResult>
-    where
-        F: Fn(i64) -> i32,
-    {
-        let scan = Self::scan_events_with(
-            &self.config.adjustment_times,
-            snapshot,
-            sun_times,
-            &offset_for_utc_ms,
-        );
-        let current = scan.current?;
-        let next = scan.next?;
-        Self::compute_lerp_borrowed(
-            self.config.adjustment_time_individual_displays,
-            snapshot.minutes_of_day(),
-            current,
-            next,
-        )
     }
 
     /// Evaluate a scheduler tick using explicit `SunTimes` and timezone offset closure.
@@ -628,7 +546,9 @@ impl TimeScheduler {
                 event: found_event.clone(),
                 minutes: found_minutes,
             };
-            if let Some(LerpResult::Linked(level)) = lerp {
+            if let Some(LerpResult::Linked(level) | LerpResult::Individual { linked: level, .. }) =
+                lerp
+            {
                 resolved.event.brightness = level;
             }
 
@@ -704,7 +624,8 @@ impl TimeScheduler {
             event: found_event.clone(),
             minutes: found_minutes,
         };
-        if let Some(LerpResult::Linked(level)) = lerp {
+        if let Some(LerpResult::Linked(level) | LerpResult::Individual { linked: level, .. }) = lerp
+        {
             resolved.event.brightness = level;
         }
         Some(ScheduledAction {
@@ -713,27 +634,6 @@ impl TimeScheduler {
             instant: self.config.adjustment_time_speed == AdjustmentSpeed::Instant,
             speed: self.config.adjustment_time_speed,
         })
-    }
-
-    /// Evaluate a scheduler tick using the configured lat/lon and snapshot's UTC offset.
-    pub fn evaluate_tick(
-        &mut self,
-        snapshot: &LocalTimeSnapshot,
-        force: bool,
-        instant: bool,
-        paused: bool,
-        user_idle_dimmed: bool,
-    ) -> Option<ScheduledAction> {
-        self.evaluate_tick_with_tz(
-            snapshot,
-            |_| snapshot.utc_offset_minutes,
-            TickOptions {
-                force,
-                instant,
-                paused,
-                user_idle_dimmed,
-            },
-        )
     }
 
     /// Handle startup check according to `check_time_at_startup` using a DST-aware timezone closure.
@@ -758,11 +658,6 @@ impl TimeScheduler {
                 user_idle_dimmed: false,
             },
         )
-    }
-
-    /// Handle startup check according to `check_time_at_startup`.
-    pub fn on_startup(&mut self, snapshot: &LocalTimeSnapshot) -> Option<ScheduledAction> {
-        self.on_startup_with_tz(snapshot, |_| snapshot.utc_offset_minutes)
     }
 
     /// Handle wake-from-sleep according to `check_time_at_startup_after_sleep` with a DST-aware
@@ -866,7 +761,7 @@ mod tests {
         let mut writes = Vec::new();
 
         // Startup at 12:00 with check_time_at_startup = false does nothing
-        assert!(sched.on_startup(&snap(1, 12, 0)).is_none());
+        assert!(sched.on_startup_with_tz(&snap(1, 12, 0), |_| 0).is_none());
         assert!(writes.is_empty());
 
         // At 12:01, the new scheduled event fires once
@@ -942,35 +837,48 @@ mod tests {
             ..Default::default()
         });
         let st = test_sun_times();
-        sched.sort_adjustment_times_with(&st, |_| 0);
 
-        let brightness_order: Vec<u8> = sched
-            .config
-            .adjustment_times
-            .iter()
-            .map(|e| e.brightness)
-            .collect();
-        assert_eq!(brightness_order, vec![70, 60, 50, 40, 50]);
+        // Resolved order without mutating original fallback times:
+        // early (00:05, 70%) -> fixed (12:59, 60%) -> golden (19:44, 50%) -> later (20:14, 40%)
+        let scan_early = TimeScheduler::scan_events_with(
+            &sched.config.adjustment_times,
+            &snap(1, 0, 5),
+            &st,
+            &|_| 0,
+        );
+        assert_eq!(scan_early.current.unwrap().0.brightness, 70);
+        assert_eq!(scan_early.next.unwrap().0.brightness, 60);
+
+        let scan_fixed = TimeScheduler::scan_events_with(
+            &sched.config.adjustment_times,
+            &snap(1, 12, 59),
+            &st,
+            &|_| 0,
+        );
+        assert_eq!(scan_fixed.current.unwrap().0.brightness, 60);
+        assert_eq!(scan_fixed.next.unwrap().0.brightness, 50);
+
+        let s = snap(1, 19, 44);
+        let scan_golden =
+            TimeScheduler::scan_events_with(&sched.config.adjustment_times, &s, &st, &|_| 0);
+        assert_eq!(scan_golden.current.unwrap().0.brightness, 50);
+        assert_eq!(scan_golden.next.unwrap().0.brightness, 40);
+
         // Original fallback time must remain unmodified
         assert_eq!(sched.config.adjustment_times[2].time, "10:59");
 
-        let s = snap(1, 19, 44);
-        assert_eq!(
-            sched
-                .get_current_event_with(&s, &st, |_| 0)
-                .unwrap()
-                .event
-                .brightness,
-            50
-        );
-        assert_eq!(
-            sched
-                .get_next_event_with(&s, &st, |_| 0)
-                .unwrap()
-                .event
-                .brightness,
-            40
-        );
+        let action = sched
+            .evaluate_tick_with(
+                &s,
+                &st,
+                |_| 0,
+                TickOptions {
+                    instant: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(action.event.event.brightness, 50);
     }
 
     #[test]
@@ -990,6 +898,7 @@ mod tests {
             use_sun_calc: true,
             sun_calc: Some("sunrise".into()),
             offset: -360,
+            brightness: 45,
             ..Default::default()
         };
         assert_eq!(
@@ -997,18 +906,25 @@ mod tests {
             Some(20)
         );
 
-        let mut sched = TimeScheduler::new(SchedulerConfig {
+        let sched = TimeScheduler::new(SchedulerConfig {
             adjustment_times: vec![
                 AdjustmentEvent {
                     time: "01:00".into(),
+                    brightness: 80,
                     ..Default::default()
                 },
                 event.clone(),
             ],
             ..Default::default()
         });
-        sched.sort_adjustment_times_with(&st, tz_fn);
-        assert_eq!(sched.config.adjustment_times[0], event);
+        let scan = TimeScheduler::scan_events_with(
+            &sched.config.adjustment_times,
+            &snap(8, 0, 30),
+            &st,
+            &tz_fn,
+        );
+        assert_eq!(scan.current.unwrap().0, &event);
+        assert_eq!(scan.next.unwrap().1, 60);
 
         let unknown = AdjustmentEvent {
             sun_calc: Some("unknown".into()),
@@ -1022,7 +938,7 @@ mod tests {
 
     #[test]
     fn single_valid_event_has_no_interval_to_interpolate() {
-        let sched = TimeScheduler::new(SchedulerConfig {
+        let mut sched = TimeScheduler::new(SchedulerConfig {
             adjustment_times: vec![
                 AdjustmentEvent {
                     use_sun_calc: true,
@@ -1036,16 +952,23 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            adjustment_time_animate: true,
             ..Default::default()
         });
-        assert!(sched
-            .get_current_lerp_with(&snap(1, 12, 0), &test_sun_times(), |_| 0)
-            .is_none());
+        let action = sched
+            .evaluate_tick_with(
+                &snap(1, 12, 0),
+                &test_sun_times(),
+                |_| 0,
+                TickOptions::default(),
+            )
+            .expect("single valid event should still fire");
+        assert!(action.lerp.is_none());
     }
 
     #[test]
     fn animation_interpolates_across_midnight_and_skips_unavailable_solar_events() {
-        let sched = TimeScheduler::new(SchedulerConfig {
+        let mut sched = TimeScheduler::new(SchedulerConfig {
             adjustment_times: vec![
                 AdjustmentEvent {
                     use_sun_calc: true,
@@ -1064,12 +987,18 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            adjustment_time_animate: true,
             ..Default::default()
         });
-        assert_eq!(
-            sched.get_current_lerp_with(&snap(1, 23, 45), &test_sun_times(), |_| 0),
-            Some(LerpResult::Linked(65))
-        );
+        let action = sched
+            .evaluate_tick_with(
+                &snap(1, 23, 45),
+                &test_sun_times(),
+                |_| 0,
+                TickOptions::default(),
+            )
+            .expect("animated tick should return action");
+        assert_eq!(action.lerp, Some(LerpResult::Linked(65)));
     }
 
     #[test]
@@ -1120,10 +1049,11 @@ mod tests {
             .expect("22:00 rule should fire");
         assert_eq!(a1.event.event.brightness, 20);
 
-        // At 00:30 on day 2, get_current_event_with wraps around to 22:00
+        // At 00:30 on day 2, active_action_with_tz wraps around to 22:00 without mutating dedup state
         let cur = sched
-            .get_current_event_with(&snap(2, 0, 30), &st, |_| 0)
-            .expect("after midnight should wrap to 22:00");
+            .active_action_with_tz(&snap(2, 0, 30), |_| 0)
+            .expect("after midnight should wrap to 22:00")
+            .event;
         assert_eq!(cur.event.brightness, 20);
         assert_eq!(cur.minutes, 22 * 60);
 
@@ -1134,10 +1064,14 @@ mod tests {
 
         // At 01:00 on day 2, LERP interpolates continuously across midnight (3h of 9h = 1/3)
         // 20 + (80 - 20) * (1/3) = 40
+        sched.config.adjustment_time_animate = true;
         assert_eq!(
-            sched.get_current_lerp_with(&snap(2, 1, 0), &st, |_| 0),
+            sched
+                .active_action_with_tz(&snap(2, 1, 0), |_| 0)
+                .and_then(|a| a.lerp),
             Some(LerpResult::Linked(40))
         );
+        sched.config.adjustment_time_animate = false;
 
         // At 07:00 on day 2, morning rule fires normally
         let a2 = sched
@@ -1186,14 +1120,26 @@ mod tests {
         });
 
         let day1 = snap(1, 12, 0);
+        let force_instant = TickOptions {
+            force: true,
+            instant: true,
+            ..Default::default()
+        };
         assert!(sched.sun_times_cache.is_none());
         let a1 = sched
-            .evaluate_tick(&day1, true, true, false, false)
+            .evaluate_tick_with_tz(&day1, |_| 0, force_instant)
             .unwrap();
         let cache1 = sched.sun_times_cache.expect("solar cache should populate");
 
         // Same day & coords reuses cache
-        let _ = sched.evaluate_tick(&snap(1, 12, 5), false, true, false, false);
+        let _ = sched.evaluate_tick_with_tz(
+            &snap(1, 12, 5),
+            |_| 0,
+            TickOptions {
+                instant: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(
             sched.sun_times_cache.unwrap().julian_cycle_bits,
             cache1.julian_cycle_bits
@@ -1202,13 +1148,13 @@ mod tests {
         // Mutating longitude invalidates cache automatically
         sched.config.adjustment_time_longitude = -74.0;
         let a2 = sched
-            .evaluate_tick(&day1, true, true, false, false)
+            .evaluate_tick_with_tz(&day1, |_| 0, force_instant)
             .unwrap();
         assert_ne!(a1.event.minutes, a2.event.minutes);
 
         // Crossing to another day invalidates cache
         let day15 = snap(15, 12, 0);
-        let _ = sched.evaluate_tick(&day15, true, true, false, false);
+        let _ = sched.evaluate_tick_with_tz(&day15, |_| 0, force_instant);
         assert_ne!(
             sched.sun_times_cache.unwrap().julian_cycle_bits,
             cache1.julian_cycle_bits
@@ -1229,12 +1175,27 @@ mod tests {
         });
 
         assert!(sched
-            .evaluate_tick(&snap(1, 10, 0), false, true, true, false)
+            .evaluate_tick_with_tz(
+                &snap(1, 10, 0),
+                |_| 0,
+                TickOptions {
+                    instant: true,
+                    paused: true,
+                    ..Default::default()
+                },
+            )
             .is_none());
         assert!(sched.sun_times_cache.is_none());
 
         let action = sched
-            .evaluate_tick(&snap(1, 10, 0), false, true, false, false)
+            .evaluate_tick_with_tz(
+                &snap(1, 10, 0),
+                |_| 0,
+                TickOptions {
+                    instant: true,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(action.event.event.brightness, 70);
         assert!(sched.sun_times_cache.is_none());
@@ -1304,24 +1265,69 @@ mod tests {
             ..Default::default()
         });
         let st = SunTimes::default();
+        let scan = TimeScheduler::scan_events_with(
+            &sched.config.adjustment_times,
+            &snap(1, 9, 0),
+            &st,
+            &|_| 0,
+        );
         // `current` picks the LAST event with minutes <= now
-        assert_eq!(
-            sched
-                .get_current_event_with(&snap(1, 9, 0), &st, |_| 0)
-                .unwrap()
-                .event
-                .brightness,
-            20
-        );
+        assert_eq!(scan.current.unwrap().0.brightness, 20);
         // `next` picks the FIRST event with minutes > now
-        assert_eq!(
-            sched
-                .get_next_event_with(&snap(1, 9, 0), &st, |_| 0)
-                .unwrap()
-                .event
-                .brightness,
-            30
-        );
+        assert_eq!(scan.next.unwrap().0.brightness, 30);
+    }
+
+    #[test]
+    fn hybrid_individual_lerp_interpolates_linked_shared_and_single_sided_overrides() {
+        let mut cur_monitors = BTreeMap::new();
+        cur_monitors.insert("shared".into(), 100);
+        cur_monitors.insert("cur_only".into(), 40);
+        cur_monitors.insert("skip_cur".into(), -1);
+
+        let mut next_monitors = BTreeMap::new();
+        next_monitors.insert("shared".into(), 20);
+        next_monitors.insert("next_only".into(), 10);
+        next_monitors.insert("skip_next".into(), -1);
+
+        let mut sched = TimeScheduler::new(SchedulerConfig {
+            adjustment_times: vec![
+                AdjustmentEvent {
+                    time: "08:00".into(),
+                    brightness: 80,
+                    monitors: cur_monitors,
+                    ..Default::default()
+                },
+                AdjustmentEvent {
+                    time: "12:00".into(),
+                    brightness: 40,
+                    monitors: next_monitors,
+                    ..Default::default()
+                },
+            ],
+            adjustment_time_individual_displays: true,
+            adjustment_time_animate: true,
+            ..Default::default()
+        });
+
+        // At 10:00 (50% between 08:00 and 12:00):
+        // - linked: 80 -> 40 = 60
+        // - shared: 100 -> 20 = 60
+        // - cur_only: 40 -> next global 40 = 40
+        // - next_only: cur global 80 -> 10 = 45
+        // - skip_cur & skip_next: omitted due to negative skip sentinel
+        let action = sched
+            .active_action_with_tz(&snap(1, 10, 0), |_| 0)
+            .expect("hybrid LERP action expected");
+        assert_eq!(action.event.event.brightness, 60);
+        let Some(LerpResult::Individual { linked, monitors }) = action.lerp else {
+            panic!("expected LerpResult::Individual, got {:?}", action.lerp);
+        };
+        assert_eq!(linked, 60);
+        assert_eq!(monitors.get("shared"), Some(&60));
+        assert_eq!(monitors.get("cur_only"), Some(&40));
+        assert_eq!(monitors.get("next_only"), Some(&45));
+        assert!(!monitors.contains_key("skip_cur"));
+        assert!(!monitors.contains_key("skip_next"));
     }
 
     #[test]

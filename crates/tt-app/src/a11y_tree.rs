@@ -2192,6 +2192,18 @@ fn describe_settings_hit(
             None,
             None,
         ),
+        SettingsHit::TimeRuleMonitorReset(i, mi) => (
+            Role::Button,
+            format!(
+                "{} {} {} {}",
+                s.time_rule_label,
+                i + 1,
+                mon_name(mi),
+                s.reset_settings_label
+            ),
+            None,
+            None,
+        ),
         SettingsHit::TimeRuleToggle(i) => (
             Role::Switch,
             format!("{} {} {}", s.time_rule_label, i + 1, s.enabled_label),
