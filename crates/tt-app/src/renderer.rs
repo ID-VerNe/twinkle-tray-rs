@@ -13586,6 +13586,25 @@ mod tests {
                             "tab={tab:?} hit={hit:?} undersized: {w}x{h} DIP (has_warning={has_warning})"
                         );
                     }
+                    let is_stepper_inline_edit_containment =
+                        |parent: SettingsHit, child: SettingsHit| -> bool {
+                            matches!(
+                                (parent, child),
+                                (
+                                    SettingsHit::TimeRuleTimeMinus(a),
+                                    SettingsHit::TimeRuleEditTime(b)
+                                ) if a == b
+                            ) || matches!(
+                                (parent, child),
+                                (SettingsHit::SunCalcLatMinus, SettingsHit::SunCalcEditCoords)
+                            ) || matches!(
+                                (parent, child),
+                                (
+                                    SettingsHit::HotkeyPresetMinus(a),
+                                    SettingsHit::HotkeyEditVcp(b)
+                                ) if a == b
+                            )
+                        };
                     for i in 0..targets.len() {
                         for j in (i + 1)..targets.len() {
                             let (hi, ri) = &targets[i];
@@ -13594,10 +13613,28 @@ mod tests {
                             let si = is_scrollable_settings_hit(tab, *hi);
                             let sj = is_scrollable_settings_hit(tab, *hj);
                             if si == sj {
-                                assert!(
-                                    !rects_overlap(*ri, *rj),
-                                    "tab={tab:?} overlap between {hi:?} ({ri:?}) and {hj:?} ({rj:?}) (has_warning={has_warning})"
-                                );
+                                if is_stepper_inline_edit_containment(*hi, *hj) {
+                                    assert!(
+                                        rj.left >= ri.left - 0.01
+                                            && rj.top >= ri.top - 0.01
+                                            && rj.right <= ri.right + 0.01
+                                            && rj.bottom <= ri.bottom + 0.01,
+                                        "tab={tab:?} inline edit {hj:?} ({rj:?}) must stay inside composite stepper {hi:?} ({ri:?}) (has_warning={has_warning})"
+                                    );
+                                } else if is_stepper_inline_edit_containment(*hj, *hi) {
+                                    assert!(
+                                        ri.left >= rj.left - 0.01
+                                            && ri.top >= rj.top - 0.01
+                                            && ri.right <= rj.right + 0.01
+                                            && ri.bottom <= rj.bottom + 0.01,
+                                        "tab={tab:?} inline edit {hi:?} ({ri:?}) must stay inside composite stepper {hj:?} ({rj:?}) (has_warning={has_warning})"
+                                    );
+                                } else {
+                                    assert!(
+                                        !rects_overlap(*ri, *rj),
+                                        "tab={tab:?} overlap between {hi:?} ({ri:?}) and {hj:?} ({rj:?}) (has_warning={has_warning})"
+                                    );
+                                }
                             }
                         }
                     }
@@ -14572,22 +14609,38 @@ mod tests {
             }
         }
 
-        // Settings fixed-height cards and section header/divider scale cleanly at 200%/225%.
-        for tab in [
-            SettingsTab::General,
-            SettingsTab::Features,
-            SettingsTab::LightSensor,
-            SettingsTab::About,
-        ] {
+        // Settings fixed-height cards, section header/divider, and scroll budgets across all tabs at 150%/200%/225%.
+        let mut settings_with_items = settings.clone();
+        settings_with_items
+            .adjustment_times
+            .push(tt_core::AdjustmentTimeRule {
+                time: "21:00".to_string(),
+                brightness: 50,
+                enabled: true,
+                sun_event: None,
+                ..Default::default()
+            });
+        settings_with_items.hotkeys.push(tt_core::HotkeyBinding {
+            id: "hk-reflow".to_string(),
+            name: "VCP".to_string(),
+            accelerator: "Ctrl+Alt+V".to_string(),
+            action: "set_vcp".to_string(),
+            enabled: true,
+            vcp_code: Some(0x12),
+            vcp_value: Some(50),
+            ..Default::default()
+        });
+        let reflow_conflicts = [false];
+        for &tab in &SettingsTab::ALL {
             let base = SettingsLayout::compute_with_empty_reason(
                 720.0,
                 500.0,
                 tab,
                 1,
                 None,
-                0,
-                0,
-                &[],
+                settings_with_items.adjustment_times.len(),
+                settings_with_items.hotkeys.len(),
+                &reflow_conflicts,
                 0.0,
                 false,
                 false,
@@ -14596,7 +14649,7 @@ mod tests {
                 false,
             );
             for (w, h) in [(560.0_f32, 400.0_f32), (720.0, 500.0)] {
-                for ts in [2.0_f32, 2.25] {
+                for ts in [1.5_f32, 2.0, 2.25] {
                     for is_rtl in [false, true] {
                         let layout = SettingsLayout::compute_with_empty_reason(
                             w,
@@ -14604,9 +14657,9 @@ mod tests {
                             tab,
                             1,
                             None,
-                            0,
-                            0,
-                            &[],
+                            settings_with_items.adjustment_times.len(),
+                            settings_with_items.hotkeys.len(),
+                            &reflow_conflicts,
                             0.0,
                             false,
                             false,
@@ -14635,9 +14688,9 @@ mod tests {
                             tab,
                             1,
                             None,
-                            0,
-                            0,
-                            &[],
+                            settings_with_items.adjustment_times.len(),
+                            settings_with_items.hotkeys.len(),
+                            &reflow_conflicts,
                             layout.max_scroll,
                             false,
                             false,
@@ -14645,15 +14698,29 @@ mod tests {
                             is_rtl,
                             false,
                         );
-                        if let Some((_, last_r)) = scrolled
-                            .focus_order(&settings)
-                            .into_iter()
-                            .rfind(|(hit, _)| !matches!(hit, SettingsHit::Tab(_)))
+                        let focus_items = scrolled.focus_order(&settings_with_items);
+                        if let Some((last_hit, last_r)) = focus_items
+                            .iter()
+                            .rfind(|(hit, _)| is_scrollable_settings_hit(tab, *hit))
                         {
                             assert!(
                                 last_r.bottom <= scrolled.viewport.bottom + 2.0,
-                                "last control clipped at max_scroll on {tab:?} {w}x{h} ts={ts} rtl={is_rtl}"
+                                "last scrollable control {last_hit:?} clipped at max_scroll on {tab:?} {w}x{h} ts={ts} rtl={is_rtl} (bottom={}, vp_bottom={})",
+                                last_r.bottom,
+                                scrolled.viewport.bottom
                             );
+                        }
+                        for (hit, r) in &focus_items {
+                            if !is_scrollable_settings_hit(tab, *hit)
+                                && !matches!(hit, SettingsHit::Tab(_))
+                            {
+                                assert!(
+                                    r.top >= scrolled.viewport.bottom - 1.0
+                                        && r.bottom <= h + 1.0,
+                                    "pinned footer control {hit:?} out of bounds on {tab:?} {w}x{h} ts={ts} rtl={is_rtl} (rect={r:?}, vp_bottom={}, h={h})",
+                                    scrolled.viewport.bottom
+                                );
+                            }
                         }
                     }
                 }
